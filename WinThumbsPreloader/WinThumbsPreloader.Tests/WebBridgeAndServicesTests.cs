@@ -544,5 +544,95 @@ namespace WinThumbsPreloader.Tests
 
             Assert.Empty(Directory.GetFileSystemEntries(probeTarget));
         }
+
+        [Fact]
+        public void OrphanScheduleService_BuildFailClosedArguments_NeverEmitsLegacyOptIn()
+        {
+            string compactArgs = OrphanScheduleService.BuildFailClosedArguments(new OrphanScheduleSaveRequest
+            {
+                CleanupMode = "Compact",
+                SyncBackupAfterClean = true
+            });
+            Assert.Equal("-clean-orphans -compact -s", compactArgs);
+
+            string logicalNoSyncArgs = OrphanScheduleService.BuildFailClosedArguments(new OrphanScheduleSaveRequest
+            {
+                CleanupMode = "LogicalOnly",
+                SyncBackupAfterClean = false
+            });
+            Assert.Equal("-clean-orphans -logical-only -no-sync-backup -s", logicalNoSyncArgs);
+            Assert.DoesNotContain("legacy", compactArgs, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("legacy", logicalNoSyncArgs, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task WebBridge_OrphanCommands_HandleGetStatusValidationAndPinningSafely()
+        {
+            string cacheDir = Path.Combine(_tempDir, "FakeCache");
+            Directory.CreateDirectory(cacheDir);
+            string dbPath = Path.Combine(_tempDir, "bridge-catalog.db");
+            string staging = Path.Combine(_tempDir, "Work");
+            Directory.CreateDirectory(staging);
+
+            var store = new ThumbnailCatalogStore(dbPath);
+            var orphanSvc = new OrphanThumbnailService(
+                cacheDir,
+                store,
+                new VolumeIdentityService(networkProbeTimeoutMs: 100),
+                stagingParentDirectory: staging);
+
+            var bridge = new WebBridge(
+                new CacheService(),
+                new PreloadService(),
+                new ScheduleService(),
+                new SettingsService(),
+                new OptimizerService(),
+                new CodecsService(),
+                new UpdateService(),
+                orphanService: orphanSvc,
+                orphanScheduleService: new OrphanScheduleService());
+
+            try
+            {
+                const string trustedOrigin = "https://app.winthumbspreloader.local/index.html";
+
+                string statusResp = await bridge.HandleMessageJsonAsync("{\"id\":\"1\",\"cmd\":\"cache.getOrphanStatus\"}", trustedOrigin);
+                using var docStatus = JsonDocument.Parse(statusResp);
+                Assert.True(docStatus.RootElement.GetProperty("ok").GetBoolean(), statusResp);
+                Assert.Equal("idle", docStatus.RootElement.GetProperty("data").GetProperty("state").GetString());
+
+                // Invalid cleanup mode must fail cleanly via WebBridge error envelope
+                string badCleanResp = await bridge.HandleMessageJsonAsync("{\"id\":\"2\",\"cmd\":\"cache.startOrphanCleanup\",\"payload\":{\"mode\":\"invalidMode\"}}", trustedOrigin);
+                using var docBadClean = JsonDocument.Parse(badCleanResp);
+                Assert.False(docBadClean.RootElement.GetProperty("ok").GetBoolean());
+
+                // Invalid relative catalog root must be rejected
+                string badRootResp = await bridge.HandleMessageJsonAsync("{\"id\":\"3\",\"cmd\":\"cache.startCatalogIndex\",\"payload\":{\"roots\":[\"relative\\\\path\"]}}", trustedOrigin);
+                using var docBadRoot = JsonDocument.Parse(badRootResp);
+                Assert.False(docBadRoot.RootElement.GetProperty("ok").GetBoolean());
+
+                // Reject empty/oversized volumeId on pin command
+                string badPinResp = await bridge.HandleMessageJsonAsync("{\"id\":\"4\",\"cmd\":\"cache.setVolumePinned\",\"payload\":{\"volumeId\":\"\",\"pinned\":true}}", trustedOrigin);
+                using var docBadPin = JsonDocument.Parse(badPinResp);
+                Assert.False(docBadPin.RootElement.GetProperty("ok").GetBoolean());
+
+                // Pinning an existing catalog volume succeeds cleanly
+                var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{5555}\", Kind = VolumeKind.ExternalRemovable, Status = VolumeProbeStatus.Online, DriveLetter = "F:" };
+                store.UpsertVolumesAndEntriesBatch(new[] { vol }, Array.Empty<CatalogEntryUpsert>());
+                string goodPinResp = await bridge.HandleMessageJsonAsync("{\"id\":\"5\",\"cmd\":\"cache.setVolumePinned\",\"payload\":{\"volumeId\":\"vol:\\\\\\\\?\\\\VOLUME{5555}\\\\\",\"pinned\":true}}", trustedOrigin);
+                using var docGoodPin = JsonDocument.Parse(goodPinResp);
+                Assert.True(docGoodPin.RootElement.GetProperty("ok").GetBoolean(), goodPinResp);
+                Assert.True(docGoodPin.RootElement.GetProperty("data").GetProperty("ok").GetBoolean());
+
+                // Valid cancel command must return ok
+                string cancelResp = await bridge.HandleMessageJsonAsync("{\"id\":\"6\",\"cmd\":\"cache.cancelOrphanJob\"}", trustedOrigin);
+                using var docCancel = JsonDocument.Parse(cancelResp);
+                Assert.True(docCancel.RootElement.GetProperty("ok").GetBoolean(), cancelResp);
+            }
+            finally
+            {
+                try { store.CheckpointTruncate(); } catch { }
+            }
+        }
     }
 }

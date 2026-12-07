@@ -1,0 +1,644 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using WinThumbsPreloader.Services;
+using Xunit;
+
+namespace WinThumbsPreloader.Tests
+{
+    [Collection("NonParallelIntegration")]
+    public sealed class OrphanThumbnailServiceTests : IDisposable
+    {
+        private readonly string _tempDir;
+        private readonly string _cacheDir;
+        private readonly string _dbPath;
+        private readonly string _stagingParent;
+
+        public OrphanThumbnailServiceTests()
+        {
+            _tempDir = Path.Combine(Path.GetTempPath(), "WTP_OrphanSvcTests_" + Guid.NewGuid().ToString("N"));
+            _cacheDir = Path.Combine(_tempDir, "ExplorerCache");
+            _dbPath = Path.Combine(_tempDir, "catalog.db");
+            _stagingParent = Path.Combine(_tempDir, "Work");
+            Directory.CreateDirectory(_cacheDir);
+            Directory.CreateDirectory(_stagingParent);
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (File.Exists(_dbPath))
+                    new ThumbnailCatalogStore(_dbPath).CheckpointTruncate();
+            }
+            catch { }
+
+            try
+            {
+                if (Directory.Exists(_tempDir))
+                    Directory.Delete(_tempDir, recursive: true);
+            }
+            catch { }
+        }
+
+        private sealed class FakeVolumeProvider : IVolumeIdentityProvider
+        {
+            public List<VolumeDescriptor> Volumes { get; } = new();
+            public List<ProtectedVolumeHint> OfflineHints { get; } = new();
+            public Func<VolumeDescriptor, bool> IsMountedAndMatchingPredicate { get; set; } = _ => true;
+
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default) => Volumes.ToArray();
+
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null) => null;
+
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath)
+            {
+                if (volume.Status != VolumeProbeStatus.Online || string.IsNullOrEmpty(volume.CurrentMountRoot))
+                    return null;
+                return Path.Combine(volume.CurrentMountRoot, relativePath);
+            }
+
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default) => OfflineHints.ToArray();
+
+            public bool IsVolumeStillMountedAndMatching(VolumeDescriptor volume) => IsMountedAndMatchingPredicate(volume);
+
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
+            {
+                win32Error = 0;
+                return false;
+            }
+        }
+
+        private sealed class FakeFileMetadataProbe : IFileMetadataProbe
+        {
+            private readonly Dictionary<string, Func<bool, FileProbeResult>> _handlers = new(StringComparer.OrdinalIgnoreCase);
+
+            public void SetResult(string fullPath, FileProbeResult result) =>
+                _handlers[fullPath] = _ => result;
+
+            public void SetHandler(string fullPath, Func<bool, FileProbeResult> handler) =>
+                _handlers[fullPath] = handler;
+
+            public FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId)
+            {
+                if (_handlers.TryGetValue(fullPath, out var fn))
+                    return fn(computeLiveCacheId);
+
+                return new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 };
+            }
+        }
+
+        private static void WriteSyntheticThumbCache(
+            string cacheDir,
+            params (ulong Hash, uint PayloadSize, byte Fill)[] entries)
+        {
+            // Stream 4 == thumbcache_256.db
+            var blockOffsets = new List<(ulong Hash, uint Offset, uint BlockLen)>();
+            using (var stream256 = new MemoryStream())
+            {
+                byte[] fileHdr = new byte[ThumbCacheBinaryCodec.CmmmFileHeaderBytes];
+                "CMMM"u8.CopyTo(fileHdr.AsSpan(0, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(fileHdr.AsSpan(4, 4), 32u);
+                BinaryPrimitives.WriteUInt32LittleEndian(fileHdr.AsSpan(8, 4), 4u);
+                BinaryPrimitives.WriteUInt32LittleEndian(fileHdr.AsSpan(16, 4), 24u);
+                stream256.Write(fileHdr);
+
+                foreach (var (hash, payloadSize, fill) in entries)
+                {
+                    uint alignedPayload = (uint)(((payloadSize + 7) / 8) * 8);
+                    uint blockLen = (uint)ThumbCacheBinaryCodec.CmmmBlockHeaderBytes + alignedPayload;
+                    uint offset = (uint)stream256.Position;
+                    byte[] block = new byte[blockLen];
+                    "CMMM"u8.CopyTo(block.AsSpan(0, 4));
+                    BinaryPrimitives.WriteUInt32LittleEndian(block.AsSpan(4, 4), blockLen);
+                    BinaryPrimitives.WriteUInt64LittleEndian(block.AsSpan(8, 8), hash);
+                    BinaryPrimitives.WriteUInt32LittleEndian(block.AsSpan(16, 4), 0u);
+                    block.AsSpan(ThumbCacheBinaryCodec.CmmmBlockHeaderBytes).Fill(fill);
+                    ulong dataCrc = ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(block.AsSpan(ThumbCacheBinaryCodec.CmmmBlockHeaderBytes));
+                    ulong hdrCrc = ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(block.AsSpan(0, 0x30));
+                    BinaryPrimitives.WriteUInt64LittleEndian(block.AsSpan(0x28, 8), dataCrc);
+                    BinaryPrimitives.WriteUInt64LittleEndian(block.AsSpan(0x30, 8), hdrCrc);
+                    stream256.Write(block);
+                    blockOffsets.Add((hash, offset, blockLen));
+                }
+
+                uint firstFree = (uint)stream256.Position;
+                byte[] trailingFree = new byte[ThumbCacheBinaryCodec.CmmmBlockHeaderBytes];
+                "CMMM"u8.CopyTo(trailingFree.AsSpan(0, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(trailingFree.AsSpan(4, 4), (uint)ThumbCacheBinaryCodec.CmmmBlockHeaderBytes);
+                ulong freeCrc = ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(trailingFree.AsSpan(0, 0x30));
+                BinaryPrimitives.WriteUInt64LittleEndian(trailingFree.AsSpan(0x30, 8), freeCrc);
+                stream256.Write(trailingFree);
+
+                byte[] all256 = stream256.ToArray();
+                BinaryPrimitives.WriteUInt32LittleEndian(all256.AsSpan(20, 4), firstFree);
+                File.WriteAllBytes(Path.Combine(cacheDir, "thumbcache_256.db"), all256);
+
+                uint totalSlots = (uint)Math.Max(16, entries.Length * 4);
+                byte[] idx = new byte[ThumbCacheBinaryCodec.ImmmFileHeaderBytes + totalSlots * ThumbCacheBinaryCodec.ImmmSlotBytes];
+                "IMMM"u8.CopyTo(idx.AsSpan(4, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(8, 4), 32u);
+                BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(20, 4), (uint)entries.Length);
+                BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(24, 4), totalSlots);
+                BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(28 + 4 * 4, 4), (uint)all256.Length);
+                BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(84 + 4 * 4, 4), (uint)entries.Length);
+
+                for (int slot = 0; slot < (int)totalSlots; slot++)
+                {
+                    int b = ThumbCacheBinaryCodec.ImmmFileHeaderBytes + slot * ThumbCacheBinaryCodec.ImmmSlotBytes;
+                    for (int s = 0; s < ThumbCacheBinaryCodec.ThumbCacheStreamNames.Length; s++)
+                        BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(b + 16 + s * 4, 4), uint.MaxValue);
+                }
+
+                for (int i = 0; i < blockOffsets.Count; i++)
+                {
+                    // Spread across open slots cleanly
+                    int slotIdx = i * 2 + 1;
+                    int b = ThumbCacheBinaryCodec.ImmmFileHeaderBytes + slotIdx * ThumbCacheBinaryCodec.ImmmSlotBytes;
+                    BinaryPrimitives.WriteUInt64LittleEndian(idx.AsSpan(b, 8), blockOffsets[i].Hash);
+                    BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(b + 16 + 4 * 4, 4), blockOffsets[i].Offset);
+                }
+
+                File.WriteAllBytes(Path.Combine(cacheDir, "thumbcache_idx.db"), idx);
+            }
+        }
+
+        private OrphanThumbnailService CreateService(
+            ThumbnailCatalogStore store,
+            IVolumeIdentityProvider volumes,
+            IFileMetadataProbe probe)
+        {
+            return new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                volumes,
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: () => Task.CompletedTask,
+                restartExplorerAsync: () => Task.CompletedTask,
+                syncBackupAsync: _ => Task.FromResult(false),
+                markMaintenanceCompletedAction: static () => { });
+        }
+
+        [Fact]
+        public async Task Scenario1And2_DeletedAndModifiedLocalFiles_MarkedConfirmedOrphanWhileLiveStaysAlive()
+        {
+            const ulong hAlive = 0x1001UL;
+            const ulong hDeleted = 0x1002UL;
+            const ulong hOldModified = 0x1003UL;
+            const ulong hNewModified = 0x1004UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hAlive, 128, 1),
+                (hDeleted, 128, 2),
+                (hOldModified, 128, 3),
+                (hNewModified, 128, 4));
+
+            var localVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{11111111-1111-1111-1111-111111111111}\",
+                Kind = VolumeKind.FixedLocal,
+                Status = VolumeProbeStatus.Online,
+                VolumeGuid = @"\\?\Volume{11111111-1111-1111-1111-111111111111}\",
+                CurrentMountRoot = @"C:\",
+                DriveLetter = "C:"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { localVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hAlive, VolumeId = localVol.VolumeId, RelativePath = @"Pics\keep.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hDeleted, VolumeId = localVol.VolumeId, RelativePath = @"Pics\gone.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hOldModified, VolumeId = localVol.VolumeId, RelativePath = @"Pics\edited.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hNewModified, VolumeId = localVol.VolumeId, RelativePath = @"Pics\edited.jpg", LastWriteUtcTicks = t0 + 5000, LastSeenUtcTicks = t0 + 5000 }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(localVol);
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"C:\Pics\keep.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.SetResult(@"C:\Pics\gone.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+            probe.SetHandler(@"C:\Pics\edited.jpg", wantLiveId => new FileProbeResult
+            {
+                Outcome = FileProbeOutcome.Exists,
+                LastWriteUtcTicks = t0 + 5000,
+                LiveCacheId = wantLiveId ? hNewModified : null
+            });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(2, report.AliveCount); // keep.jpg + edited.jpg (new hash)
+            Assert.Equal(2, report.ConfirmedOrphanCount); // gone.jpg + old modified hash
+            Assert.Equal(0, report.ProtectedOfflineCount);
+            Assert.Equal(0, report.UnattributedLegacyCount);
+
+            OrphanCleanResult clean = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                IncludeUnattributedLegacy = false,
+                SyncBackupAfterClean = false
+            });
+
+            Assert.True(clean.Ok);
+            Assert.Equal(2, clean.RemovedEntriesCount);
+
+            ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            ulong[] remainingHashes = after.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.Contains(hAlive, remainingHashes);
+            Assert.Contains(hNewModified, remainingHashes);
+            Assert.DoesNotContain(hDeleted, remainingHashes);
+            Assert.DoesNotContain(hOldModified, remainingHashes);
+        }
+
+        [Fact]
+        public async Task Scenario3And5_DisconnectedUsbAndOfflineNetworkShare_NeverDeleted()
+        {
+            const ulong hLocalOrphan = 0x2001UL;
+            const ulong hOfflineUsb = 0x2002UL;
+            const ulong hOfflineNas = 0x2003UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hLocalOrphan, 128, 1),
+                (hOfflineUsb, 128, 2),
+                (hOfflineNas, 128, 3));
+
+            var localVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{AAAAAAAA-0000-0000-0000-000000000001}\",
+                Kind = VolumeKind.FixedLocal,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"C:\",
+                DriveLetter = "C:"
+            };
+
+            var disconnectedUsbVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{BBBBBBBB-0000-0000-0000-000000000002}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online, // Was online when cataloged
+                VolumeGuid = @"\\?\Volume{BBBBBBBB-0000-0000-0000-000000000002}\",
+                CurrentMountRoot = @"E:\",
+                DriveLetter = "E:",
+                Label = "MyPassport 4TB"
+            };
+
+            var disconnectedNasVol = new VolumeDescriptor
+            {
+                VolumeId = @"unc:\\truenas\photography",
+                Kind = VolumeKind.NetworkShare,
+                Status = VolumeProbeStatus.Online, // Was online when cataloged
+                UncRoot = @"\\truenas\photography",
+                DriveLetter = "Z:",
+                Label = @"\\truenas\photography"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(
+                new[] { localVol, disconnectedUsbVol, disconnectedNasVol },
+                new[]
+                {
+                    new CatalogEntryUpsert { CacheHash = hLocalOrphan, VolumeId = localVol.VolumeId, RelativePath = @"Temp\dead.png", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                    new CatalogEntryUpsert { CacheHash = hOfflineUsb, VolumeId = disconnectedUsbVol.VolumeId, RelativePath = @"Trips\2025\raw1.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                    new CatalogEntryUpsert { CacheHash = hOfflineNas, VolumeId = disconnectedNasVol.VolumeId, RelativePath = @"Archive\master.tif", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+                });
+
+            // Now simulate: USB drive is unplugged (absent from live snapshot), NAS is OfflineDisconnected
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(localVol);
+            volumes.Volumes.Add(new VolumeDescriptor
+            {
+                VolumeId = disconnectedNasVol.VolumeId,
+                Kind = VolumeKind.NetworkShare,
+                Status = VolumeProbeStatus.OfflineDisconnected,
+                UncRoot = disconnectedNasVol.UncRoot,
+                DriveLetter = "Z:",
+                ErrorReason = "The network path was not found."
+            });
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"C:\Temp\dead.png", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(1, report.ConfirmedOrphanCount);
+            Assert.Equal(2, report.ProtectedOfflineCount);
+
+            // Even if IncludeUnattributedLegacy were true, ProtectedOffline MUST NEVER be removed!
+            OrphanCleanResult clean = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                IncludeUnattributedLegacy = true,
+                SyncBackupAfterClean = false
+            });
+
+            Assert.True(clean.Ok);
+            Assert.Equal(1, clean.RemovedEntriesCount);
+            Assert.Equal(2, clean.ProtectedEntriesPreservedCount);
+
+            ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            ulong[] remaining = after.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.Contains(hOfflineUsb, remaining);
+            Assert.Contains(hOfflineNas, remaining);
+            Assert.DoesNotContain(hLocalOrphan, remaining);
+
+            // Protected offline entries remain intact in SQLite catalog
+            Dictionary<ulong, List<CatalogEntryRecord>> survivingCatalog = store.GetEntriesForHashes(new[] { hOfflineUsb, hOfflineNas, hLocalOrphan });
+            Assert.True(survivingCatalog.ContainsKey(hOfflineUsb));
+            Assert.True(survivingCatalog.ContainsKey(hOfflineNas));
+            Assert.False(survivingCatalog.ContainsKey(hLocalOrphan));
+        }
+
+        [Fact]
+        public async Task Scenario4_UsbDriveRemountedUnderNewDriveLetter_ResolvedViaVolumeGuid()
+        {
+            const ulong hUsbAlive = 0x3001UL;
+            const ulong hUsbDeleted = 0x3002UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hUsbAlive, 128, 1),
+                (hUsbDeleted, 128, 2));
+
+            string usbVolGuid = @"\\?\Volume{CCCCCCCC-1111-2222-3333-444444444444}\";
+            string usbVolId = VolumeIdentityService.BuildVolumeIdForLocalGuid(usbVolGuid);
+
+            // Cataloged originally when mounted at E:\
+            var usbWhenCataloged = new VolumeDescriptor
+            {
+                VolumeId = usbVolId,
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                VolumeGuid = usbVolGuid,
+                CurrentMountRoot = @"E:\",
+                DriveLetter = "E:"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { usbWhenCataloged }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hUsbAlive, VolumeId = usbVolId, RelativePath = @"Media\still_there.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hUsbDeleted, VolumeId = usbVolId, RelativePath = @"Media\deleted_on_usb.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            // Re-plugged later -> Windows assigns G:\ to the exact same VolumeGuid!
+            var usbRemountedAtG = new VolumeDescriptor
+            {
+                VolumeId = usbVolId,
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                VolumeGuid = usbVolGuid,
+                CurrentMountRoot = @"G:\",
+                DriveLetter = "G:"
+            };
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(usbRemountedAtG);
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"G:\Media\still_there.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.SetResult(@"G:\Media\deleted_on_usb.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.Equal(1, report.AliveCount);
+            Assert.Equal(1, report.ConfirmedOrphanCount);
+            Assert.Equal(0, report.ProtectedOfflineCount);
+        }
+
+        [Fact]
+        public async Task Scenario6_TransientErrorDuringProbe_PromotesEntireVolumeFailClosed()
+        {
+            const ulong hLookedMissingFirst = 0x4001UL;
+            const ulong hHitTransientError = 0x4002UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hLookedMissingFirst, 128, 1),
+                (hHitTransientError, 128, 2));
+
+            var flakyVol = new VolumeDescriptor
+            {
+                VolumeId = @"unc:\\flaky-nas\photos",
+                Kind = VolumeKind.NetworkShare,
+                Status = VolumeProbeStatus.Online,
+                UncRoot = @"\\flaky-nas\photos",
+                CurrentMountRoot = @"\\flaky-nas\photos\"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { flakyVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hLookedMissingFirst, VolumeId = flakyVol.VolumeId, RelativePath = @"a\one.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hHitTransientError, VolumeId = flakyVol.VolumeId, RelativePath = @"b\two.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(flakyVol);
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"\\flaky-nas\photos\a\one.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+            probe.SetResult(@"\\flaky-nas\photos\b\two.jpg", new FileProbeResult { Outcome = FileProbeOutcome.TransientError, Win32Error = 64 /* ERROR_NETNAME_DELETED */ });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            // Even the first hash (which saw ERROR_FILE_NOT_FOUND before the second hit ERROR_NETNAME_DELETED)
+            // must be promoted fail-closed to ProtectedOffline when the same volume errors during the run!
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+            Assert.Equal(2, report.ProtectedOfflineCount);
+            Assert.Contains(report.Volumes, v => v.VolumeId == flakyVol.VolumeId && v.PromotedFailClosed);
+        }
+
+        [Fact]
+        public async Task Scenario7_UnattributedLegacyAndPinnedVolume_FollowFailClosedOptInRules()
+        {
+            const ulong hLegacy = 0x5001UL;
+            const ulong hPinnedMissing = 0x5002UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hLegacy, 128, 1),
+                (hPinnedMissing, 128, 2));
+
+            var pinnedVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{DDDDDDDD-1111-1111-1111-111111111111}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"H:\",
+                DriveLetter = "H:"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { pinnedVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hPinnedMissing, VolumeId = pinnedVol.VolumeId, RelativePath = @"Vault\secret.png", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+            Assert.True(store.SetVolumePinned(pinnedVol.VolumeId, true));
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(pinnedVol);
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"H:\Vault\secret.png", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.Equal(1, report.UnattributedLegacyCount);
+            Assert.Equal(1, report.ProtectedOfflineCount); // Pinned volume protected even when online
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+
+            // Default cleanup skips unattributed legacy entries (fail-closed)
+            OrphanCleanResult defaultClean = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                IncludeUnattributedLegacy = false,
+                SyncBackupAfterClean = false
+            });
+            Assert.True(defaultClean.Ok);
+            Assert.Equal(0, defaultClean.RemovedEntriesCount);
+
+            // Explicit opt-in removes legacy entry while STILL preserving pinned entry
+            OrphanCleanResult optedInClean = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                IncludeUnattributedLegacy = true,
+                SyncBackupAfterClean = false
+            });
+            Assert.True(optedInClean.Ok);
+            Assert.Equal(1, optedInClean.RemovedEntriesCount);
+
+            ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            ulong[] remaining = after.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.DoesNotContain(hLegacy, remaining);
+            Assert.Contains(hPinnedMissing, remaining);
+        }
+
+        [Fact]
+        public async Task Scenario8_MidAnalysisVolumeDisconnect_ErrorPathNotFound_PromotesFailClosed()
+        {
+            const ulong hUsbFile = 0x6001UL;
+            WriteSyntheticThumbCache(_cacheDir, (hUsbFile, 128, 7));
+
+            var usbVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{EEEEEEEE-1111-1111-1111-111111111111}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"E:\",
+                DriveLetter = "E:",
+                VolumeSerialNumber = 0xCAFE0001u
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { usbVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hUsbFile, VolumeId = usbVol.VolumeId, RelativePath = @"Trip\photo.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider
+            {
+                IsMountedAndMatchingPredicate = v => !string.Equals(v.VolumeId, usbVol.VolumeId, StringComparison.OrdinalIgnoreCase)
+            };
+            volumes.Volumes.Add(usbVol);
+
+            var probe = new FakeFileMetadataProbe();
+            // Simulate Windows ERROR_PATH_NOT_FOUND (3) returned after USB E: unplugged mid-analysis
+            probe.SetResult(@"E:\Trip\photo.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 3 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+            Assert.Equal(1, report.ProtectedOfflineCount);
+            Assert.Contains(report.Volumes, v => v.VolumeId == usbVol.VolumeId && v.PromotedFailClosed);
+        }
+
+        [Fact]
+        public async Task Scenario9_PreSwapVolumeDisconnect_AbortsCleanlyAndRestartsExplorer()
+        {
+            const ulong hUsbOrphan = 0x6002UL;
+            WriteSyntheticThumbCache(_cacheDir, (hUsbOrphan, 128, 9));
+
+            var usbVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{FFFFFFFF-1111-1111-1111-111111111111}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"F:\",
+                DriveLetter = "F:",
+                VolumeSerialNumber = 0xCAFE0002u
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { usbVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hUsbOrphan, VolumeId = usbVol.VolumeId, RelativePath = @"Gone\img.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            bool mountedNow = true;
+            var volumes = new FakeVolumeProvider
+            {
+                IsMountedAndMatchingPredicate = _ => mountedNow
+            };
+            volumes.Volumes.Add(usbVol);
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"F:\Gone\img.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            int closeCalls = 0;
+            int restartCalls = 0;
+            var svc = new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                volumes,
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: () =>
+                {
+                    closeCalls++;
+                    // Disconnect volume right after Explorer stops before compaction!
+                    mountedNow = false;
+                    return Task.CompletedTask;
+                },
+                restartExplorerAsync: () =>
+                {
+                    restartCalls++;
+                    return Task.CompletedTask;
+                },
+                syncBackupAsync: _ => Task.FromResult(false),
+                markMaintenanceCompletedAction: static () => { });
+
+            OrphanCleanResult cleanRes = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                SyncBackupAfterClean = false
+            });
+
+            Assert.False(cleanRes.Ok);
+            Assert.Contains("disconnected", cleanRes.FailureReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, closeCalls);
+            Assert.Equal(1, restartCalls); // Explorer MUST be restarted even on early fail-closed abort!
+
+            ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            Assert.Contains(hUsbOrphan, after.ActiveEntries.Select(e => e.Hash));
+        }
+    }
+}

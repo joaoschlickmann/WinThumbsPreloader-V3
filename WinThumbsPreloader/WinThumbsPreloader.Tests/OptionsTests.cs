@@ -231,5 +231,39 @@ namespace WinThumbsPreloader.Tests
             Assert.Single(options.paths);
             Assert.Equal(Path.GetFullPath(_tempDir), options.paths[0]);
         }
+
+        [Fact]
+        public void Constructor_WithOrphanCatalogAndCleanFlags_ParsesNonGuiModeCleanly()
+        {
+            var catAll = new Options(["-catalog", "-s"]);
+            Assert.True(catAll.catalogDrives);
+            Assert.True(catAll.silentMode);
+            Assert.False(catAll.badOrNoArguments);
+            Assert.False(catAll.IsGuiLaunch);
+
+            var catExplicit = new Options(["-catalog", _tempDir, "-s"]);
+            Assert.True(catExplicit.catalogDrives);
+            Assert.Single(catExplicit.paths);
+            Assert.Equal(Path.GetFullPath(_tempDir), catExplicit.paths[0]);
+
+            var cleanDry = new Options(["-clean-orphans", "-dry-run", "-s"]);
+            Assert.True(cleanDry.cleanOrphans);
+            Assert.True(cleanDry.dryRunOrphans);
+            Assert.True(cleanDry.silentMode);
+            Assert.False(cleanDry.badOrNoArguments);
+            Assert.False(cleanDry.IsGuiLaunch);
+
+            var cleanLogicalNoSync = new Options(["-clean-orphans", "-logical-only", "-no-sync-backup", "-s"]);
+            Assert.True(cleanLogicalNoSync.cleanOrphans);
+            Assert.True(cleanLogicalNoSync.logicalOnlyOrphans);
+            Assert.False(cleanLogicalNoSync.compactOrphans);
+            Assert.True(cleanLogicalNoSync.noSyncBackupOrphans);
+            Assert.False(cleanLogicalNoSync.IsGuiLaunch);
+
+            var cleanCompact = new Options(["-clean-orphans", "-compact", "-s"]);
+            Assert.True(cleanCompact.compactOrphans);
+            Assert.False(cleanCompact.logicalOnlyOrphans);
+            Assert.False(cleanCompact.IsGuiLaunch);
+        }
     }
 }

@@ -187,6 +187,30 @@ namespace WinThumbsPreloader.Tests
                         var fileInfo = new FileInfo(pngPath);
                         Assert.True(fileInfo.Exists && fileInfo.Length > 5_000,
                             $"WebView2 preview '{pngPath}' was unexpectedly empty ({fileInfo.Length} bytes).");
+
+                        if (view == "cache")
+                        {
+                            foreach (var (heading, fileName) in new[]
+                            {
+                                ("Orphan Cleanup & Disconnected Drive Protection", "webui_cache_orphan.png"),
+                                ("Scheduled Orphan Cleanup", "webui_cache_orphan_schedule.png"),
+                            })
+                            {
+                                bool scrolled = AwaitWithMessagePump(
+                                    shellForm.ScrollHeadingIntoViewAsync(heading), 10000);
+                                Assert.True(scrolled, $"Failed to scroll '{heading}' into view.");
+                                PumpEventsFor(350);
+
+                                string subPngPath = Path.Combine(_screenshotsDir, fileName);
+                                bool subCaptured = AwaitWithMessagePump(
+                                    shellForm.CaptureWebViewPreviewAsync(subPngPath), 10000);
+                                Assert.True(subCaptured, $"Failed to capture WebView2 preview '{fileName}'.");
+
+                                var subFileInfo = new FileInfo(subPngPath);
+                                Assert.True(subFileInfo.Exists && subFileInfo.Length > 5_000,
+                                    $"WebView2 preview '{subPngPath}' was unexpectedly empty ({subFileInfo.Length} bytes).");
+                            }
+                        }
                     }
 
                     // Verify Minimize-to-Tray / Show-from-Tray lifecycle without leaving stray handles
