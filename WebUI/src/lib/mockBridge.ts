@@ -1095,7 +1095,9 @@ export async function handleMockCommand<T>(
         percent: 0,
         phase: 'Canceled',
         message: 'Orphan maintenance job canceled.',
+        canceling: false,
       };
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', { ...mockState.orphanStatus });
       return { ok: true, status: { ...mockState.orphanStatus } } as T;
 
     case 'cache.setVolumePinned': {

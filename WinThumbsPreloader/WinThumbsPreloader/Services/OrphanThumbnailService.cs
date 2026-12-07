@@ -263,6 +263,7 @@ namespace WinThumbsPreloader.Services
         public int Percent { get; init; }
         public string Phase { get; init; } = string.Empty;
         public string? Message { get; init; }
+        public bool Canceling { get; init; }
         public CatalogStatsSnapshot? CatalogStats { get; init; }
         public OrphanAnalysisReport? LastAnalysis { get; init; }
         public OrphanCleanResult? LastCleanResult { get; init; }
@@ -587,6 +588,7 @@ namespace WinThumbsPreloader.Services
                     Percent = _currentStatus.Percent,
                     Phase = _currentStatus.Phase,
                     Message = _currentStatus.Message,
+                    Canceling = _currentStatus.Canceling,
                     CatalogStats = SafeReadCatalogStats(),
                     LastAnalysis = _currentStatus.LastAnalysis,
                     LastCleanResult = _currentStatus.LastCleanResult,
@@ -631,9 +633,32 @@ namespace WinThumbsPreloader.Services
 
         public void CancelActiveJob()
         {
+            OrphanJobStatus? cancelingSnapshot = null;
             lock (_jobSync)
             {
-                _activeJobCts?.Cancel();
+                if (_activeJobCts == null)
+                    return;
+
+                _activeJobCts.Cancel();
+                _currentStatus = new OrphanJobStatus
+                {
+                    State = _currentStatus.State,
+                    JobKind = _currentStatus.JobKind,
+                    Percent = _currentStatus.Percent,
+                    Phase = "Canceling active operation...",
+                    Message = _currentStatus.Message,
+                    Canceling = true,
+                    CatalogStats = _currentStatus.CatalogStats,
+                    LastAnalysis = _currentStatus.LastAnalysis,
+                    LastCleanResult = _currentStatus.LastCleanResult,
+                    LastCatalogResult = _currentStatus.LastCatalogResult
+                };
+                cancelingSnapshot = _currentStatus;
+            }
+
+            if (cancelingSnapshot != null)
+            {
+                StatusChanged?.Invoke(cancelingSnapshot);
             }
         }
 
@@ -790,10 +815,30 @@ namespace WinThumbsPreloader.Services
                 try
                 {
                     var indexer = new ThumbnailCatalogIndexer(_store, _volumeProvider);
+                    long lastStatsTickMs = Environment.TickCount64;
                     var idxProgress = new InlineProgress<CatalogIndexProgress>(p =>
                     {
-                        int pct = p.RootsTotal > 0 ? Math.Clamp((p.RootsCompleted * 90) / p.RootsTotal + 5, 5, 95) : 50;
-                        UpdateActiveJobProgress(cts, "indexing", "catalog", pct, $"Cataloging ({p.ItemsCataloged} entries)...");
+                        int rootsTotal = Math.Max(1, p.RootsTotal);
+                        int sliceSize = 90 / rootsTotal;
+                        int basePct = 5 + (p.RootsCompleted * 90) / rootsTotal;
+                        int intraPct = sliceSize > 1
+                            ? (int)Math.Floor((sliceSize - 1) * (p.RootItemsProcessed / (p.RootItemsProcessed + 15000.0)))
+                            : 0;
+                        int pct = Math.Clamp(basePct + intraPct, 5, 95);
+
+                        string rootLabel = string.IsNullOrWhiteSpace(p.CurrentRoot) ? "drives" : p.CurrentRoot.TrimEnd('\\');
+                        string ratePart = p.ItemsPerSecond >= 1 ? $" • {Math.Round(p.ItemsPerSecond):N0}/s" : string.Empty;
+                        string phaseText = $"Cataloging {rootLabel} ({p.ItemsCataloged:N0} indexed, {p.ItemsSkippedUnchanged:N0} unchanged{ratePart})...";
+
+                        CatalogStatsSnapshot? refreshedStats = null;
+                        long nowMs = Environment.TickCount64;
+                        if (nowMs - Interlocked.Read(ref lastStatsTickMs) >= 2000)
+                        {
+                            Interlocked.Exchange(ref lastStatsTickMs, nowMs);
+                            refreshedStats = SafeReadCatalogStats();
+                        }
+
+                        UpdateActiveJobProgress(cts, "indexing", "catalog", pct, phaseText, refreshedStats);
                     });
 
                     CatalogIndexResult idxRes = await indexer.CatalogRootsAsync(roots, idxProgress, cts.Token).ConfigureAwait(false);
@@ -801,19 +846,25 @@ namespace WinThumbsPreloader.Services
                     OrphanAnalysisReport? report = null;
                     if (idxRes.Ok && !cts.IsCancellationRequested)
                     {
+                        UpdateActiveJobProgress(cts, "analyzing", "catalog", 96, "Analyzing thumbnail cache...", SafeReadCatalogStats());
                         try { report = await AnalyzeAsync(cancellationToken: cts.Token).ConfigureAwait(false); }
                         catch { }
                     }
+
+                    string skippedNote = idxRes.SkippedVirtualDrivesCount > 0
+                        ? $" ({idxRes.SkippedVirtualDrivesCount} virtual/cloud drive(s) skipped)"
+                        : string.Empty;
 
                     CompleteJobSlot(cts, s => new OrphanJobStatus
                     {
                         State = idxRes.Canceled ? "canceled" : (idxRes.Ok ? "completed" : "failed"),
                         JobKind = "catalog",
                         Percent = idxRes.Ok ? 100 : 0,
-                        Phase = idxRes.Ok ? "Catalog complete" : "Catalog failed",
+                        Phase = idxRes.Canceled ? "Canceled" : (idxRes.Ok ? "Catalog complete" : "Catalog failed"),
                         Message = idxRes.Ok
-                            ? $"Cataloged {idxRes.ItemsCataloged} items across {idxRes.VolumesUpdated} connected volume(s)."
+                            ? $"Cataloged {idxRes.ItemsCataloged:N0} items ({idxRes.ItemsSkippedUnchanged:N0} unchanged) across {idxRes.VolumesUpdated} local volume(s) in {idxRes.ElapsedMs / 1000.0:F1}s{skippedNote}."
                             : idxRes.FailureReason,
+                        Canceling = false,
                         CatalogStats = SafeReadCatalogStats(),
                         LastAnalysis = report ?? s.LastAnalysis,
                         LastCleanResult = s.LastCleanResult,
@@ -1779,7 +1830,13 @@ namespace WinThumbsPreloader.Services
             return cts;
         }
 
-        private void UpdateActiveJobProgress(CancellationTokenSource cts, string state, string jobKind, int pct, string phase)
+        private void UpdateActiveJobProgress(
+            CancellationTokenSource cts,
+            string state,
+            string jobKind,
+            int pct,
+            string phase,
+            CatalogStatsSnapshot? refreshedStats = null)
         {
             OrphanJobStatus snapshot;
             lock (_jobSync)
@@ -1793,7 +1850,8 @@ namespace WinThumbsPreloader.Services
                     JobKind = jobKind,
                     Percent = Math.Clamp(pct, 0, 99),
                     Phase = phase,
-                    CatalogStats = _currentStatus.CatalogStats,
+                    Canceling = false,
+                    CatalogStats = refreshedStats ?? _currentStatus.CatalogStats,
                     LastAnalysis = _currentStatus.LastAnalysis,
                     LastCleanResult = _currentStatus.LastCleanResult,
                     LastCatalogResult = _currentStatus.LastCatalogResult

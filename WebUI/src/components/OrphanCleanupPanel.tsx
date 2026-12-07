@@ -8,6 +8,7 @@ import {
   ScanSearch,
   ShieldCheck,
   Sparkles,
+  Square,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
 import type {
@@ -96,6 +97,7 @@ export function OrphanCleanupPanel({
   const [syncBackup, setSyncBackup] = useState(true);
   const [confirmCleanOpen, setConfirmCleanOpen] = useState(false);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const [cancelRequested, setCancelRequested] = useState(false);
 
   const [schedule, setSchedule] = useState<OrphanScheduleState | null>(null);
   const [schedEnabled, setSchedEnabled] = useState(false);
@@ -200,6 +202,13 @@ export function OrphanCleanupPanel({
     effectiveStatus?.state === 'analyzing' ||
     effectiveStatus?.state === 'cleaning' ||
     effectiveStatus?.state === 'indexing';
+  const isCanceling = Boolean(effectiveStatus?.canceling) || cancelRequested;
+
+  useEffect(() => {
+    if (!isJobRunning) {
+      setCancelRequested(false);
+    }
+  }, [isJobRunning]);
   const analysis = effectiveStatus?.lastAnalysis ?? null;
   const catalogStats = effectiveStatus?.catalogStats ?? null;
   const lastClean = effectiveStatus?.lastCleanResult ?? null;
@@ -251,13 +260,16 @@ export function OrphanCleanupPanel({
   };
 
   const handleCancelJob = async () => {
+    setCancelRequested(true);
     try {
       const res = await bridge.cache.cancelOrphanJob();
       updateStatus(res.status);
       if (res.status.state === 'canceled') {
+        setCancelRequested(false);
         emitCompletionIfImmediate(res.status);
       }
     } catch (err) {
+      setCancelRequested(false);
       onNotify('error', err instanceof Error ? err.message : 'Failed to cancel job.');
     }
   };
@@ -377,15 +389,6 @@ export function OrphanCleanupPanel({
               <ScanSearch size={14} strokeWidth={2} aria-hidden="true" />
               <span>Analyze Orphans</span>
             </Button>
-            {isJobRunning && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void handleCancelJob()}
-              >
-                <span>Cancel</span>
-              </Button>
-            )}
           </div>
         }
       >
@@ -407,22 +410,33 @@ export function OrphanCleanupPanel({
             </StatusPill>
           </div>
 
-          <div className="ds-stack-sm" aria-live="polite">
-            {isJobRunning && effectiveStatus && (
-              <>
-                <div className="ds-row-between">
+          {isJobRunning && effectiveStatus && (
+            <div className="ds-card ds-stack-sm" aria-live="polite">
+              <div className="ds-row-between">
+                <div className="ds-stack-sm" style={{ flex: 1, minWidth: 0, gap: 2 }}>
                   <span className="ds-label">{effectiveStatus.phase}</span>
-                  <span className="ds-mono ds-hint">{effectiveStatus.percent}%</span>
                 </div>
-                <progress
-                  className="ds-progress"
-                  max={100}
-                  value={effectiveStatus.percent}
-                  aria-label={effectiveStatus.phase || 'Orphan cleanup progress'}
-                />
-              </>
-            )}
-          </div>
+                <div className="ds-row">
+                  <span className="ds-mono ds-hint">{effectiveStatus.percent}%</span>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={isCanceling}
+                    onClick={() => void handleCancelJob()}
+                  >
+                    <Square size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>{isCanceling ? 'Canceling...' : 'Cancel'}</span>
+                  </Button>
+                </div>
+              </div>
+              <progress
+                className="ds-progress"
+                max={100}
+                value={effectiveStatus.percent}
+                aria-label={effectiveStatus.phase || 'Orphan cleanup progress'}
+              />
+            </div>
+          )}
 
           {analysis && analysis.valid && (
             <>

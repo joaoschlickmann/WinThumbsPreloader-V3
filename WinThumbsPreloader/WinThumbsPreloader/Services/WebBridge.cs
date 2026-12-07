@@ -961,6 +961,7 @@ namespace WinThumbsPreloader.Services
                 percent = status.Percent,
                 phase = status.Phase,
                 message = status.Message,
+                canceling = status.Canceling,
                 catalogStats = stats == null ? null : new
                 {
                     databasePath = stats.DatabasePath,
@@ -1076,6 +1077,8 @@ namespace WinThumbsPreloader.Services
                     canceled = catalog.Canceled,
                     itemsScanned = catalog.ItemsScanned,
                     itemsCataloged = catalog.ItemsCataloged,
+                    itemsSkippedUnchanged = catalog.ItemsSkippedUnchanged,
+                    skippedVirtualDrivesCount = catalog.SkippedVirtualDrivesCount,
                     volumesUpdated = catalog.VolumesUpdated,
                     elapsedMs = catalog.ElapsedMs,
                     failureReason = catalog.FailureReason

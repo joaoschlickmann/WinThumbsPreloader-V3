@@ -356,6 +356,8 @@ export interface CatalogIndexResultDto {
   canceled: boolean;
   itemsScanned: number;
   itemsCataloged: number;
+  itemsSkippedUnchanged?: number;
+  skippedVirtualDrivesCount?: number;
   volumesUpdated: number;
   elapsedMs: number;
   failureReason: string | null;
@@ -367,6 +369,7 @@ export interface OrphanJobStatusDto {
   percent: number;
   phase: string;
   message: string | null;
+  canceling?: boolean;
   catalogStats: CatalogStatsDto | null;
   lastAnalysis: OrphanAnalysisReportDto | null;
   lastCleanResult: OrphanCleanResultDto | null;
