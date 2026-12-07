@@ -822,6 +822,16 @@ namespace WinThumbsPreloader
             cacheCheckTimer = null;
             WriteLine("Cache check timer stopped", LoggingFrequency.PreloaderLogging);
 
+            if (ThumbnailPreloader.EnablePassiveCatalogCapture)
+            {
+                try
+                {
+                    var activeQueue = ThumbnailPreloader.CatalogWriterQueueOverride ?? Services.ThumbnailCatalogWriterQueue.Default;
+                    activeQueue.FlushAsync().Wait(2500);
+                }
+                catch { }
+            }
+
             if (state == ThumbnailsPreloaderState.Done)
             {
                 WriteLine("Preloader state: " + state, LoggingFrequency.PreloaderLogging);

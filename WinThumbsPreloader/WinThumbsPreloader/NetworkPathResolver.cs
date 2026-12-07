@@ -23,6 +23,7 @@ namespace WinThumbsPreloader
         private const int NO_ERROR = 0;
 
         [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int WNetGetUniversalNameW(
             [In, MarshalAs(UnmanagedType.LPWStr)] string lpLocalPath,
             [In] int dwInfoLevel,

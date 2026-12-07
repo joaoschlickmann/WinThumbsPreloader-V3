@@ -23,9 +23,11 @@ namespace WinThumbsPreloader
         private const uint VOLUME_NAME_DOS = 0x0u;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetFileAttributesW(string lpFileName);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern SafeFileHandle CreateFileW(
             string lpFileName,
             uint dwDesiredAccess,
@@ -36,6 +38,7 @@ namespace WinThumbsPreloader
             IntPtr hTemplateFile);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetFinalPathNameByHandleW(
             SafeFileHandle hFile,
             StringBuilder lpszFilePath,

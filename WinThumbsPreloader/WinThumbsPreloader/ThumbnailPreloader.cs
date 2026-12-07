@@ -97,6 +97,72 @@ namespace WinThumbsPreloader
 
         public static long CachedHitsCount = 0;
         public static long ExtractedCount = 0;
+        internal static bool EnablePassiveCatalogCapture { get; set; } = true;
+        internal static WinThumbsPreloader.Services.ThumbnailCatalogWriterQueue? CatalogWriterQueueOverride { get; set; }
+
+        private static WinThumbsPreloader.Services.ThumbnailCatalogWriterQueue? GetActiveCatalogWriterQueue()
+        {
+            if (!EnablePassiveCatalogCapture)
+                return null;
+
+            return CatalogWriterQueueOverride ?? WinThumbsPreloader.Services.ThumbnailCatalogWriterQueue.Default;
+        }
+
+        internal static bool TryGetWtsThumbnailId(string filePath, uint size, out ulong wtsCacheId)
+        {
+            wtsCacheId = 0;
+            if (string.IsNullOrWhiteSpace(filePath) || size == 0)
+                return false;
+
+            if (!TryCreateShellItem(filePath, out IShellItem? shellItem, out _) || shellItem == null)
+                return false;
+
+            try
+            {
+                return TryGetWtsThumbnailId(shellItem, size, out wtsCacheId);
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(shellItem);
+            }
+        }
+
+        internal static bool TryGetWtsThumbnailId(IShellItem shellItem, uint size, out ulong wtsCacheId)
+        {
+            wtsCacheId = 0;
+            IThumbnailCache? tbCache = GetOrCreateThreadLocalCache();
+            if (tbCache == null)
+                return false;
+
+            byte[] idBytes = new byte[16];
+            GCHandle pin = GCHandle.Alloc(idBytes, GCHandleType.Pinned);
+            try
+            {
+                int hr = tbCache.GetThumbnail(
+                    shellItem,
+                    size,
+                    WTS_FLAGS.WTS_INCACHEONLY,
+                    IntPtr.Zero,
+                    out WTS_CACHEFLAGS outFlags,
+                    pin.AddrOfPinnedObject());
+
+                if (hr >= 0 && (outFlags & WTS_CACHEFLAGS.WTS_CACHED) != 0)
+                {
+                    wtsCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(idBytes);
+                    return wtsCacheId != 0;
+                }
+
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                pin.Free();
+            }
+        }
 
         private static readonly uint[] StandardThumbCacheBuckets = [16, 32, 48, 96, 256, 768, 1280, 1920, 2560];
         private static readonly ConcurrentDictionary<uint, uint> ActiveSpilloverMap = new();
@@ -226,7 +292,7 @@ namespace WinThumbsPreloader
                 IShellItem? dirItem = GetOrCreateParentShellItem(item.FullPath, item.ParentDirectory, item.RelativeName);
                 if (dirItem != null)
                 {
-                    ExtractSizesForShellItem(dirItem, item.FullPath, sizes, item.IsNetworkPath);
+                    ExtractSizesForShellItem(dirItem, item.FullPath, sizes, item.IsNetworkPath, isDirectory: true, catalogPath: item.FullPath);
                     return;
                 }
             }
@@ -259,7 +325,7 @@ namespace WinThumbsPreloader
 
             try
             {
-                ExtractSizesForShellItem(shellItem, item.FullPath, sizes, item.IsNetworkPath);
+                ExtractSizesForShellItem(shellItem, item.FullPath, sizes, item.IsNetworkPath, isDirectory: item.IsDirectory, catalogPath: item.FullPath);
             }
             finally
             {
@@ -291,7 +357,8 @@ namespace WinThumbsPreloader
 
             try
             {
-                ExtractSizesForShellItem(shellItem, resolved, sizes, isNetwork);
+                bool isDir = Directory.Exists(resolved);
+                ExtractSizesForShellItem(shellItem, resolved, sizes, isNetwork, isDirectory: isDir, catalogPath: resolved);
             }
             finally
             {
@@ -324,7 +391,8 @@ namespace WinThumbsPreloader
 
             try
             {
-                ExtractSizesForShellItem(shellItem, relativePath, sizes, isNetwork);
+                string fullCatalogPath = Path.Combine(basePath, relativePath);
+                ExtractSizesForShellItem(shellItem, relativePath, sizes, isNetwork, isDirectory: Directory.Exists(fullCatalogPath), catalogPath: fullCatalogPath);
             }
             finally
             {
@@ -332,96 +400,141 @@ namespace WinThumbsPreloader
             }
         }
 
-        private static void ExtractSizesForShellItem(IShellItem shellItem, string displayPath, uint[] sizes, bool isNetworkPath)
+        private static void ExtractSizesForShellItem(
+            IShellItem shellItem,
+            string displayPath,
+            uint[] sizes,
+            bool isNetworkPath,
+            bool isDirectory = false,
+            string? catalogPath = null)
         {
             IThumbnailCache? tbCache = GetOrCreateThreadLocalCache();
+            var writerQueue = !string.IsNullOrWhiteSpace(catalogPath) ? GetActiveCatalogWriterQueue() : null;
+            ulong capturedCacheId = 0;
+            byte[]? wtsIdBuffer = writerQueue != null ? new byte[16] : null;
+            GCHandle wtsIdPin = wtsIdBuffer != null ? GCHandle.Alloc(wtsIdBuffer, GCHandleType.Pinned) : default;
+            IntPtr wtsIdPtr = wtsIdPin.IsAllocated ? wtsIdPin.AddrOfPinnedObject() : IntPtr.Zero;
 
-            foreach (uint size in sizes)
+            try
             {
-                if (size == 0)
-                    continue;
-
-                bool succeeded = false;
-
-                if (tbCache != null)
+                foreach (uint size in sizes)
                 {
-                    // 1. Fast check if high-quality thumbnail is already in Windows Thumbnail Cache
-                    int hrCheck = tbCache.GetThumbnail(
-                        shellItem,
-                        size,
-                        WTS_FLAGS.WTS_INCACHEONLY,
-                        IntPtr.Zero,
-                        out WTS_CACHEFLAGS outFlags,
-                        IntPtr.Zero);
-
-                    if (hrCheck >= 0 &&
-                        (outFlags & WTS_CACHEFLAGS.WTS_CACHED) != 0 &&
-                        (outFlags & WTS_CACHEFLAGS.WTS_LOWQUALITY) == 0)
-                    {
-                        Interlocked.Increment(ref CachedHitsCount);
+                    if (size == 0)
                         continue;
-                    }
 
-                    // 2. Resolve target bucket (spills over e.g. 256 -> 768 if thumbcache_256.db >= 1.6 GB)
-                    uint extractSize = GetActiveExtractionSize(size);
+                    bool succeeded = false;
+                    IntPtr idOutPtr = capturedCacheId == 0 ? wtsIdPtr : IntPtr.Zero;
 
-                    // 3. Try fast in-proc extraction first with WTS_SLOWRECLAIM (high retention in thumbcache_idx.db);
-                    // if in-proc fails, fall back to out-of-proc WTS_EXTRACT | WTS_SLOWRECLAIM
-                    int hrInProc = tbCache.GetThumbnail(
-                        shellItem,
-                        extractSize,
-                        WTS_FLAGS.WTS_EXTRACTINPROC | WTS_FLAGS.WTS_SLOWRECLAIM,
-                        IntPtr.Zero,
-                        out _,
-                        IntPtr.Zero);
-
-                    if (hrInProc >= 0)
+                    if (tbCache != null)
                     {
-                        succeeded = true;
-                        Interlocked.Increment(ref ExtractedCount);
-                    }
-                    else if (hrInProc == E_ACCESSDENIED || hrInProc == RPC_E_DISCONNECTED)
-                    {
-                        break;
-                    }
+                        // 1. Fast check if high-quality thumbnail is already in Windows Thumbnail Cache
+                        int hrCheck = tbCache.GetThumbnail(
+                            shellItem,
+                            size,
+                            WTS_FLAGS.WTS_INCACHEONLY,
+                            IntPtr.Zero,
+                            out WTS_CACHEFLAGS outFlags,
+                            idOutPtr);
 
-                    if (!succeeded)
-                    {
-                        int hrExtract = tbCache.GetThumbnail(
+                        if (hrCheck >= 0 &&
+                            (outFlags & WTS_CACHEFLAGS.WTS_CACHED) != 0 &&
+                            (outFlags & WTS_CACHEFLAGS.WTS_LOWQUALITY) == 0)
+                        {
+                            if (capturedCacheId == 0 && wtsIdBuffer != null)
+                            {
+                                capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                            }
+                            Interlocked.Increment(ref CachedHitsCount);
+                            continue;
+                        }
+
+                        // 2. Resolve target bucket (spills over e.g. 256 -> 768 if thumbcache_256.db >= 1.6 GB)
+                        uint extractSize = GetActiveExtractionSize(size);
+                        idOutPtr = capturedCacheId == 0 ? wtsIdPtr : IntPtr.Zero;
+
+                        // 3. Try fast in-proc extraction first with WTS_SLOWRECLAIM (high retention in thumbcache_idx.db);
+                        // if in-proc fails, fall back to out-of-proc WTS_EXTRACT | WTS_SLOWRECLAIM
+                        int hrInProc = tbCache.GetThumbnail(
                             shellItem,
                             extractSize,
-                            WTS_FLAGS.WTS_EXTRACT | WTS_FLAGS.WTS_SLOWRECLAIM,
+                            WTS_FLAGS.WTS_EXTRACTINPROC | WTS_FLAGS.WTS_SLOWRECLAIM,
                             IntPtr.Zero,
                             out _,
-                            IntPtr.Zero);
+                            idOutPtr);
 
-                        if (hrExtract >= 0)
+                        if (hrInProc >= 0)
                         {
                             succeeded = true;
+                            if (capturedCacheId == 0 && wtsIdBuffer != null)
+                            {
+                                capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                            }
                             Interlocked.Increment(ref ExtractedCount);
                         }
-                        else if (hrExtract == E_ACCESSDENIED)
+                        else if (hrInProc == E_ACCESSDENIED || hrInProc == RPC_E_DISCONNECTED)
                         {
                             break;
+                        }
+
+                        if (!succeeded)
+                        {
+                            idOutPtr = capturedCacheId == 0 ? wtsIdPtr : IntPtr.Zero;
+                            int hrExtract = tbCache.GetThumbnail(
+                                shellItem,
+                                extractSize,
+                                WTS_FLAGS.WTS_EXTRACT | WTS_FLAGS.WTS_SLOWRECLAIM,
+                                IntPtr.Zero,
+                                out _,
+                                idOutPtr);
+
+                            if (hrExtract >= 0)
+                            {
+                                succeeded = true;
+                                if (capturedCacheId == 0 && wtsIdBuffer != null)
+                                {
+                                    capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                                }
+                                Interlocked.Increment(ref ExtractedCount);
+                            }
+                            else if (hrExtract == E_ACCESSDENIED)
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    // 4. Fallback via IShellItemImageFactory (critical for network shares \\server\share, mapped drives, and out-of-proc handlers)
+                    if (!succeeded)
+                    {
+                        uint fallbackSize = GetActiveExtractionSize(size);
+                        if (TryExtractViaShellItemImageFactory(shellItem, fallbackSize, isNetworkPath, out bool wasCacheHit))
+                        {
+                            if (capturedCacheId == 0 && writerQueue != null)
+                            {
+                                WinThumbsPreloader.Services.ThumbnailIdResolver.TryGetThumbnailCacheId(shellItem, out capturedCacheId);
+                            }
+                            if (wasCacheHit)
+                                Interlocked.Increment(ref CachedHitsCount);
+                            else
+                                Interlocked.Increment(ref ExtractedCount);
+                        }
+                        else if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
+                        {
+                            WriteLine($"GetThumbnail failed on path '{displayPath}' for size {size}", LoggingFrequency.DebugLogging);
                         }
                     }
                 }
 
-                // 4. Fallback via IShellItemImageFactory (critical for network shares \\server\share, mapped drives, and out-of-proc handlers)
-                if (!succeeded)
+                if (writerQueue != null && capturedCacheId != 0 && !string.IsNullOrWhiteSpace(catalogPath))
                 {
-                    uint fallbackSize = GetActiveExtractionSize(size);
-                    if (TryExtractViaShellItemImageFactory(shellItem, fallbackSize, isNetworkPath, out bool wasCacheHit))
-                    {
-                        if (wasCacheHit)
-                            Interlocked.Increment(ref CachedHitsCount);
-                        else
-                            Interlocked.Increment(ref ExtractedCount);
-                    }
-                    else if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
-                    {
-                        WriteLine($"GetThumbnail failed on path '{displayPath}' for size {size}", LoggingFrequency.DebugLogging);
-                    }
+                    writerQueue.Enqueue(catalogPath, capturedCacheId, isDirectory, 0);
+                }
+            }
+            finally
+            {
+                if (wtsIdPin.IsAllocated)
+                {
+                    wtsIdPin.Free();
                 }
             }
         }
@@ -681,6 +794,7 @@ namespace WinThumbsPreloader
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHCreateItemFromParsingName(
             [In][MarshalAs(UnmanagedType.LPWStr)] string pszPath,
             [In] IntPtr pbc,
@@ -688,6 +802,7 @@ namespace WinThumbsPreloader
             [Out][MarshalAs(UnmanagedType.Interface, IidParameterIndex = 2)] out IShellItem? ppv);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHCreateItemFromRelativeName(
             [In][MarshalAs(UnmanagedType.Interface)] IShellItem psiParent,
             [In][MarshalAs(UnmanagedType.LPWStr)] string pszName,
@@ -696,20 +811,24 @@ namespace WinThumbsPreloader
             [Out][MarshalAs(UnmanagedType.Interface, IidParameterIndex = 3)] out IShellItem? ppv);
 
         [DllImport("shell32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHGetIDListFromObject(
             [In, MarshalAs(UnmanagedType.IUnknown)] object punk,
             out IntPtr ppidl);
 
         [DllImport("shell32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint ILGetSize(IntPtr pidl);
 
         [DllImport("shell32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHCreateItemFromIDList(
             [In] byte[] pidl,
             [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid,
             [Out, MarshalAs(UnmanagedType.Interface, IidParameterIndex = 1)] out IShellItem? ppv);
 
         [DllImport("gdi32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DeleteObject(IntPtr hObject);
 
