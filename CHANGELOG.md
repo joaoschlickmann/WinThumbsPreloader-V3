@@ -4,6 +4,19 @@ All notable changes to **WinThumbsPreloader** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.0] - 2026-12-07
+
+### Added
+- **Orphan Thumbnail Cleanup & Fail-Closed Disconnected Drive Protection**:
+  - **SQLite Thumbnail Catalog (`NativeSqlite`, `ThumbnailCatalogStore`, `ThumbnailCatalogIndexer`, `ThumbnailCatalogWriterQueue`)**: Added a zero-dependency local catalog at `%LocalAppData%\WinThumbsPreloader\Catalog\thumb-catalog.db` powered by Windows 10/11 built-in `winsqlite3.dll` (`System32`, WAL mode), recording non-blocking passive thumbnail hashes during normal preloading alongside an explicit metadata-only connected drive indexer (`PKEY_ThumbnailCacheId`, skipping OneDrive/cloud placeholders without hydration and canonicalizing NTFS junction targets).
+  - **Hardware & Network Volume Identity (`VolumeIdentityService`)**: Classifies fixed local disks, USB/external removable drives (`IOCTL_STORAGE_QUERY_PROPERTY` / `FindFirstVolumeW`), and persistent/remembered/session-mapped network shares (`WNetOpenEnumW`, `WNetGetConnectionW`, `HKCU\Network`) with bounded non-blocking offline UNC probes.
+  - **Fail-Closed Binary Compaction & Logical Eviction (`ThumbCacheBinaryCodec`, `OrphanThumbnailService`, `RestartManagerHelper`)**: Performs 4-tier classification (**Alive**, **Protected Offline/Pinned**, **Confirmed Orphans**, **Unattributed Legacy**) where entries on disconnected USB drives, offline network shares, pinned volumes, or any volume encountering transient errors or mid-run disconnections are strictly preserved, while `Unattributed Legacy` entries remain opt-in (`false` by default). Supports physical **Compact** (rewriting contiguous `CMMM` streams with `HeaderCrc64` validation and `IMMM` v32 slot tombstones) and **Logical Only** cleanup modes with Restart Manager lock lookup, session-isolated Explorer shutdown and unelevated restart, rollback snapshots, cross-process maintenance locking (`.orphan_maintenance.lock`), and post-cleanup backup sync / suppression guards.
+  - **Scheduled Orphan Cleanup, CLI & WebUI (`OrphanScheduleService`, `Options`, `Program`, `WebBridge`, `OrphanCleanupPanel`, `CacheView`, `AboutTab`)**: Added the fail-closed Task Scheduler task `WinThumbsPreloaderOrphanCleanup`, CLI switches `-catalog` and `-clean-orphans` (`-dry-run`, `-compact`, `-logical-only`, `-no-sync-backup`), 9 typed `cache.*` WebBridge IPC commands, and the `Orphan Cleanup & Disconnected Drive Protection` panel inside **Cache Manager**.
+
+### Security & Testing
+- **Offline Drive, Binary & IPC Hardening**: Enforced `IMMM` v32 and `CMMM` v32 header + `HeaderCrc64` verification, `thumbcache_idx.db`-last atomic swap/rollback ordering, NTFS reparse/junction guards on catalog, staging, and WAL sidecars, `[DefaultDllImportSearchPaths(DllImportSearchPath.System32)]` on P/Invokes, strict JSON IPC type validation, and SessionId/LUA Explorer restarts.
+- **Automated Test Coverage**: Added `ThumbCacheBinaryCodecTests`, `VolumeIdentityServiceTests`, `ThumbnailCatalogStoreTests`, `ThumbnailCatalogIndexerTests`, `OrphanThumbnailServiceTests`, `OrphanCleanupAtomicTests`, and Vitest + `vitest-axe` `OrphanCleanupPanel.test.tsx` tests covering offline USB/NAS protection, mid-analysis disconnects, atomic rollback, and WCAG 2.1 AA compliance.
+
 ## [3.5.0] - 2026-12-07
 
 ### Added
