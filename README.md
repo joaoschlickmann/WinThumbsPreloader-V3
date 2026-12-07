@@ -114,7 +114,7 @@ Building upon the foundation of **v1** (core preloading and Explorer context men
 ## Installation
 
 ### Option 1: Installer (Recommended)
-1. Run `WinThumbsPreloader-3.6.0-setup.exe` (located in `InnoSetup/Output/` when compiled locally, or from the [Releases page](https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases)).
+1. Run `WinThumbsPreloader-3.6.1-setup.exe` (located in `InnoSetup/Output/` when compiled locally, or from the [Releases page](https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases)).
 2. The installer registers the Windows Explorer right-click context menus for **Folders**, **Folder Backgrounds**, and **Drives**, configures `SilentCleanup` cache protection, and adds `WinThumbsPreloader` to your system `PATH`.
 
 ### Option 2: Standalone Executable
@@ -215,7 +215,7 @@ dotnet test "WinThumbsPreloader\WinThumbsPreloader.sln" --locked-mode
 dotnet build "WinThumbsPreloader\WinThumbsPreloader.csproj" -c Release -r win-x64 --no-self-contained
 .\scripts\build-codecs.ps1 -Configuration Release -SkipPdfiumDownload -CopyToOutput
 
-# Compile the Inno Setup installer (outputs to InnoSetup\Output\WinThumbsPreloader-3.6.0-setup.exe)
+# Compile the Inno Setup installer (outputs to InnoSetup\Output\WinThumbsPreloader-3.6.1-setup.exe)
 ISCC.exe "InnoSetup\installer.iss"
 ```
 

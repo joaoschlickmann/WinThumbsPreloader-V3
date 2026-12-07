@@ -388,7 +388,7 @@ describe('Shell, Core Views & Theme Accessibility', () => {
       act(() => {
         dispatchSyntheticBridgeEvent('update:available', {
           state: 'UpdateAvailable',
-          currentVersion: '3.6.0',
+          currentVersion: '3.6.1',
           latestVersion: '3.7.0',
           releaseTag: 'v3.7.0',
           releasePageUrl:

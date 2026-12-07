@@ -4,6 +4,18 @@ All notable changes to **WinThumbsPreloader** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-07
+
+### Changed
+- **Virtual/Cloud Drive Auto-Exclusion (`VolumeIdentityService`, `ThumbnailCatalogIndexer`)**: Added `QueryDosDeviceW` and virtual/cloud drive classification (`IsVirtualOrCloudDrive`) so cloud-streaming drives such as Google Drive for Desktop (`0x19831116`), Dokan/WinFsp/CbFs/SUBST, and virtual non-disk targets are skipped during default auto-cataloging while remaining protected in volume snapshots and orphan analysis.
+- **High-Throughput Parallel Cataloging (`ThumbnailIdResolver.ShellIdSession`, `DirectoryScanner`, `ThumbnailCatalogStore`, `ThumbnailCatalogIndexer`)**: Replaced per-file `SHGetPropertyStoreFromParsingName` + ancestor reparse checks with multi-threaded scanning, parallel STA workers using parent-cached `IShellItem2.GetUInt64`, zero-syscall `FileSystemEntry` attribute/timestamp reading, directory pruning (`Windows`, `Program Files`, `ProgramData`, `AppData\Local\Temp`, `node_modules`, `.git`), unchanged-file timestamp skipping (`GetIndexedFileTimestampsForVolume`), and a persistent bulk SQLite WAL session (`BulkUpsertSession`).
+
+### Fixed
+- **Prominent Cancel Button & Live Cataloging Telemetry (`OrphanCleanupPanel`, `OrphanThumbnailService`, `WebBridge`, `types`, `mockBridge`)**: Replaced the faint header `Cancel` action with a danger-styled **Cancel** button inside the active progress card, emitted immediate `Canceling` status from `CancelActiveJob()`, and surfaced smooth intra-drive progress, live throughput (`items/s`), and periodic catalog stats refreshes.
+
+### Testing
+- **Catalog Performance, Cloud Detection & Cancel UX Coverage**: Added regression tests across `VolumeIdentityServiceTests`, `ThumbnailCatalogIndexerTests`, and `OrphanCleanupPanel.test.tsx` (`7` new tests) verifying cloud drive exclusion, directory pruning, unchanged-file skips, `ShellIdSession` hash parity, immediate job cancellation, and Dark/Light accessibility.
+
 ## [3.6.0] - 2026-12-07
 
 ### Added
