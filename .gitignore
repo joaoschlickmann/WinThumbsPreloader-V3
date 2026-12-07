@@ -427,3 +427,6 @@ FodyWeavers.xsd
 /WinThumbsCodecs/prebuilt/
 /artifacts/cache/
 *.old
+
+# Local Antigravity workspace agent manifests
+/.agents/
