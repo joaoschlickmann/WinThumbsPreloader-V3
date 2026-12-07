@@ -168,6 +168,45 @@ namespace WinThumbsPreloader.Services
             conn.CheckpointTruncate();
         }
 
+        private const string UpsertVolumeSql = """
+            INSERT INTO volumes (
+                volume_id, volume_kind, volume_guid, volume_serial, unc_root,
+                last_mount_letter, label, first_seen_utc, last_seen_online_utc, is_pinned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+            ON CONFLICT(volume_id) DO UPDATE SET
+                volume_kind = CASE WHEN excluded.volume_kind != 4 THEN excluded.volume_kind ELSE volumes.volume_kind END,
+                volume_guid = COALESCE(excluded.volume_guid, volumes.volume_guid),
+                volume_serial = COALESCE(excluded.volume_serial, volumes.volume_serial),
+                unc_root = COALESCE(excluded.unc_root, volumes.unc_root),
+                last_mount_letter = COALESCE(excluded.last_mount_letter, volumes.last_mount_letter),
+                label = COALESCE(excluded.label, volumes.label),
+                last_seen_online_utc = CASE
+                    WHEN excluded.last_seen_online_utc > volumes.last_seen_online_utc
+                    THEN excluded.last_seen_online_utc
+                    ELSE volumes.last_seen_online_utc
+                END;
+            """;
+
+        private const string UpsertEntrySql = """
+            INSERT INTO catalog_entries (
+                cache_hash, volume_id, relative_path, is_directory, last_write_utc_ticks, last_seen_utc
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(cache_hash, volume_id, relative_path) DO UPDATE SET
+                is_directory = excluded.is_directory,
+                last_write_utc_ticks = excluded.last_write_utc_ticks,
+                last_seen_utc = excluded.last_seen_utc;
+            """;
+
+        private const string UpsertMetaSql = """
+            INSERT INTO catalog_meta (key, value) VALUES ('last_indexed_utc_ticks', ?1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """;
+
+        public BulkUpsertSession BeginBulkUpsertSession()
+        {
+            return new BulkUpsertSession(OpenConfiguredConnection());
+        }
+
         public void UpsertVolumesAndEntriesBatch(
             IReadOnlyCollection<VolumeDescriptor> volumes,
             IReadOnlyCollection<CatalogEntryUpsert> entries,
@@ -180,31 +219,83 @@ namespace WinThumbsPreloader.Services
             if (volumes.Count == 0 && entries.Count == 0 && !recordLastIndexedUtcTicks.HasValue)
                 return;
 
-            long nowTicks = DateTime.UtcNow.Ticks;
+            using BulkUpsertSession session = BeginBulkUpsertSession();
+            session.CommitBatch(volumes, entries, recordLastIndexedUtcTicks, cancellationToken);
+        }
 
-            using NativeSqliteConnection conn = OpenConfiguredConnection();
-            using NativeSqliteTransaction tx = conn.BeginImmediateTransaction();
+        private static void BindAndStepVolume(NativeSqliteStatement volStmt, VolumeDescriptor vol, long nowTicks)
+        {
+            long seenOnline = vol.Status == VolumeProbeStatus.Online ? nowTicks : 0L;
+            volStmt.ResetAndClearBindings();
+            volStmt.BindText(1, vol.VolumeId);
+            volStmt.BindInt(2, (int)vol.Kind);
+            volStmt.BindText(3, vol.VolumeGuid);
+            if (vol.VolumeSerialNumber.HasValue)
+                volStmt.BindInt64(4, unchecked((long)vol.VolumeSerialNumber.Value));
+            else
+                volStmt.BindNull(4);
+            volStmt.BindText(5, vol.UncRoot);
+            volStmt.BindText(6, vol.DriveLetter);
+            volStmt.BindText(7, vol.Label);
+            volStmt.BindInt64(8, nowTicks);
+            volStmt.BindInt64(9, seenOnline);
+            volStmt.ExecuteStep();
+        }
 
-            if (volumes.Count > 0)
+        private static void BindAndStepEntry(NativeSqliteStatement entryStmt, CatalogEntryUpsert entry, long nowTicks)
+        {
+            entryStmt.ResetAndClearBindings();
+            entryStmt.BindUInt64(1, entry.CacheHash);
+            entryStmt.BindText(2, entry.VolumeId);
+            entryStmt.BindText(3, entry.RelativePath ?? string.Empty);
+            entryStmt.BindInt(4, entry.IsDirectory ? 1 : 0);
+            entryStmt.BindInt64(5, entry.LastWriteUtcTicks);
+            entryStmt.BindInt64(6, entry.LastSeenUtcTicks > 0 ? entry.LastSeenUtcTicks : nowTicks);
+            entryStmt.ExecuteStep();
+        }
+
+        /// <summary>
+        /// Persistent single-connection WAL session with prepared statements for high-throughput bulk catalog commits.
+        /// </summary>
+        public sealed class BulkUpsertSession : IDisposable
+        {
+            private readonly NativeSqliteConnection _conn;
+            private readonly NativeSqliteStatement _volStmt;
+            private readonly NativeSqliteStatement _entryStmt;
+            private NativeSqliteStatement? _metaStmt;
+            private bool _disposed;
+
+            internal BulkUpsertSession(NativeSqliteConnection conn)
             {
-                using NativeSqliteStatement volStmt = conn.Prepare("""
-                    INSERT INTO volumes (
-                        volume_id, volume_kind, volume_guid, volume_serial, unc_root,
-                        last_mount_letter, label, first_seen_utc, last_seen_online_utc, is_pinned
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
-                    ON CONFLICT(volume_id) DO UPDATE SET
-                        volume_kind = CASE WHEN excluded.volume_kind != 4 THEN excluded.volume_kind ELSE volumes.volume_kind END,
-                        volume_guid = COALESCE(excluded.volume_guid, volumes.volume_guid),
-                        volume_serial = COALESCE(excluded.volume_serial, volumes.volume_serial),
-                        unc_root = COALESCE(excluded.unc_root, volumes.unc_root),
-                        last_mount_letter = COALESCE(excluded.last_mount_letter, volumes.last_mount_letter),
-                        label = COALESCE(excluded.label, volumes.label),
-                        last_seen_online_utc = CASE
-                            WHEN excluded.last_seen_online_utc > volumes.last_seen_online_utc
-                            THEN excluded.last_seen_online_utc
-                            ELSE volumes.last_seen_online_utc
-                        END;
-                    """);
+                _conn = conn;
+                try
+                {
+                    _volStmt = _conn.Prepare(UpsertVolumeSql);
+                    _entryStmt = _conn.Prepare(UpsertEntrySql);
+                }
+                catch
+                {
+                    _volStmt?.Dispose();
+                    _conn.Dispose();
+                    throw;
+                }
+            }
+
+            public void CommitBatch(
+                IReadOnlyCollection<VolumeDescriptor> volumes,
+                IReadOnlyCollection<CatalogEntryUpsert> entries,
+                long? recordLastIndexedUtcTicks = null,
+                CancellationToken cancellationToken = default)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                ArgumentNullException.ThrowIfNull(volumes);
+                ArgumentNullException.ThrowIfNull(entries);
+
+                if (volumes.Count == 0 && entries.Count == 0 && !recordLastIndexedUtcTicks.HasValue)
+                    return;
+
+                long nowTicks = DateTime.UtcNow.Ticks;
+                using NativeSqliteTransaction tx = _conn.BeginImmediateTransaction();
 
                 foreach (VolumeDescriptor vol in volumes)
                 {
@@ -212,36 +303,8 @@ namespace WinThumbsPreloader.Services
                     if (string.IsNullOrWhiteSpace(vol.VolumeId))
                         continue;
 
-                    long seenOnline = vol.Status == VolumeProbeStatus.Online ? nowTicks : 0L;
-
-                    volStmt.ResetAndClearBindings();
-                    volStmt.BindText(1, vol.VolumeId);
-                    volStmt.BindInt(2, (int)vol.Kind);
-                    volStmt.BindText(3, vol.VolumeGuid);
-                    if (vol.VolumeSerialNumber.HasValue)
-                        volStmt.BindInt64(4, unchecked((long)vol.VolumeSerialNumber.Value));
-                    else
-                        volStmt.BindNull(4);
-                    volStmt.BindText(5, vol.UncRoot);
-                    volStmt.BindText(6, vol.DriveLetter);
-                    volStmt.BindText(7, vol.Label);
-                    volStmt.BindInt64(8, nowTicks);
-                    volStmt.BindInt64(9, seenOnline);
-                    volStmt.ExecuteStep();
+                    BindAndStepVolume(_volStmt, vol, nowTicks);
                 }
-            }
-
-            if (entries.Count > 0)
-            {
-                using NativeSqliteStatement entryStmt = conn.Prepare("""
-                    INSERT INTO catalog_entries (
-                        cache_hash, volume_id, relative_path, is_directory, last_write_utc_ticks, last_seen_utc
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(cache_hash, volume_id, relative_path) DO UPDATE SET
-                        is_directory = excluded.is_directory,
-                        last_write_utc_ticks = excluded.last_write_utc_ticks,
-                        last_seen_utc = excluded.last_seen_utc;
-                    """);
 
                 foreach (CatalogEntryUpsert entry in entries)
                 {
@@ -249,28 +312,56 @@ namespace WinThumbsPreloader.Services
                     if (entry.CacheHash == 0 || string.IsNullOrWhiteSpace(entry.VolumeId))
                         continue;
 
-                    entryStmt.ResetAndClearBindings();
-                    entryStmt.BindUInt64(1, entry.CacheHash);
-                    entryStmt.BindText(2, entry.VolumeId);
-                    entryStmt.BindText(3, entry.RelativePath ?? string.Empty);
-                    entryStmt.BindInt(4, entry.IsDirectory ? 1 : 0);
-                    entryStmt.BindInt64(5, entry.LastWriteUtcTicks);
-                    entryStmt.BindInt64(6, entry.LastSeenUtcTicks > 0 ? entry.LastSeenUtcTicks : nowTicks);
-                    entryStmt.ExecuteStep();
+                    BindAndStepEntry(_entryStmt, entry, nowTicks);
                 }
+
+                if (recordLastIndexedUtcTicks.HasValue)
+                {
+                    _metaStmt ??= _conn.Prepare(UpsertMetaSql);
+                    _metaStmt.ResetAndClearBindings();
+                    _metaStmt.BindText(1, recordLastIndexedUtcTicks.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    _metaStmt.ExecuteStep();
+                }
+
+                tx.Commit();
             }
 
-            if (recordLastIndexedUtcTicks.HasValue)
+            public void Dispose()
             {
-                using NativeSqliteStatement metaStmt = conn.Prepare("""
-                    INSERT INTO catalog_meta (key, value) VALUES ('last_indexed_utc_ticks', ?1)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-                    """);
-                metaStmt.BindText(1, recordLastIndexedUtcTicks.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                metaStmt.ExecuteStep();
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                try { _metaStmt?.Dispose(); } catch { }
+                try { _entryStmt.Dispose(); } catch { }
+                try { _volStmt.Dispose(); } catch { }
+                try { _conn.Dispose(); } catch { }
+            }
+        }
+
+        public Dictionary<string, long> GetIndexedFileTimestampsForVolume(
+            string volumeId,
+            CancellationToken cancellationToken = default)
+        {
+            var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(volumeId))
+                return result;
+
+            using NativeSqliteConnection conn = OpenConfiguredConnection();
+            using NativeSqliteStatement stmt = conn.Prepare("""
+                SELECT relative_path, last_write_utc_ticks
+                FROM catalog_entries
+                WHERE volume_id = ?1;
+                """);
+            stmt.BindText(1, volumeId);
+
+            while (stmt.StepRow())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result[stmt.GetString(0)] = stmt.GetInt64(1);
             }
 
-            tx.Commit();
+            return result;
         }
 
         public IReadOnlyList<CatalogVolumeRecord> GetAllVolumes()

@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -14,10 +15,15 @@ namespace WinThumbsPreloader.Services
     public sealed class CatalogIndexProgress
     {
         public string Phase { get; init; } = "Scanning";
+        public string CurrentRoot { get; init; } = string.Empty;
         public int RootsTotal { get; init; }
         public int RootsCompleted { get; init; }
+        public long RootItemsProcessed { get; init; }
         public long ItemsScanned { get; init; }
         public long ItemsCataloged { get; init; }
+        public long ItemsSkippedUnchanged { get; init; }
+        public int SkippedVirtualDrivesCount { get; init; }
+        public double ItemsPerSecond { get; init; }
         public string CurrentPath { get; init; } = string.Empty;
     }
 
@@ -27,6 +33,8 @@ namespace WinThumbsPreloader.Services
         public bool Canceled { get; init; }
         public long ItemsScanned { get; init; }
         public long ItemsCataloged { get; init; }
+        public long ItemsSkippedUnchanged { get; init; }
+        public int SkippedVirtualDrivesCount { get; init; }
         public int VolumesUpdated { get; init; }
         public long ElapsedMs { get; init; }
         public string? FailureReason { get; init; }
@@ -34,18 +42,58 @@ namespace WinThumbsPreloader.Services
 
     /// <summary>
     /// Fast, read-only metadata-only connected drive indexer that populates <see cref="ThumbnailCatalogStore"/>
-    /// using <see cref="DirectoryScanner"/> and <see cref="ThumbnailIdResolver"/> without generating thumbnails
-    /// or hydrating cloud-only placeholders.
+    /// using parallel <see cref="DirectoryScanner"/> traversal, STA <see cref="ThumbnailIdResolver.ShellIdSession"/>
+    /// workers, unchanged-file timestamp pruning, and a persistent bulk SQLite WAL session without generating
+    /// thumbnails or hydrating cloud-only placeholders.
     /// </summary>
     [SupportedOSPlatform("windows")]
     public sealed class ThumbnailCatalogIndexer
     {
         private const int FileAttributeRecallOnOpen = 0x00040000;
         private const int FileAttributeRecallOnDataAccess = 0x00400000;
-        private const int BatchCommitSize = 250;
+        private const int BulkBatchCommitSize = 2000;
+        private const long ProgressThrottleMs = 250;
+
+        private static readonly HashSet<string> AlwaysPrunedLeafDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "node_modules",
+            ".git",
+            ".vs",
+            "__pycache__",
+            ".nuget",
+            "WinSxS",
+            "$Recycle.Bin",
+            "System Volume Information"
+        };
+
+        private static readonly string[] DriveRootSystemPrefixes =
+        {
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "Recovery",
+            "PerfLogs",
+            "MSOCache",
+            "Config.Msi"
+        };
+
+        private static readonly string[] DriveRootAppDataSubpaths =
+        {
+            @"\AppData\Local\Temp",
+            @"\AppData\Local\Packages",
+            @"\AppData\Local\Microsoft\Windows\Explorer",
+            @"\AppData\Local\Microsoft\Windows\INetCache",
+            @"\AppData\Local\CrashDumps",
+            @"\AppData\Local\NuGet",
+            @"\AppData\Local\npm-cache",
+            @"\AppData\Local\Programs"
+        };
 
         private readonly ThumbnailCatalogStore _store;
         private readonly IVolumeIdentityProvider _volumeProvider;
+
+        private readonly record struct QueuedCatalogWrite(VolumeDescriptor Volume, CatalogEntryUpsert Entry);
 
         public ThumbnailCatalogIndexer(
             ThumbnailCatalogStore? store = null,
@@ -58,13 +106,39 @@ namespace WinThumbsPreloader.Services
         public IReadOnlyList<string> GetDefaultConnectedLocalRoots(CancellationToken cancellationToken = default)
         {
             IReadOnlyList<VolumeDescriptor> snapshot = _volumeProvider.GetVolumesSnapshot(cancellationToken);
-            return snapshot
-                .Where(v => v.Status == VolumeProbeStatus.Online &&
-                            (v.Kind == VolumeKind.FixedLocal || v.Kind == VolumeKind.ExternalRemovable) &&
-                            !string.IsNullOrWhiteSpace(v.CurrentMountRoot))
-                .Select(v => v.CurrentMountRoot!)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            return SelectDefaultConnectedLocalRoots(snapshot, out _);
+        }
+
+        private static IReadOnlyList<string> SelectDefaultConnectedLocalRoots(
+            IReadOnlyList<VolumeDescriptor> snapshot,
+            out int skippedVirtualCount)
+        {
+            skippedVirtualCount = 0;
+            var roots = new List<string>();
+            var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (VolumeDescriptor v in snapshot)
+            {
+                if (v.Status != VolumeProbeStatus.Online ||
+                    (v.Kind != VolumeKind.FixedLocal && v.Kind != VolumeKind.ExternalRemovable) ||
+                    string.IsNullOrWhiteSpace(v.CurrentMountRoot))
+                {
+                    continue;
+                }
+
+                if (v.IsVirtualOrCloudDrive)
+                {
+                    skippedVirtualCount++;
+                    continue;
+                }
+
+                if (seenRoots.Add(v.CurrentMountRoot))
+                {
+                    roots.Add(v.CurrentMountRoot);
+                }
+            }
+
+            return roots.ToArray();
         }
 
         public async Task<CatalogIndexResult> CatalogRootsAsync(
@@ -75,26 +149,53 @@ namespace WinThumbsPreloader.Services
             var sw = Stopwatch.StartNew();
             long totalScanned = 0;
             long totalCataloged = 0;
-            var touchedVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long totalSkippedUnchanged = 0;
+            int skippedVirtualDrives = 0;
+            var touchedVolumes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                IReadOnlyList<string> targetRoots = roots != null && roots.Count > 0
-                    ? roots.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
-                    : GetDefaultConnectedLocalRoots(cancellationToken);
+                IReadOnlyList<VolumeDescriptor> snapshot = _volumeProvider.GetVolumesSnapshot(cancellationToken);
+                IReadOnlyList<string> targetRoots;
+                if (roots != null && roots.Count > 0)
+                {
+                    targetRoots = roots
+                        .Where(r => !string.IsNullOrWhiteSpace(r))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                }
+                else
+                {
+                    targetRoots = SelectDefaultConnectedLocalRoots(snapshot, out skippedVirtualDrives);
+                }
 
                 if (targetRoots.Count == 0)
                 {
                     return new CatalogIndexResult
                     {
                         Ok = true,
+                        SkippedVirtualDrivesCount = skippedVirtualDrives,
                         ElapsedMs = sw.ElapsedMilliseconds
                     };
                 }
 
-                IReadOnlyList<VolumeDescriptor> snapshot = _volumeProvider.GetVolumesSnapshot(cancellationToken);
+                var canonicalDirCache = new ConcurrentDictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                var timestampsByVolume = new ConcurrentDictionary<string, Lazy<Dictionary<string, long>>>(StringComparer.OrdinalIgnoreCase);
+
+                Dictionary<string, long> GetExistingTimestampsForVolume(string volumeId)
+                {
+                    Lazy<Dictionary<string, long>> lazyMap = timestampsByVolume.GetOrAdd(
+                        volumeId,
+                        id => new Lazy<Dictionary<string, long>>(
+                            () => _store.GetIndexedFileTimestampsForVolume(id, cancellationToken),
+                            LazyThreadSafetyMode.ExecutionAndPublication));
+                    return lazyMap.Value;
+                }
+
+                using ThumbnailCatalogStore.BulkUpsertSession upsertSession = _store.BeginBulkUpsertSession();
+
                 for (int r = 0; r < targetRoots.Count; r++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -105,28 +206,54 @@ namespace WinThumbsPreloader.Services
                         progress?.Report(new CatalogIndexProgress
                         {
                             Phase = "Indexing",
+                            CurrentRoot = root,
                             RootsTotal = targetRoots.Count,
                             RootsCompleted = r + 1,
+                            RootItemsProcessed = 0,
                             ItemsScanned = totalScanned,
                             ItemsCataloged = totalCataloged,
+                            ItemsSkippedUnchanged = totalSkippedUnchanged,
+                            SkippedVirtualDrivesCount = skippedVirtualDrives,
+                            ItemsPerSecond = ComputeRate(totalScanned, sw),
                             CurrentPath = root
                         });
                         continue;
                     }
 
                     bool isDriveRoot = IsDriveRootPath(root);
-                    var channel = Channel.CreateBounded<ScannedItem>(new BoundedChannelOptions(2048)
+
+                    // Pre-warm timestamp index for the primary root volume before scanning
+                    string? rootCanonical = canonicalDirCache.GetOrAdd(root, static p => TryResolveCatalogPathForVolume(p));
+                    if (!string.IsNullOrWhiteSpace(rootCanonical))
+                    {
+                        ResolvedVolumePath? rootVol = _volumeProvider.ResolvePathToVolume(rootCanonical, snapshot);
+                        if (rootVol != null && !string.IsNullOrWhiteSpace(rootVol.Volume.VolumeId))
+                        {
+                            _ = GetExistingTimestampsForVolume(rootVol.Volume.VolumeId);
+                        }
+                    }
+
+                    var scanChannel = Channel.CreateBounded<ScannedItem>(new BoundedChannelOptions(4096)
+                    {
+                        SingleWriter = false,
+                        SingleReader = false,
+                        FullMode = BoundedChannelFullMode.Wait
+                    });
+
+                    var writeChannel = Channel.CreateBounded<QueuedCatalogWrite>(new BoundedChannelOptions(16384)
                     {
                         SingleWriter = false,
                         SingleReader = true,
                         FullMode = BoundedChannelFullMode.Wait
                     });
 
+                    int scannerThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
                     var scanner = new DirectoryScanner(
                         root,
                         includeNestedDirectories: true,
-                        multiThreaded: false,
-                        threadCount: 1);
+                        multiThreaded: true,
+                        threadCount: scannerThreads,
+                        directoryPrunePredicate: dirPath => ShouldPruneDirectory(dirPath, isDriveRoot));
 
                     using var cancelReg = cancellationToken.Register(() => scanner.cancelled = true);
 
@@ -134,7 +261,7 @@ namespace WinThumbsPreloader.Services
                     {
                         try
                         {
-                            scanner.ScanToChannel(channel.Writer, cancellationToken);
+                            scanner.ScanToChannel(scanChannel.Writer, cancellationToken);
                         }
                         catch (OperationCanceledException)
                         {
@@ -142,42 +269,138 @@ namespace WinThumbsPreloader.Services
                         }
                         finally
                         {
-                            channel.Writer.TryComplete();
+                            scanChannel.Writer.TryComplete();
                         }
                     }, cancellationToken);
 
-                    (long rootScanned, long rootCataloged) = await ProcessScannedChannelOnStaAsync(
-                        root,
-                        isDriveRoot,
-                        r,
-                        targetRoots.Count,
-                        totalScanned,
-                        totalCataloged,
-                        channel,
-                        snapshot,
-                        touchedVolumes,
-                        () => scanner.cancelled = true,
-                        progress,
-                        cancellationToken).ConfigureAwait(false);
+                    long rootScanned = 0;
+                    long rootCataloged = 0;
+                    long rootSkippedUnchanged = 0;
+                    long lastReportTickMs = Environment.TickCount64 - ProgressThrottleMs;
+                    string? latestReportedPath = root;
 
-                    totalScanned += rootScanned;
-                    totalCataloged += rootCataloged;
+                    void ReportProgressIfDue(bool force = false)
+                    {
+                        if (progress == null)
+                            return;
 
-                    await scanTask.ConfigureAwait(false);
+                        long nowMs = Environment.TickCount64;
+                        long prevMs = Interlocked.Read(ref lastReportTickMs);
+                        if (!force && nowMs - prevMs < ProgressThrottleMs)
+                            return;
+
+                        if (force || Interlocked.CompareExchange(ref lastReportTickMs, nowMs, prevMs) == prevMs)
+                        {
+                            long curScanned = Interlocked.Read(ref rootScanned);
+                            long curCataloged = Interlocked.Read(ref rootCataloged);
+                            long curSkipped = Interlocked.Read(ref rootSkippedUnchanged);
+                            long aggScanned = totalScanned + curScanned;
+                            long aggCataloged = totalCataloged + curCataloged;
+                            long aggSkipped = totalSkippedUnchanged + curSkipped;
+
+                            progress.Report(new CatalogIndexProgress
+                            {
+                                Phase = "Indexing",
+                                CurrentRoot = root,
+                                RootsTotal = targetRoots.Count,
+                                RootsCompleted = r,
+                                RootItemsProcessed = curScanned,
+                                ItemsScanned = aggScanned,
+                                ItemsCataloged = aggCataloged,
+                                ItemsSkippedUnchanged = aggSkipped,
+                                SkippedVirtualDrivesCount = skippedVirtualDrives,
+                                ItemsPerSecond = ComputeRate(aggScanned, sw),
+                                CurrentPath = Volatile.Read(ref latestReportedPath) ?? root
+                            });
+                        }
+                    }
+
+                    ReportProgressIfDue(force: true);
+
+                    int workerCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+                    int activeWorkers = workerCount;
+                    var workerTasks = new Task[workerCount];
+
+                    for (int w = 0; w < workerCount; w++)
+                    {
+                        int workerIndex = w;
+                        workerTasks[w] = StartCatalogWorkerStaTask(
+                            workerIndex,
+                            isDriveRoot,
+                            scanChannel.Reader,
+                            writeChannel.Writer,
+                            snapshot,
+                            canonicalDirCache,
+                            GetExistingTimestampsForVolume,
+                            touchedVolumes,
+                            itemPath =>
+                            {
+                                Interlocked.Increment(ref rootScanned);
+                                Volatile.Write(ref latestReportedPath, itemPath);
+                                ReportProgressIfDue();
+                            },
+                            () =>
+                            {
+                                Interlocked.Increment(ref rootSkippedUnchanged);
+                                ReportProgressIfDue();
+                            },
+                            () =>
+                            {
+                                Interlocked.Increment(ref rootCataloged);
+                                ReportProgressIfDue();
+                            },
+                            () => scanner.cancelled = true,
+                            () =>
+                            {
+                                if (Interlocked.Decrement(ref activeWorkers) == 0)
+                                {
+                                    writeChannel.Writer.TryComplete();
+                                }
+                            },
+                            cancellationToken);
+                    }
+
+                    Task writerTask = RunBulkWriterAsync(
+                        writeChannel.Reader,
+                        upsertSession,
+                        onFaultOrExit: () =>
+                        {
+                            try { scanner.cancelled = true; } catch { }
+                            writeChannel.Writer.TryComplete();
+                        },
+                        cancellationToken);
+
+                    try
+                    {
+                        await Task.WhenAll(workerTasks).ConfigureAwait(false);
+                        await scanTask.ConfigureAwait(false);
+                        await writerTask.ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        totalScanned += Interlocked.Read(ref rootScanned);
+                        totalCataloged += Interlocked.Read(ref rootCataloged);
+                        totalSkippedUnchanged += Interlocked.Read(ref rootSkippedUnchanged);
+                    }
 
                     progress?.Report(new CatalogIndexProgress
                     {
                         Phase = "Indexing",
+                        CurrentRoot = root,
                         RootsTotal = targetRoots.Count,
                         RootsCompleted = r + 1,
+                        RootItemsProcessed = Interlocked.Read(ref rootScanned),
                         ItemsScanned = totalScanned,
                         ItemsCataloged = totalCataloged,
+                        ItemsSkippedUnchanged = totalSkippedUnchanged,
+                        SkippedVirtualDrivesCount = skippedVirtualDrives,
+                        ItemsPerSecond = ComputeRate(totalScanned, sw),
                         CurrentPath = root
                     });
                 }
 
                 // Update last-indexed timestamp even if zero new items needed writes
-                _store.UpsertVolumesAndEntriesBatch(
+                upsertSession.CommitBatch(
                     Array.Empty<VolumeDescriptor>(),
                     Array.Empty<CatalogEntryUpsert>(),
                     recordLastIndexedUtcTicks: DateTime.UtcNow.Ticks,
@@ -188,6 +411,8 @@ namespace WinThumbsPreloader.Services
                     Ok = true,
                     ItemsScanned = totalScanned,
                     ItemsCataloged = totalCataloged,
+                    ItemsSkippedUnchanged = totalSkippedUnchanged,
+                    SkippedVirtualDrivesCount = skippedVirtualDrives,
                     VolumesUpdated = touchedVolumes.Count,
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
@@ -200,6 +425,8 @@ namespace WinThumbsPreloader.Services
                     Canceled = true,
                     ItemsScanned = totalScanned,
                     ItemsCataloged = totalCataloged,
+                    ItemsSkippedUnchanged = totalSkippedUnchanged,
+                    SkippedVirtualDrivesCount = skippedVirtualDrives,
                     VolumesUpdated = touchedVolumes.Count,
                     ElapsedMs = sw.ElapsedMilliseconds,
                     FailureReason = "Catalog indexing was canceled."
@@ -212,6 +439,8 @@ namespace WinThumbsPreloader.Services
                     Ok = false,
                     ItemsScanned = totalScanned,
                     ItemsCataloged = totalCataloged,
+                    ItemsSkippedUnchanged = totalSkippedUnchanged,
+                    SkippedVirtualDrivesCount = skippedVirtualDrives,
                     VolumesUpdated = touchedVolumes.Count,
                     ElapsedMs = sw.ElapsedMilliseconds,
                     FailureReason = ex.Message
@@ -219,30 +448,27 @@ namespace WinThumbsPreloader.Services
             }
         }
 
-        private Task<(long Scanned, long Cataloged)> ProcessScannedChannelOnStaAsync(
-            string root,
+        private Task StartCatalogWorkerStaTask(
+            int workerIndex,
             bool isDriveRoot,
-            int rootIndex,
-            int rootsTotal,
-            long priorScanned,
-            long priorCataloged,
-            Channel<ScannedItem> channel,
+            ChannelReader<ScannedItem> scanReader,
+            ChannelWriter<QueuedCatalogWrite> writeWriter,
             IReadOnlyList<VolumeDescriptor> snapshot,
-            HashSet<string> touchedVolumes,
+            ConcurrentDictionary<string, string?> canonicalDirCache,
+            Func<string, Dictionary<string, long>> getExistingTimestampsForVolume,
+            ConcurrentDictionary<string, byte> touchedVolumes,
+            Action<string> onScannedItem,
+            Action onSkippedUnchanged,
+            Action onCatalogedItem,
             Action abortScanner,
-            IProgress<CatalogIndexProgress>? progress,
+            Action onWorkerFinished,
             CancellationToken cancellationToken)
         {
-            ChannelReader<ScannedItem> reader = channel.Reader;
-            var tcs = new TaskCompletionSource<(long Scanned, long Cataloged)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var staThread = new Thread(() =>
             {
-                long rootScanned = 0;
-                long rootCataloged = 0;
-                int comCounter = 0;
-                var uniqueVolumes = new Dictionary<string, VolumeDescriptor>(StringComparer.OrdinalIgnoreCase);
-                var pendingUpserts = new Dictionary<(ulong Hash, string VolumeId, string RelPath), CatalogEntryUpsert>();
+                using var shellSession = new ThumbnailIdResolver.ShellIdSession();
 
                 try
                 {
@@ -250,114 +476,255 @@ namespace WinThumbsPreloader.Services
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
-                        bool hasMore = reader.WaitToReadAsync(cancellationToken).AsTask().GetAwaiter().GetResult();
+                        bool hasMore = scanReader.WaitToReadAsync(cancellationToken).AsTask().GetAwaiter().GetResult();
                         if (!hasMore)
                             break;
 
-                        while (reader.TryRead(out ScannedItem item))
+                        while (scanReader.TryRead(out ScannedItem item))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            rootScanned++;
+                            onScannedItem(item.FullPath);
 
                             if (ShouldSkipPath(item.FullPath, isDriveRoot))
                                 continue;
 
-                            if (TryGetCloudPlaceholderOrReparse(item.FullPath, out bool shouldSkip) && shouldSkip)
+                            if (HasCloudPlaceholderOrReparseAttribute(item.Attributes))
                                 continue;
 
-                            string? pathForVolume = TryResolveCatalogPathForVolume(item.FullPath);
-                            if (pathForVolume == null)
-                                continue;
-
-                            if (!ThumbnailIdResolver.TryGetThumbnailCacheId(item.FullPath, out ulong cacheHash, allowSlowFallback: true) ||
-                                cacheHash == 0)
+                            string? pathForVolume;
+                            if (item.IsDirectory)
                             {
-                                continue;
+                                pathForVolume = canonicalDirCache.GetOrAdd(
+                                    item.FullPath,
+                                    static p => TryResolveCatalogPathForVolume(p));
+                            }
+                            else
+                            {
+                                string? parentDir = item.ParentDirectory ?? Path.GetDirectoryName(item.FullPath);
+                                string? canonicalParent = !string.IsNullOrEmpty(parentDir)
+                                    ? canonicalDirCache.GetOrAdd(parentDir, static p => TryResolveCatalogPathForVolume(p))
+                                    : null;
+
+                                if (canonicalParent == null)
+                                {
+                                    pathForVolume = null;
+                                }
+                                else if (string.Equals(canonicalParent, parentDir, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    pathForVolume = item.FullPath;
+                                }
+                                else
+                                {
+                                    string leaf = !string.IsNullOrEmpty(item.RelativeName)
+                                        ? item.RelativeName
+                                        : Path.GetFileName(item.FullPath);
+                                    pathForVolume = Path.Combine(canonicalParent, leaf);
+                                }
                             }
 
-                            comCounter++;
-                            if (comCounter % 200 == 0)
-                            {
-                                ThumbnailPreloader.CleanupCurrentThreadComObjects();
-                            }
+                            if (string.IsNullOrWhiteSpace(pathForVolume))
+                                continue;
 
                             ResolvedVolumePath? resolved = _volumeProvider.ResolvePathToVolume(pathForVolume, snapshot);
                             if (resolved == null || string.IsNullOrWhiteSpace(resolved.Volume.VolumeId))
                                 continue;
 
                             VolumeDescriptor vol = resolved.Volume;
-                            uniqueVolumes.TryAdd(vol.VolumeId, vol);
-                            touchedVolumes.Add(vol.VolumeId);
+                            long writeTicks = item.LastWriteUtcTicks > 0
+                                ? item.LastWriteUtcTicks
+                                : ReadLastWriteUtcTicks(item.FullPath, item.IsDirectory);
 
-                            long writeTicks = ReadLastWriteUtcTicks(item.FullPath, item.IsDirectory);
-                            long nowTicks = DateTime.UtcNow.Ticks;
+                            if (!item.IsDirectory)
+                            {
+                                Dictionary<string, long> existing = getExistingTimestampsForVolume(vol.VolumeId);
+                                if (existing.TryGetValue(resolved.RelativePath, out long prevTicks) && prevTicks == writeTicks)
+                                {
+                                    touchedVolumes.TryAdd(vol.VolumeId, 0);
+                                    onSkippedUnchanged();
+                                    continue;
+                                }
+                            }
 
-                            pendingUpserts[(cacheHash, vol.VolumeId, resolved.RelativePath)] = new CatalogEntryUpsert
+                            if (!shellSession.TryGetThumbnailCacheIdFast(
+                                item.FullPath,
+                                item.ParentDirectory,
+                                item.RelativeName,
+                                out ulong cacheHash) || cacheHash == 0)
+                            {
+                                continue;
+                            }
+
+                            touchedVolumes.TryAdd(vol.VolumeId, 0);
+                            var entry = new CatalogEntryUpsert
                             {
                                 CacheHash = cacheHash,
                                 VolumeId = vol.VolumeId,
                                 RelativePath = resolved.RelativePath,
                                 IsDirectory = item.IsDirectory,
                                 LastWriteUtcTicks = writeTicks,
-                                LastSeenUtcTicks = nowTicks
+                                LastSeenUtcTicks = DateTime.UtcNow.Ticks
                             };
-                            rootCataloged++;
 
-                            if (pendingUpserts.Count >= BatchCommitSize)
-                            {
-                                _store.UpsertVolumesAndEntriesBatch(
-                                    uniqueVolumes.Values.ToArray(),
-                                    pendingUpserts.Values.ToArray(),
-                                    cancellationToken: cancellationToken);
-                                pendingUpserts.Clear();
+                            if (!TryEnqueueWrite(writeWriter, new QueuedCatalogWrite(vol, entry), cancellationToken))
+                                break;
 
-                                progress?.Report(new CatalogIndexProgress
-                                {
-                                    Phase = "Indexing",
-                                    RootsTotal = rootsTotal,
-                                    RootsCompleted = rootIndex,
-                                    ItemsScanned = priorScanned + rootScanned,
-                                    ItemsCataloged = priorCataloged + rootCataloged,
-                                    CurrentPath = item.FullPath
-                                });
-                            }
+                            onCatalogedItem();
                         }
                     }
 
-                    if (pendingUpserts.Count > 0 || uniqueVolumes.Count > 0)
-                    {
-                        _store.UpsertVolumesAndEntriesBatch(
-                            uniqueVolumes.Values.ToArray(),
-                            pendingUpserts.Values.ToArray(),
-                            cancellationToken: cancellationToken);
-                    }
-
-                    tcs.TrySetResult((rootScanned, rootCataloged));
+                    tcs.TrySetResult();
                 }
                 catch (OperationCanceledException oce)
                 {
+                    try { abortScanner(); } catch { }
                     tcs.TrySetCanceled(oce.CancellationToken);
                 }
                 catch (Exception ex)
                 {
+                    try { abortScanner(); } catch { }
                     tcs.TrySetException(ex);
                 }
                 finally
                 {
-                    try { abortScanner(); } catch { }
-                    channel.Writer.TryComplete();
+                    onWorkerFinished();
                     ThumbnailPreloader.CleanupCurrentThreadComObjects();
                 }
             })
             {
                 IsBackground = true,
-                Name = "WTP-CatalogIndexer-STA"
+                Name = $"WTP-CatalogWorker-{workerIndex}"
             };
 
             staThread.SetApartmentState(ApartmentState.STA);
             staThread.Start();
 
             return tcs.Task;
+        }
+
+        private static async Task RunBulkWriterAsync(
+            ChannelReader<QueuedCatalogWrite> writeReader,
+            ThumbnailCatalogStore.BulkUpsertSession upsertSession,
+            Action onFaultOrExit,
+            CancellationToken cancellationToken)
+        {
+            var batchVolumes = new List<VolumeDescriptor>();
+            var batchEntries = new List<CatalogEntryUpsert>(BulkBatchCommitSize);
+            var persistedVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void FlushBatch(bool allowWhenCanceled)
+            {
+                if (batchEntries.Count == 0 && batchVolumes.Count == 0)
+                    return;
+
+                upsertSession.CommitBatch(
+                    batchVolumes,
+                    batchEntries,
+                    cancellationToken: allowWhenCanceled ? CancellationToken.None : cancellationToken);
+
+                batchVolumes.Clear();
+                batchEntries.Clear();
+            }
+
+            try
+            {
+                while (await writeReader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    while (writeReader.TryRead(out QueuedCatalogWrite queued))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        if (persistedVolumes.Add(queued.Volume.VolumeId))
+                            batchVolumes.Add(queued.Volume);
+
+                        batchEntries.Add(queued.Entry);
+
+                        if (batchEntries.Count >= BulkBatchCommitSize)
+                        {
+                            FlushBatch(allowWhenCanceled: false);
+                        }
+                    }
+                }
+
+                FlushBatch(allowWhenCanceled: false);
+            }
+            catch
+            {
+                onFaultOrExit();
+                throw;
+            }
+        }
+
+        private static bool TryEnqueueWrite(
+            ChannelWriter<QueuedCatalogWrite> writer,
+            QueuedCatalogWrite item,
+            CancellationToken cancellationToken)
+        {
+            if (writer.TryWrite(item))
+                return true;
+
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                ValueTask<bool> waitTask = writer.WaitToWriteAsync(cancellationToken);
+                bool canWrite = waitTask.IsCompletedSuccessfully
+                    ? waitTask.Result
+                    : waitTask.AsTask().GetAwaiter().GetResult();
+
+                if (!canWrite)
+                    return false;
+
+                if (writer.TryWrite(item))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static double ComputeRate(long itemsScanned, Stopwatch sw)
+        {
+            double secs = sw.Elapsed.TotalSeconds;
+            return secs > 0.05 ? itemsScanned / secs : 0.0;
+        }
+
+        internal static bool ShouldPruneDirectory(string dirPath, bool isDriveRoot)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath))
+                return true;
+
+            string trimmed = dirPath.TrimEnd('\\', '/');
+            if (trimmed.Length == 0)
+                return false;
+
+            string leaf = Path.GetFileName(trimmed);
+            if (!string.IsNullOrEmpty(leaf) && AlwaysPrunedLeafDirectoryNames.Contains(leaf))
+                return true;
+
+            if (!isDriveRoot)
+                return false;
+
+            string? root = Path.GetPathRoot(trimmed);
+            if (!string.IsNullOrEmpty(root) && trimmed.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            {
+                string relFromRoot = trimmed.Substring(root.Length).TrimStart('\\');
+                foreach (string sysPrefix in DriveRootSystemPrefixes)
+                {
+                    if (string.Equals(relFromRoot, sysPrefix, StringComparison.OrdinalIgnoreCase) ||
+                        relFromRoot.StartsWith(sysPrefix + "\\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            foreach (string appDataSuffix in DriveRootAppDataSubpaths)
+            {
+                if (trimmed.EndsWith(appDataSuffix, StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Contains(appDataSuffix + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         internal static string? TryResolveCatalogPathForVolume(string fullPath)
@@ -396,51 +763,30 @@ namespace WinThumbsPreloader.Services
 
         private static bool ShouldSkipPath(string fullPath, bool isDriveRoot)
         {
+            if (fullPath.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fullPath.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
             if (!isDriveRoot)
                 return false;
 
-            if (fullPath.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                fullPath.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                fullPath.IndexOf(@"\Microsoft\Windows\Explorer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            if (fullPath.IndexOf(@"\Microsoft\Windows\Explorer", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fullPath.IndexOf(@"\WinSxS\", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }
 
-            string? root = Path.GetPathRoot(fullPath);
-            if (!string.IsNullOrEmpty(root))
-            {
-                string winDir = Path.Combine(root, "Windows");
-                if (fullPath.StartsWith(winDir + "\\", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fullPath, winDir, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return ShouldPruneDirectory(fullPath, isDriveRoot: true);
         }
 
-        private static bool TryGetCloudPlaceholderOrReparse(string fullPath, out bool shouldSkip)
+        private static bool HasCloudPlaceholderOrReparseAttribute(FileAttributes attrs)
         {
-            shouldSkip = false;
-            try
-            {
-                FileAttributes attrs = File.GetAttributes(fullPath);
-                int raw = (int)attrs;
-                if ((attrs & FileAttributes.ReparsePoint) != 0 ||
-                    (attrs & FileAttributes.Offline) != 0 ||
-                    (raw & (FileAttributeRecallOnOpen | FileAttributeRecallOnDataAccess)) != 0)
-                {
-                    shouldSkip = true;
-                }
-                return true;
-            }
-            catch
-            {
-                shouldSkip = true;
-                return false;
-            }
+            int raw = (int)attrs;
+            return (attrs & FileAttributes.ReparsePoint) != 0 ||
+                   (attrs & FileAttributes.Offline) != 0 ||
+                   (raw & (FileAttributeRecallOnOpen | FileAttributeRecallOnDataAccess)) != 0;
         }
 
         private static long ReadLastWriteUtcTicks(string fullPath, bool isDirectory)

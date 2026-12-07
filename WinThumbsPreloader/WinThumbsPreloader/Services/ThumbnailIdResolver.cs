@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -23,6 +24,8 @@ namespace WinThumbsPreloader.Services
             pid = 100
         };
 
+        private static readonly Guid IID_IShellItem = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+        private static readonly Guid IID_IShellItem2 = new("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
         private static readonly Guid IID_IPropertyStore = new("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
         private static readonly Guid BHID_PropertyStore = new("0384e1a4-1523-439c-a4c8-ab911052f586");
 
@@ -147,6 +150,185 @@ namespace WinThumbsPreloader.Services
             }
         }
 
+        /// <summary>
+        /// STA-thread-affine fast <c>PKEY_ThumbnailCacheId</c> resolver that caches parent directory
+        /// <c>IShellItem</c> pointers and binds children via <c>SHCreateItemFromRelativeName</c> +
+        /// <c>IShellItem2.GetUInt64</c>, never invoking slow stream-opening <c>GPS_DEFAULT</c> fallbacks.
+        /// </summary>
+        internal sealed class ShellIdSession : IDisposable
+        {
+            private const int MaxCachedParents = 128;
+            private readonly Dictionary<string, IntPtr> _parentCache = new(StringComparer.OrdinalIgnoreCase);
+            private readonly Queue<string> _parentInsertionOrder = new();
+            private bool _disposed;
+
+            public bool TryGetThumbnailCacheIdFast(
+                string fullPath,
+                string? parentDirectory,
+                string? relativeName,
+                out ulong cacheId)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                cacheId = 0;
+
+                if (string.IsNullOrWhiteSpace(fullPath))
+                    return false;
+
+                if (!string.IsNullOrEmpty(parentDirectory) && !string.IsNullOrEmpty(relativeName))
+                {
+                    IntPtr parentPtr = GetOrCreateParentShellItem(parentDirectory);
+                    if (parentPtr != IntPtr.Zero &&
+                        TryGetFromRelativeShellItem2(parentPtr, relativeName, out cacheId))
+                    {
+                        return true;
+                    }
+                }
+
+                if (TryGetFromParsingShellItem2(fullPath, out cacheId))
+                    return true;
+
+                return TryGetFromParsingName(fullPath, GPS_FASTPROPERTIESONLY, out cacheId);
+            }
+
+            private IntPtr GetOrCreateParentShellItem(string parentDirectory)
+            {
+                if (_parentCache.TryGetValue(parentDirectory, out IntPtr cached))
+                    return cached;
+
+                Guid iidParent = IID_IShellItem;
+                int hr = SHCreateItemFromParsingName(parentDirectory, IntPtr.Zero, ref iidParent, out IntPtr created);
+                if (hr < 0 || created == IntPtr.Zero)
+                    return IntPtr.Zero;
+
+                while (_parentCache.Count >= MaxCachedParents && _parentInsertionOrder.Count > 0)
+                {
+                    string oldestKey = _parentInsertionOrder.Dequeue();
+                    if (_parentCache.Remove(oldestKey, out IntPtr oldestPtr) && oldestPtr != IntPtr.Zero)
+                    {
+                        try { Marshal.Release(oldestPtr); } catch { }
+                    }
+                }
+
+                _parentCache[parentDirectory] = created;
+                _parentInsertionOrder.Enqueue(parentDirectory);
+                return created;
+            }
+
+            private static bool TryGetFromRelativeShellItem2(IntPtr parentPtr, string relativeName, out ulong cacheId)
+            {
+                cacheId = 0;
+                Guid iid2 = IID_IShellItem2;
+                IntPtr childPtr = IntPtr.Zero;
+                IShellItem2? item2 = null;
+
+                try
+                {
+                    int hr = SHCreateItemFromRelativeName(parentPtr, relativeName, IntPtr.Zero, ref iid2, out childPtr);
+                    if (hr < 0 || childPtr == IntPtr.Zero)
+                        return false;
+
+                    item2 = (IShellItem2)Marshal.GetObjectForIUnknown(childPtr);
+                    PROPERTYKEY key = PkeyThumbnailCacheId;
+                    hr = item2.GetUInt64(ref key, out ulong val);
+                    if (hr >= 0 && val != 0)
+                    {
+                        cacheId = val;
+                        return true;
+                    }
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (item2 != null && Marshal.IsComObject(item2))
+                    {
+                        try { Marshal.ReleaseComObject(item2); } catch { }
+                    }
+                    if (childPtr != IntPtr.Zero)
+                    {
+                        Marshal.Release(childPtr);
+                    }
+                }
+            }
+
+            private static bool TryGetFromParsingShellItem2(string fullPath, out ulong cacheId)
+            {
+                cacheId = 0;
+                Guid iid2 = IID_IShellItem2;
+                IntPtr itemPtr = IntPtr.Zero;
+                IShellItem2? item2 = null;
+
+                try
+                {
+                    int hr = SHCreateItemFromParsingName(fullPath, IntPtr.Zero, ref iid2, out itemPtr);
+                    if (hr < 0 || itemPtr == IntPtr.Zero)
+                        return false;
+
+                    item2 = (IShellItem2)Marshal.GetObjectForIUnknown(itemPtr);
+                    PROPERTYKEY key = PkeyThumbnailCacheId;
+                    hr = item2.GetUInt64(ref key, out ulong val);
+                    if (hr >= 0 && val != 0)
+                    {
+                        cacheId = val;
+                        return true;
+                    }
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (item2 != null && Marshal.IsComObject(item2))
+                    {
+                        try { Marshal.ReleaseComObject(item2); } catch { }
+                    }
+                    if (itemPtr != IntPtr.Zero)
+                    {
+                        Marshal.Release(itemPtr);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                foreach (IntPtr ptr in _parentCache.Values)
+                {
+                    if (ptr != IntPtr.Zero)
+                    {
+                        try { Marshal.Release(ptr); } catch { }
+                    }
+                }
+                _parentCache.Clear();
+                _parentInsertionOrder.Clear();
+            }
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            ref Guid riid,
+            out IntPtr ppv);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int SHCreateItemFromRelativeName(
+            IntPtr psiParent,
+            [MarshalAs(UnmanagedType.LPWStr)] string pszName,
+            IntPtr pbc,
+            ref Guid riid,
+            out IntPtr ppv);
+
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHGetPropertyStoreFromParsingName(
@@ -195,6 +377,63 @@ namespace WinThumbsPreloader.Services
 
             [PreserveSig]
             int Commit();
+        }
+
+        [ComImport]
+        [Guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItem2
+        {
+            [PreserveSig]
+            int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+
+            [PreserveSig]
+            int GetParent(out IntPtr ppsi);
+
+            [PreserveSig]
+            int GetDisplayName(uint sigdnName, out IntPtr ppszName);
+
+            [PreserveSig]
+            int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+
+            [PreserveSig]
+            int Compare(IntPtr psi, uint hint, out int piOrder);
+
+            [PreserveSig]
+            int GetPropertyStore(uint flags, ref Guid riid, out IntPtr ppv);
+
+            [PreserveSig]
+            int GetPropertyStoreWithCreateObject(uint flags, IntPtr punkCreateObject, ref Guid riid, out IntPtr ppv);
+
+            [PreserveSig]
+            int GetPropertyStoreForKeys(IntPtr rgKeys, uint cKeys, uint flags, ref Guid riid, out IntPtr ppv);
+
+            [PreserveSig]
+            int GetPropertyDescriptionList(ref PROPERTYKEY keyType, ref Guid riid, out IntPtr ppv);
+
+            [PreserveSig]
+            int Update(IntPtr pbc);
+
+            [PreserveSig]
+            int GetProperty(ref PROPERTYKEY key, out PROPVARIANT ppropvar);
+
+            [PreserveSig]
+            int GetCLSID(ref PROPERTYKEY key, out Guid pclsid);
+
+            [PreserveSig]
+            int GetFileTime(ref PROPERTYKEY key, out long pft);
+
+            [PreserveSig]
+            int GetInt32(ref PROPERTYKEY key, out int pi);
+
+            [PreserveSig]
+            int GetString(ref PROPERTYKEY key, out IntPtr ppsz);
+
+            [PreserveSig]
+            int GetUInt32(ref PROPERTYKEY key, out uint pui);
+
+            [PreserveSig]
+            int GetUInt64(ref PROPERTYKEY key, out ulong pull);
         }
     }
 }

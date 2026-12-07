@@ -43,6 +43,7 @@ namespace WinThumbsPreloader.Services
         public string? FileSystem { get; init; }
         public int StorageBusType { get; init; } = -1;
         public bool RemovableMedia { get; init; }
+        public bool IsVirtualOrCloudDrive { get; init; }
         public string? ErrorReason { get; init; }
     }
 
@@ -254,6 +255,13 @@ namespace WinThumbsPreloader.Services
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint WNetCloseEnum(IntPtr hEnum);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint QueryDosDeviceW(
+            string lpDeviceName,
+            [Out] char[] lpTargetPath,
+            uint ucchMax);
+
         [DllImport("shell32.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int IsNetDrive(int iDrive);
@@ -263,6 +271,77 @@ namespace WinThumbsPreloader.Services
             busType == BusType1394 ||
             busType == BusTypeSd ||
             busType == BusTypeMmc;
+
+        private static string? TryQueryDosDeviceTarget(string? driveLetter)
+        {
+            if (string.IsNullOrWhiteSpace(driveLetter) || driveLetter.Length < 2 || driveLetter[1] != ':')
+                return null;
+
+            string deviceName = driveLetter.Substring(0, 2);
+            char[] buffer = new char[512];
+            uint len = QueryDosDeviceW(deviceName, buffer, (uint)buffer.Length);
+            if (len == 0)
+                return null;
+
+            string target = ExtractNullTerminatedString(buffer);
+            return string.IsNullOrWhiteSpace(target) ? null : target;
+        }
+
+        internal static bool IsLikelyVirtualOrCloudVolume(
+            string? dosDeviceTarget,
+            bool hasPhysicalStorageBus,
+            string? fileSystem,
+            string? label,
+            uint? volumeSerialNumber)
+        {
+            _ = fileSystem;
+
+            if (volumeSerialNumber == 0x19831116u)
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(label) &&
+                label.Contains("Google Drive", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(dosDeviceTarget))
+            {
+                string trimmed = dosDeviceTarget.Trim();
+                if (trimmed.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                string[] virtualDriverTokens =
+                [
+                    @"\Dokan",
+                    @"\WinFsp",
+                    @"\CbFs",
+                    @"\GoogleDrive",
+                    @"\Cloud",
+                    @"\pCloud",
+                    @"\rclone",
+                    @"\FUSE",
+                    @"\Box",
+                    @"\Dropbox"
+                ];
+
+                foreach (string token in virtualDriverTokens)
+                {
+                    if (trimmed.Contains(token, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                if (!hasPhysicalStorageBus &&
+                    !trimmed.StartsWith(@"\Device\Harddisk", StringComparison.OrdinalIgnoreCase) &&
+                    !trimmed.StartsWith(@"\Device\CdRom", StringComparison.OrdinalIgnoreCase) &&
+                    !trimmed.StartsWith(@"\Device\Floppy", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         internal static bool TryParseStorageDeviceDescriptor(
             ReadOnlySpan<byte> descriptor,
@@ -435,6 +514,8 @@ namespace WinThumbsPreloader.Services
                             out uint? serial,
                             out string? fileSystem,
                             out int win32Err);
+                        string? dosTarget = TryQueryDosDeviceTarget(driveLetter);
+                        bool isVirtualOrCloud = IsLikelyVirtualOrCloudVolume(dosTarget, hasBusInfo, fileSystem, label, serial);
 
                         VolumeProbeStatus status = VolumeProbeStatus.Online;
                         string? errorReason = null;
@@ -468,6 +549,7 @@ namespace WinThumbsPreloader.Services
                                 FileSystem = fileSystem,
                                 StorageBusType = hasBusInfo ? busType : -1,
                                 RemovableMedia = removableMedia,
+                                IsVirtualOrCloudDrive = isVirtualOrCloud,
                                 ErrorReason = errorReason
                             });
                         }

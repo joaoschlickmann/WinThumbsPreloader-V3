@@ -20,7 +20,9 @@ namespace WinThumbsPreloader
         string? ParentDirectory,
         string? RelativeName,
         bool IsDirectory,
-        bool IsNetworkPath
+        bool IsNetworkPath,
+        FileAttributes Attributes = FileAttributes.Normal,
+        long LastWriteUtcTicks = 0
     );
 
     [SupportedOSPlatform("windows")]
@@ -43,12 +45,19 @@ namespace WinThumbsPreloader
         private readonly HashSet<string> thumbnailExtensions;
         private readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> thumbnailExtensionsSpanLookup;
         private readonly FileSystemEnumerable<bool>.FindPredicate matchFileOnlyPredicate;
-        private readonly FileSystemEnumerable<(string Name, bool IsDirectory, bool IsReparsePoint)>.FindPredicate includeDirsPredicate;
-        private readonly FileSystemEnumerable<(string Name, bool IsDirectory, bool IsReparsePoint)>.FindPredicate filesOnlyPredicate;
+        private readonly FileSystemEnumerable<(string Name, bool IsDirectory, FileAttributes Attributes, long LastWriteUtcTicks)>.FindPredicate includeDirsPredicate;
+        private readonly FileSystemEnumerable<(string Name, bool IsDirectory, FileAttributes Attributes, long LastWriteUtcTicks)>.FindPredicate filesOnlyPredicate;
+        private readonly Func<string, bool>? directoryPrunePredicate;
 
-        public DirectoryScanner(string path, bool includeNestedDirectories, bool multiThreaded, int threadCount)
+        public DirectoryScanner(
+            string path,
+            bool includeNestedDirectories,
+            bool multiThreaded,
+            int threadCount,
+            Func<string, bool>? directoryPrunePredicate = null)
         {
             WriteLine("Initializing Directory Scanner - DirectoryScanner(string, bool, bool, int)", LoggingFrequency.PreloaderLogging);
+            this.directoryPrunePredicate = directoryPrunePredicate;
             thumbnailExtensions = LoadExtensions();
             thumbnailExtensionsSpanLookup = thumbnailExtensions.GetAlternateLookup<ReadOnlySpan<char>>();
             matchFileOnlyPredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && ShouldIncludeFileName(entry.FileName);
@@ -226,17 +235,18 @@ namespace WinThumbsPreloader
             return false;
         }
 
-        private FileSystemEnumerable<(string Name, bool IsDirectory, bool IsReparsePoint)> CreateDirectoryEnumerable(
+        private FileSystemEnumerable<(string Name, bool IsDirectory, FileAttributes Attributes, long LastWriteUtcTicks)> CreateDirectoryEnumerable(
             string directoryPath,
             EnumerationOptions enumOptions,
             bool includeDirectories)
         {
-            return new FileSystemEnumerable<(string Name, bool IsDirectory, bool IsReparsePoint)>(
+            return new FileSystemEnumerable<(string Name, bool IsDirectory, FileAttributes Attributes, long LastWriteUtcTicks)>(
                 directoryPath,
                 static (ref FileSystemEntry entry) => (
                     entry.FileName.ToString(),
                     entry.IsDirectory,
-                    (entry.Attributes & FileAttributes.ReparsePoint) != 0),
+                    entry.Attributes,
+                    entry.LastWriteTimeUtc.UtcTicks),
                 enumOptions)
             {
                 ShouldIncludePredicate = includeDirectories ? includeDirsPredicate : filesOnlyPredicate
@@ -258,7 +268,7 @@ namespace WinThumbsPreloader
             {
                 string rootFullName = Path.GetFullPath(path);
 
-                foreach (var (name, isDirectory, _) in CreateDirectoryEnumerable(rootFullName, enumOptions, preloadFolderIcons))
+                foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(rootFullName, enumOptions, preloadFolderIcons))
                 {
                     if (cancelled || cancellationToken.IsCancellationRequested)
                         break;
@@ -267,9 +277,12 @@ namespace WinThumbsPreloader
 
                     if (isDirectory)
                     {
+                        if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
+                            continue;
+
                         if (preloadAllFolders)
                         {
-                            TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, true, isNetworkPath), cancellationToken);
+                            TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, true, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken);
                             continue;
                         }
 
@@ -277,7 +290,7 @@ namespace WinThumbsPreloader
                         {
                             if (DirectoryContainsMatchingFile(entryFullName, enumOptions))
                             {
-                                TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, true, isNetworkPath), cancellationToken);
+                                TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, true, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken);
                             }
                         }
                         catch (Exception e)
@@ -287,7 +300,7 @@ namespace WinThumbsPreloader
                     }
                     else
                     {
-                        TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, false, isNetworkPath), cancellationToken);
+                        TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken);
                     }
                 }
             }
@@ -302,7 +315,7 @@ namespace WinThumbsPreloader
             WriteLine("Scanning items for nested directories sequentially", LoggingFrequency.PreloaderLogging);
 
             var enumOptions = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0 };
-            var queue = new Queue<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth)>();
+            var queue = new Queue<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth, long LastWriteUtcTicks)>();
             var visitedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             string rootFullName = Path.GetFullPath(path);
@@ -312,16 +325,16 @@ namespace WinThumbsPreloader
 
             visitedTargets.Add(PathSecurity.NormalizePathKey(rootFullName));
             visitedTargets.Add(rootCanonical);
-            queue.Enqueue((rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0));
+            queue.Enqueue((rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0, 0));
 
             while (queue.Count > 0 && !cancelled && !cancellationToken.IsCancellationRequested)
             {
-                var (currentPath, currentCanonical, parentPath, folderName, depth) = queue.Dequeue();
+                var (currentPath, currentCanonical, parentPath, folderName, depth, dirLastWriteTicks) = queue.Dequeue();
                 bool directoryContainsThumbnail = false;
 
                 try
                 {
-                    foreach (var (name, isDirectory, isReparsePoint) in CreateDirectoryEnumerable(currentPath, enumOptions, includeDirectories: true))
+                    foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(currentPath, enumOptions, includeDirectories: true))
                     {
                         if (cancelled || cancellationToken.IsCancellationRequested) break;
 
@@ -333,6 +346,10 @@ namespace WinThumbsPreloader
                             if (nextDepth > MaxDirectoryDepth)
                                 continue;
 
+                            if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
+                                continue;
+
+                            bool isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
                             string childCanonical;
                             if (isReparsePoint)
                             {
@@ -349,11 +366,11 @@ namespace WinThumbsPreloader
                             if (!visitedTargets.Add(childCanonical))
                                 continue;
 
-                            queue.Enqueue((entryFullName, childCanonical, currentPath, name, nextDepth));
+                            queue.Enqueue((entryFullName, childCanonical, currentPath, name, nextDepth, lastWriteUtcTicks));
                         }
                         else
                         {
-                            if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, currentPath, name, false, isNetworkPath), cancellationToken))
+                            if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, currentPath, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken))
                             {
                                 directoryContainsThumbnail = true;
                             }
@@ -362,7 +379,7 @@ namespace WinThumbsPreloader
 
                     if (!cancelled && !cancellationToken.IsCancellationRequested && preloadFolderIcons && (directoryContainsThumbnail || preloadAllFolders))
                     {
-                        TryEnqueueScannedItem(writer, new ScannedItem(currentPath, parentPath, folderName, true, isNetworkPath), cancellationToken);
+                        TryEnqueueScannedItem(writer, new ScannedItem(currentPath, parentPath, folderName, true, isNetworkPath, FileAttributes.Directory, dirLastWriteTicks), cancellationToken);
                     }
                 }
                 catch (Exception e)
@@ -388,9 +405,9 @@ namespace WinThumbsPreloader
             visitedTargets.TryAdd(PathSecurity.NormalizePathKey(rootFullName), 0);
             visitedTargets.TryAdd(rootCanonical, 0);
 
-            using var directoriesToProcess = new BlockingCollection<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth)>
+            using var directoriesToProcess = new BlockingCollection<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth, long LastWriteUtcTicks)>
             {
-                (rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0)
+                (rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0, 0)
             };
             int pendingWork = 1;
 
@@ -429,7 +446,7 @@ namespace WinThumbsPreloader
                             string dirCanonical = currentDir.CanonicalKey;
                             int currentDepth = currentDir.Depth;
 
-                            foreach (var (name, isDirectory, isReparsePoint) in CreateDirectoryEnumerable(dirFullName, enumOptions, includeDirectories: true))
+                            foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(dirFullName, enumOptions, includeDirectories: true))
                             {
                                 if (cancelled || cancellationToken.IsCancellationRequested || loopState.ShouldExitCurrentIteration)
                                 {
@@ -446,6 +463,10 @@ namespace WinThumbsPreloader
                                     if (nextDepth > MaxDirectoryDepth)
                                         continue;
 
+                                    if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
+                                        continue;
+
+                                    bool isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
                                     string childCanonical;
                                     if (isReparsePoint)
                                     {
@@ -465,7 +486,7 @@ namespace WinThumbsPreloader
                                     Interlocked.Increment(ref pendingWork);
                                     try
                                     {
-                                        directoriesToProcess.Add((entryFullName, childCanonical, dirFullName, name, nextDepth));
+                                        directoriesToProcess.Add((entryFullName, childCanonical, dirFullName, name, nextDepth, lastWriteUtcTicks));
                                     }
                                     catch (InvalidOperationException)
                                     {
@@ -474,7 +495,7 @@ namespace WinThumbsPreloader
                                 }
                                 else
                                 {
-                                    if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, dirFullName, name, false, isNetworkPath), cancellationToken))
+                                    if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, dirFullName, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken))
                                     {
                                         directoryContainsThumbnail = true;
                                     }
@@ -488,7 +509,7 @@ namespace WinThumbsPreloader
 
                         if (!cancelled && !cancellationToken.IsCancellationRequested && preloadFolderIcons && (directoryContainsThumbnail || preloadAllFolders))
                         {
-                            TryEnqueueScannedItem(writer, new ScannedItem(currentDir.FullPath, currentDir.ParentPath, currentDir.FolderName, true, isNetworkPath), cancellationToken);
+                            TryEnqueueScannedItem(writer, new ScannedItem(currentDir.FullPath, currentDir.ParentPath, currentDir.FolderName, true, isNetworkPath, FileAttributes.Directory, currentDir.LastWriteUtcTicks), cancellationToken);
                         }
                     }
                     finally
