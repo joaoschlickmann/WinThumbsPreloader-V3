@@ -746,36 +746,97 @@ namespace WinThumbsPreloader
                 ? options.maxParallelInstances
                 : options.paths.Count;
 
+            ThumbnailPreloader.ResetCounters();
+
+            using var batchCancelCts = new CancellationTokenSource();
+            var activePreloaders = new System.Collections.Concurrent.ConcurrentBag<ThumbnailsPreloader>();
+            using var reporter = PreloadRunReporter.Start(
+                options.paths,
+                options.silentMode,
+                options.isScheduled,
+                onCancelRequested: () =>
+                {
+                    try { batchCancelCts.Cancel(); } catch { }
+                    foreach (var preloader in activePreloaders)
+                    {
+                        preloader.RequestCancel();
+                    }
+                });
+
             using var semaphore = new SemaphoreSlim(maxParallel, maxParallel);
             var preloaderTasks = new List<Task>(options.paths.Count);
 
-            foreach (string path in options.paths)
+            for (int i = 0; i < options.paths.Count; i++)
             {
-                string currentPath = path;
-                preloaderTasks.Add(RunSinglePathWithThrottleAsync(currentPath, options, semaphore));
+                string currentPath = options.paths[i];
+                int pathIndex = i + 1;
+                preloaderTasks.Add(RunSinglePathWithThrottleAsync(
+                    currentPath,
+                    pathIndex,
+                    options,
+                    semaphore,
+                    reporter,
+                    activePreloaders,
+                    batchCancelCts.Token));
             }
 
-            await Task.WhenAll(preloaderTasks);
-        }
-
-        private static async Task RunSinglePathWithThrottleAsync(string path, Options options, SemaphoreSlim semaphore)
-        {
-            await semaphore.WaitAsync();
             try
             {
+                await Task.WhenAll(preloaderTasks);
+                bool anyCanceled = reporter.IsCancellationRequested ||
+                    activePreloaders.Any(p => p.state == ThumbnailsPreloader.ThumbnailsPreloaderState.Canceled);
+                reporter.Complete(anyCanceled ? "Canceled" : "Done");
+            }
+            catch (Exception ex)
+            {
+                reporter.Complete(reporter.IsCancellationRequested ? "Canceled" : "Failed", ex.Message);
+                throw;
+            }
+        }
+
+        private static async Task RunSinglePathWithThrottleAsync(
+            string path,
+            int pathIndex,
+            Options options,
+            SemaphoreSlim semaphore,
+            PreloadRunReporter reporter,
+            System.Collections.Concurrent.ConcurrentBag<ThumbnailsPreloader> activePreloaders,
+            CancellationToken cancellationToken)
+        {
+            bool acquired = false;
+            ThumbnailsPreloader preloader = null;
+            try
+            {
+                await semaphore.WaitAsync(cancellationToken);
+                acquired = true;
+                cancellationToken.ThrowIfCancellationRequested();
+
                 WriteLine($"exePath: {path}", LoggingFrequency.PreloaderLogging);
-                var preloader = new ThumbnailsPreloader(
+                preloader = new ThumbnailsPreloader(
                     path,
                     options.includeNestedDirectories,
                     options.silentMode,
                     options.multiThreaded,
-                    options.threadCount);
+                    options.threadCount,
+                    reporter);
 
+                activePreloaders.Add(preloader);
+                reporter.AttachPreloader(preloader, pathIndex);
                 await preloader.StartPreloaderAsync();
+            }
+            catch (OperationCanceledException) when (preloader == null)
+            {
+                int remaining = Interlocked.Decrement(ref activeInstances);
+                WriteLine($"Queued path '{path}' canceled before start. Active instances remaining: {remaining}", LoggingFrequency.PreloaderLogging);
+                if (remaining == 0 && !formOpen)
+                {
+                    Application.Exit();
+                }
             }
             finally
             {
-                semaphore.Release();
+                if (acquired)
+                    semaphore.Release();
             }
         }
 

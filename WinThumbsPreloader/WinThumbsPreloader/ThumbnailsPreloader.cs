@@ -7,6 +7,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using WinThumbsPreloader.Properties;
+using WinThumbsPreloader.Services;
 using static WinThumbsPreloader.Logger;
 
 namespace WinThumbsPreloader
@@ -34,6 +35,7 @@ namespace WinThumbsPreloader
         private int threadCount;
         private int threads;
         private string path;
+        private readonly PreloadRunReporter _runReporter;
         private readonly TaskCompletionSource<bool> _instanceCompletion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -44,8 +46,29 @@ namespace WinThumbsPreloader
         public uint[] thumbnailSizes;
         public string currentFile = "";
 
-        public ThumbnailsPreloader(string path, bool includeNestedDirectories, bool silentMode, bool multiThreaded, int threadCount)
+        internal string TargetPath => path;
+        internal int DiscoveredItemsCount => directoryScanner != null
+            ? Volatile.Read(ref directoryScanner.totalItemsCount)
+            : (state == ThumbnailsPreloaderState.Done ? 1 : 0);
+        internal int ProcessedItemsCount => Volatile.Read(ref processedItemsCount);
+        internal bool IsScanCompleted => directoryScanner == null || directoryScanner.scanCompleted;
+        internal string CurrentFileName => Path.GetFileName(Volatile.Read(ref currentFile) ?? string.Empty);
+
+        internal void RequestCancel()
         {
+            state = ThumbnailsPreloaderState.Canceled;
+            if (directoryScanner != null)
+                directoryScanner.cancelled = true;
+            try
+            {
+                finishDelayCts.Cancel();
+            }
+            catch { }
+        }
+
+        public ThumbnailsPreloader(string path, bool includeNestedDirectories, bool silentMode, bool multiThreaded, int threadCount, PreloadRunReporter runReporter = null)
+        {
+            _runReporter = runReporter;
             WriteLine("Initializing Preloader - ThumbnailsPreloader(string, bool, bool, bool, int)", LoggingFrequency.PreloaderLogging);
 
             thumbnailSizes = ParseThumbnailSizes();
@@ -84,6 +107,8 @@ namespace WinThumbsPreloader
                 if (!isDirectory)
                 {
                     WriteLine("Preloading single file: " + path, LoggingFrequency.PreloaderLogging);
+                    Volatile.Write(ref currentFile, path);
+                    totalItemsCount = 1;
 
                     await RunOnStaThreadAsync(() =>
                     {
@@ -97,6 +122,7 @@ namespace WinThumbsPreloader
                         }
                     });
 
+                    Interlocked.Increment(ref processedItemsCount);
                     WriteLine("Preloading single file done: " + path, LoggingFrequency.PreloaderLogging);
 
                     state = ThumbnailsPreloaderState.Done;
@@ -269,6 +295,7 @@ namespace WinThumbsPreloader
                     {
                         WriteLine("AutoBackupThumbs is enabled and the cache size has grown, backing up thumbs cache", LoggingFrequency.PreloaderLogging);
                         prevState = state;
+                        _runReporter?.SetState("BackingUp");
                         progressDialog.Line1 = Resources.ThumbnailsPreloader_BackingUpThumbsCache;
 
                         CacheForm.CacheOperationResult backupResult = await CacheForm.BackupThumbsCacheDetailedAsync(null);
@@ -570,7 +597,10 @@ namespace WinThumbsPreloader
                 WriteLine("Process priority set to " + Settings.Default.PreloaderProcessPriority, LoggingFrequency.PreloaderLogging);
 
                 CacheForm.GetExplorerCacheStats(out initialCacheSize, out initialMaxSingleDbSize);
-                ThumbnailPreloader.ResetCounters();
+                if (_runReporter == null)
+                {
+                    ThumbnailPreloader.ResetCounters();
+                }
 
                 if (Settings.Default.ThumbsResetAlert && currentLoggingFrequency != LoggingFrequency.NoLogging)
                 {

@@ -10,6 +10,7 @@ namespace WinThumbsPreloader
         public bool badOrNoArguments;
         public bool includeNestedDirectories;
         public bool silentMode;
+        public bool isScheduled;
         public bool multiThreaded;
         public bool startMinimized;
         public bool reopenSettings;
@@ -54,6 +55,7 @@ namespace WinThumbsPreloader
 
             includeNestedDirectories = false;
             silentMode = false;
+            isScheduled = false;
             multiThreaded = Properties.Settings.Default.Multithreaded;
             startMinimized = false;
             threadCount = -1;
@@ -216,6 +218,12 @@ namespace WinThumbsPreloader
                 if (arg.Equals("-s", StringComparison.OrdinalIgnoreCase))
                 {
                     silentMode = true;
+                    continue;
+                }
+
+                if (arg.Equals("-scheduled", StringComparison.OrdinalIgnoreCase))
+                {
+                    isScheduled = true;
                     continue;
                 }
 
