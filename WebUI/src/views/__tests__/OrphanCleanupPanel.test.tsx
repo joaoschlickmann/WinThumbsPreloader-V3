@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
@@ -158,5 +158,49 @@ describe('OrphanCleanupPanel in CacheView', () => {
     });
 
     expect(screen.getByRole('button', { name: /Clear Explorer Cache/i })).not.toBeDisabled();
+  });
+
+  it('renders prominent Cancel button during active indexing, invokes cancelOrphanJob, and passes axe in dark & light themes', async () => {
+    setThemeAttribute('dark');
+    const user = userEvent.setup();
+    const cancelSpy = vi.spyOn(bridge.cache, 'cancelOrphanJob');
+    const { container } = render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Cache$/i }));
+    await screen.findByRole('heading', {
+      name: /Orphan Cleanup & Disconnected Drive Protection/i,
+    });
+
+    const initialStatus = await bridge.cache.getOrphanStatus();
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...initialStatus,
+        state: 'indexing',
+        jobKind: 'catalog',
+        percent: 42,
+        phase: 'Cataloging D: (12,400 indexed, 8,100 unchanged • 4,200/s)...',
+        canceling: false,
+      });
+    });
+
+    const progressRegion = screen
+      .getByRole('progressbar', { name: /Cataloging D:/i })
+      .closest('.ds-card') as HTMLElement;
+    expect(progressRegion).not.toBeNull();
+    const cancelBtn = within(progressRegion).getByRole('button', { name: /^Cancel$/i });
+    expect(cancelBtn).toHaveClass('ds-button-danger');
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(cancelBtn);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('progressbar', { name: /Cataloging D:/i })).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByText(/canceled/i).length).toBeGreaterThanOrEqual(1);
+    cancelSpy.mockRestore();
   });
 });

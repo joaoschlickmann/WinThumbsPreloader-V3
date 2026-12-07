@@ -227,5 +227,156 @@ namespace WinThumbsPreloader.Tests
             Assert.True(afterDispose.ContainsKey(h1));
             Assert.True(afterDispose.ContainsKey(h2), "WriterQueue Dispose must commit remaining queued/dequeued items before exit.");
         }
+
+        [Fact]
+        public void GetDefaultConnectedLocalRoots_SkipsVirtualOrCloudDrivesWhileKeepingPhysicalDisks()
+        {
+            var fakeProvider = new FakeVolumeProvider(new[]
+            {
+                new VolumeDescriptor { VolumeId = @"vol:\\?\Volume{1}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\", IsVirtualOrCloudDrive = false },
+                new VolumeDescriptor { VolumeId = @"vol:\\?\Volume{2}\", Kind = VolumeKind.ExternalRemovable, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"E:\", IsVirtualOrCloudDrive = false },
+                new VolumeDescriptor { VolumeId = @"vol:\\?\Volume{3}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"G:\", IsVirtualOrCloudDrive = true },
+                new VolumeDescriptor { VolumeId = @"unc:\\nas\photos", Kind = VolumeKind.NetworkShare, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"\\nas\photos", IsVirtualOrCloudDrive = false }
+            });
+
+            var indexer = new ThumbnailCatalogIndexer(new ThumbnailCatalogStore(_dbPath), fakeProvider);
+            IReadOnlyList<string> roots = indexer.GetDefaultConnectedLocalRoots();
+
+            Assert.Equal(2, roots.Count);
+            Assert.Contains(@"C:\", roots, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"E:\", roots, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"G:\", roots, StringComparer.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void ShouldPruneDirectory_EnforcesDriveRootAndLeafPruningWithoutAffectingExplicitTempSubdirs()
+        {
+            Assert.True(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\project\node_modules", isDriveRoot: false));
+            Assert.True(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"D:\repo\.git", isDriveRoot: false));
+
+            // System & cache paths are pruned on full-drive scans
+            Assert.True(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\Windows", isDriveRoot: true));
+            Assert.True(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\Program Files\App", isDriveRoot: true));
+            Assert.True(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\Users\alice\AppData\Local\Temp", isDriveRoot: true));
+
+            // Explicit test or user folders living inside AppData\Local\Temp must not be pruned when targeted directly
+            Assert.False(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\Users\alice\AppData\Local\Temp\MyPhotos", isDriveRoot: false));
+            Assert.False(ThumbnailCatalogIndexer.ShouldPruneDirectory(@"C:\Users\alice\Pictures", isDriveRoot: true));
+        }
+
+        [Fact]
+        public async Task CatalogRootsAsync_ReindexingUnchangedFiles_SkipsDuplicatesAndReportsUnchangedCount()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "ReindexRoot");
+            Directory.CreateDirectory(mediaRoot);
+            for (int i = 0; i < 6; i++)
+            {
+                CreateSamplePng(Path.Combine(mediaRoot, $"item_{i}.png"));
+            }
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var indexer = new ThumbnailCatalogIndexer(store, volProvider);
+
+            CatalogIndexResult first = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(first.Ok, first.FailureReason);
+            Assert.True(first.ItemsCataloged >= 6);
+            Assert.Equal(0, first.ItemsSkippedUnchanged);
+
+            long countAfterFirst = store.GetCatalogStats().TotalEntries;
+
+            CatalogIndexResult second = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(second.Ok, second.FailureReason);
+            Assert.True(second.ItemsSkippedUnchanged >= 6, $"Expected >= 6 unchanged skips, got {second.ItemsSkippedUnchanged}");
+            Assert.Equal(countAfterFirst, store.GetCatalogStats().TotalEntries);
+        }
+
+        [Fact]
+        public void ShellIdSession_ProducesIdenticalHashesToPropertyStoreResolver()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "ShellSessionRoot");
+            Directory.CreateDirectory(mediaRoot);
+            string[] files =
+            {
+                Path.Combine(mediaRoot, "a.png"),
+                Path.Combine(mediaRoot, "b.png"),
+                Path.Combine(mediaRoot, "c.png")
+            };
+            foreach (string f in files)
+                CreateSamplePng(f);
+
+            var sta = new Thread(() =>
+            {
+                using var session = new ThumbnailIdResolver.ShellIdSession();
+                foreach (string f in files)
+                {
+                    Assert.True(ThumbnailIdResolver.TryGetThumbnailCacheId(f, out ulong legacyHash, allowSlowFallback: false));
+                    Assert.True(session.TryGetThumbnailCacheIdFast(f, mediaRoot, Path.GetFileName(f), out ulong fastHash));
+                    Assert.NotEqual(0UL, fastHash);
+                    Assert.Equal(legacyHash, fastHash);
+                }
+                ThumbnailPreloader.CleanupCurrentThreadComObjects();
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+        }
+
+        [Fact]
+        public async Task OrphanThumbnailService_CancelActiveJob_ImmediatelyMarksCancelingAndStopsIndexing()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "CancelRoot");
+            Directory.CreateDirectory(mediaRoot);
+            for (int i = 0; i < 120; i++)
+            {
+                CreateSamplePng(Path.Combine(mediaRoot, $"sample_{i:D3}.png"));
+            }
+
+            string cacheDir = Path.Combine(_tempDir, "Cache");
+            Directory.CreateDirectory(cacheDir);
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var svc = new OrphanThumbnailService(cacheDir, store, volProvider);
+
+            var statuses = new List<OrphanJobStatus>();
+            var sync = new object();
+            var terminalTcs = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            svc.StatusChanged += s =>
+            {
+                lock (sync)
+                {
+                    statuses.Add(s);
+                }
+                if (s.State == "canceled" || s.State == "completed" || s.State == "failed")
+                {
+                    terminalTcs.TrySetResult(s);
+                }
+            };
+
+            Assert.True(svc.StartCatalogJob(new[] { mediaRoot }));
+            svc.CancelActiveJob();
+
+            lock (sync)
+            {
+                Assert.Contains(statuses, s => s.Canceling);
+            }
+
+            OrphanJobStatus finalStatus = await terminalTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(finalStatus.State == "canceled" || finalStatus.State == "completed");
+            Assert.False(finalStatus.Canceling);
+        }
+
+        private sealed class FakeVolumeProvider : IVolumeIdentityProvider
+        {
+            private readonly IReadOnlyList<VolumeDescriptor> _volumes;
+            public FakeVolumeProvider(IReadOnlyList<VolumeDescriptor> volumes) => _volumes = volumes;
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default) => _volumes;
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null) => null;
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath) => null;
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default) => Array.Empty<ProtectedVolumeHint>();
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error) { win32Error = 0; return true; }
+        }
     }
 }

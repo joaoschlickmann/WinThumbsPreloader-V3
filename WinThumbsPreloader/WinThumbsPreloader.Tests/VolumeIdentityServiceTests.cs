@@ -179,5 +179,44 @@ namespace WinThumbsPreloader.Tests
                 h.VolumeId == @"unc:\\192.0.2.253\backupshare" &&
                 h.Status != VolumeProbeStatus.Online);
         }
+
+        [Fact]
+        public void IsLikelyVirtualOrCloudVolume_DistinguishesCloudVirtualDrivesFromPhysicalDisks()
+        {
+            Assert.True(VolumeIdentityService.IsLikelyVirtualOrCloudVolume(
+                dosDeviceTarget: @"\Device\Volume{042dcf0d-1a8f-3c45-87b7-1a3469d2a54b}",
+                hasPhysicalStorageBus: false,
+                fileSystem: "FAT32",
+                label: "user@gmail.com - Google Drive",
+                volumeSerialNumber: 0x19831116u));
+
+            Assert.True(VolumeIdentityService.IsLikelyVirtualOrCloudVolume(
+                dosDeviceTarget: @"\Device\Dokan1\{abc}",
+                hasPhysicalStorageBus: false,
+                fileSystem: "Dokan",
+                label: "Cloud",
+                volumeSerialNumber: 0x12345678u));
+
+            Assert.True(VolumeIdentityService.IsLikelyVirtualOrCloudVolume(
+                dosDeviceTarget: @"\??\C:\Users\demo\SyncedFolder",
+                hasPhysicalStorageBus: false,
+                fileSystem: "NTFS",
+                label: "MappedFolder",
+                volumeSerialNumber: 0x11112222u));
+
+            Assert.False(VolumeIdentityService.IsLikelyVirtualOrCloudVolume(
+                dosDeviceTarget: @"\Device\HarddiskVolume3",
+                hasPhysicalStorageBus: true,
+                fileSystem: "NTFS",
+                label: "Sistema",
+                volumeSerialNumber: 0x1C9496E6u));
+
+            Assert.False(VolumeIdentityService.IsLikelyVirtualOrCloudVolume(
+                dosDeviceTarget: @"\Device\HarddiskVolume7",
+                hasPhysicalStorageBus: true,
+                fileSystem: "exFAT",
+                label: "MyPassport USB",
+                volumeSerialNumber: 0xAABBCCDDu));
+        }
     }
 }
