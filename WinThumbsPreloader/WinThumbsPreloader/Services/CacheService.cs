@@ -106,7 +106,7 @@ namespace WinThumbsPreloader.Services
     [SupportedOSPlatform("windows")]
     public sealed class CacheService
     {
-        private static readonly object _settingsSync = new();
+        internal static readonly object SettingsSync = new();
 
         public event EventHandler<CacheResetEventArgs>? CacheResetDetected;
         public event EventHandler? SettingsChanged;
@@ -119,11 +119,13 @@ namespace WinThumbsPreloader.Services
             if (backupBytesNullable.HasValue &&
                 explorerBytes >= backupBytesNullable.Value &&
                 !CacheBackupLock.IsHeldByThisProcess &&
+                !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                 !AboutForm.IsCacheResetCheckInProgress)
             {
-                lock (_settingsSync)
+                lock (SettingsSync)
                 {
                     CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                    OrphanMaintenanceLock.ClearCompactionSuppression();
                     if (Settings.Default.ResetRecognized)
                     {
                         Settings.Default.ResetRecognized = false;
@@ -138,6 +140,11 @@ namespace WinThumbsPreloader.Services
         {
             long explorerBytes = CacheForm.ExplorerCacheSize();
             long? backupBytesNullable = CacheForm.BackupCacheSizeNullable();
+            bool resetRecognized;
+            lock (SettingsSync)
+            {
+                resetRecognized = Settings.Default.ResetRecognized;
+            }
 
             string backupPath = CacheForm.TryGetBackupPath(out string configuredPath)
                 ? configuredPath
@@ -184,7 +191,7 @@ namespace WinThumbsPreloader.Services
                 },
                 RecommendedDefaultBackupPath = CacheForm.GetRecommendedDefaultBackupPath(),
                 LastBackupDateTimeIso = lastBackup?.ToString("O"),
-                ResetRecognized = Settings.Default.ResetRecognized,
+                ResetRecognized = resetRecognized,
                 BackupLargerThanExplorer = backupBytesNullable.HasValue && backupBytesNullable.Value > explorerBytes,
                 LockHeld = CacheBackupLock.IsHeldByThisProcess,
                 StartWithWindows = Settings.Default.StartWithWindows,
@@ -288,6 +295,18 @@ namespace WinThumbsPreloader.Services
 
         public async Task<CacheOperationSummary> ClearExplorerCacheAsync()
         {
+            if (OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
+            {
+                return new CacheOperationSummary
+                {
+                    Ok = false,
+                    Status = CacheForm.Success.Failure.ToString(),
+                    FailureReason = "AlreadyInProgress",
+                    Message = "Cannot clear Explorer cache while a backup or orphan cleanup job is running.",
+                    Snapshot = GetSnapshot()
+                };
+            }
+
             CacheForm.Success status = string.Equals(
                     Settings.Default.ExplorerCacheDeletionMethod,
                     "Disk Cleanup",
@@ -454,7 +473,7 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary ResetAdvancedCacheDefaults(string scope = "all")
         {
-            lock (_settingsSync)
+            lock (SettingsSync)
             {
                 string normalizedScope = (scope ?? "all").Trim().ToLowerInvariant();
                 if (normalizedScope is "all" or "general")
@@ -661,6 +680,36 @@ namespace WinThumbsPreloader.Services
 
             CacheResetDetected?.Invoke(this, args);
             return args;
+        }
+
+        internal static void MarkMaintenanceCompletedStatic() => MarkMaintenanceCompletedStatic(syncedBackup: true);
+
+        internal static void MarkMaintenanceCompletedStatic(bool syncedBackup, string? workDirectory = null)
+        {
+            lock (SettingsSync)
+            {
+                CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                if (syncedBackup)
+                {
+                    OrphanMaintenanceLock.ClearCompactionSuppression(workDirectory);
+                    if (Settings.Default.ResetRecognized)
+                    {
+                        Settings.Default.ResetRecognized = false;
+                        Settings.Default.Save();
+                    }
+                    AboutForm.ResetCacheResetFlags();
+                }
+                else
+                {
+                    OrphanMaintenanceLock.RecordCompactionWithoutBackupSync(workDirectory);
+                    if (!Settings.Default.ResetRecognized)
+                    {
+                        Settings.Default.ResetRecognized = true;
+                        Settings.Default.Save();
+                    }
+                }
+            }
+            CacheForm.NotifyBackupInfoChanged();
         }
 
         internal static string FormatByteSizeInvariant(long bytes, string? sizeFormat = null)

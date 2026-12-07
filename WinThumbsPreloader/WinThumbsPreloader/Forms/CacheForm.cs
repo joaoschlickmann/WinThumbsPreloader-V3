@@ -380,19 +380,34 @@ namespace WinThumbsPreloader
                 OutputTextBox.Text = "Backup doesn't exist or is empty.";
             }
 
-            if (explorerSize < backupSize.Value && Settings.Default.ResetRecognized == false)
+            bool resetRecognized;
+            lock (Services.CacheService.SettingsSync)
+            {
+                resetRecognized = Settings.Default.ResetRecognized;
+            }
+
+            if (explorerSize < backupSize.Value && !resetRecognized)
             {
                 OutputTextBox.Text = "Explorer cache has been reset.";
             }
-            else if (explorerSize < backupSize.Value && Settings.Default.ResetRecognized == true)
+            else if (explorerSize < backupSize.Value && resetRecognized)
             {
                 if (OutputTextBox.Text != "Explorer cache cleared.")
                     OutputTextBox.Text = "Backup cache larger than explorer cache.";
             }
-            else if (explorerSize >= backupSize.Value && Settings.Default.ResetRecognized == true)
+            else if (explorerSize >= backupSize.Value &&
+                     resetRecognized &&
+                     !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
+                     !CacheBackupLock.IsHeldByThisProcess)
             {
-                Settings.Default.ResetRecognized = false;
-                Settings.Default.Save();
+                lock (Services.CacheService.SettingsSync)
+                {
+                    if (Settings.Default.ResetRecognized)
+                    {
+                        Settings.Default.ResetRecognized = false;
+                        Settings.Default.Save();
+                    }
+                }
             }
         }
 
@@ -487,7 +502,9 @@ namespace WinThumbsPreloader
                 return;
 
             UpdateCacheSizeLabels();
-            if (AlertCheckBox.Checked == true)
+            if (AlertCheckBox.Checked == true &&
+                !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
+                !CacheBackupLock.IsHeldByThisProcess)
             {
                 updateTimer.Stop();
                 await AboutForm.CheckForCacheReset(true, false);
@@ -510,6 +527,7 @@ namespace WinThumbsPreloader
 
             autoBackupTimer.Stop();
             if (!AboutForm.IsCacheResetCheckInProgress &&
+                !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                 !CacheBackupLock.IsHeldByThisProcess &&
                 AutoBackupCheckBox.Checked &&
                 TryGetBackupPath(out _) &&
@@ -530,16 +548,25 @@ namespace WinThumbsPreloader
             autoRestoreTimer.Stop();
             long backupSize = BackupCacheSize();
             long explorerSize = ExplorerCacheSize();
+            bool resetRecognized;
+            lock (Services.CacheService.SettingsSync)
+            {
+                resetRecognized = Settings.Default.ResetRecognized;
+            }
             if (explorerSize >= backupSize)
             {
                 _autoRestoreFailedUntilCacheGrows = false;
             }
             else if (!AboutForm.IsCacheResetCheckInProgress &&
+                     !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                      !CacheBackupLock.IsHeldByThisProcess &&
-                     !Settings.Default.ResetRecognized &&
+                     !resetRecognized &&
                      !_autoRestoreFailedUntilCacheGrows &&
                      AutoRestoreCheckBox.Checked &&
-                     backupSize > explorerSize)
+                     backupSize > explorerSize &&
+                     !Services.OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(
+                         TryGetBackupPath(out string bp) ? bp : null,
+                         explorerSize))
             {
                 WriteLine("Auto-restore triggered", LoggingFrequency.DebugLogging);
                 Success restoreResult = await RestoreThumbsCache(progressBarRestore, false);
@@ -592,15 +619,20 @@ namespace WinThumbsPreloader
             if (backupSize.HasValue &&
                 explorerSize >= backupSize.Value &&
                 !CacheBackupLock.IsHeldByThisProcess &&
+                !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                 !AboutForm.IsCacheResetCheckInProgress)
             {
-                _autoRestoreFailedUntilCacheGrows = false;
-                if (Settings.Default.ResetRecognized)
+                lock (Services.CacheService.SettingsSync)
                 {
-                    Settings.Default.ResetRecognized = false;
-                    Settings.Default.Save();
+                    _autoRestoreFailedUntilCacheGrows = false;
+                    Services.OrphanMaintenanceLock.ClearCompactionSuppression();
+                    if (Settings.Default.ResetRecognized)
+                    {
+                        Settings.Default.ResetRecognized = false;
+                        Settings.Default.Save();
+                    }
+                    AboutForm.ResetCacheResetFlags();
                 }
-                AboutForm.ResetCacheResetFlags();
             }
 
             CacheSizeLabel.Text = $"Cache Size: {FormatSize(explorerSize)}";
@@ -1497,15 +1529,21 @@ namespace WinThumbsPreloader
             {
                 isCacheSizeLargerThanBackup = true;
                 resetLogged = false;
-                if (!CacheBackupLock.IsHeldByThisProcess && !AboutForm.IsCacheResetCheckInProgress)
+                if (!CacheBackupLock.IsHeldByThisProcess &&
+                    !Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
+                    !AboutForm.IsCacheResetCheckInProgress)
                 {
-                    _autoRestoreFailedUntilCacheGrows = false;
-                    if (Settings.Default.ResetRecognized)
+                    lock (Services.CacheService.SettingsSync)
                     {
-                        Settings.Default.ResetRecognized = false;
-                        Settings.Default.Save();
+                        _autoRestoreFailedUntilCacheGrows = false;
+                        Services.OrphanMaintenanceLock.ClearCompactionSuppression();
+                        if (Settings.Default.ResetRecognized)
+                        {
+                            Settings.Default.ResetRecognized = false;
+                            Settings.Default.Save();
+                        }
+                        AboutForm.ResetCacheResetFlags();
                     }
-                    AboutForm.ResetCacheResetFlags();
                 }
             }
             else if (explorerCacheSize < backupCacheSize)
@@ -1754,53 +1792,60 @@ namespace WinThumbsPreloader
 
         internal static async Task<CacheOperationResult> BackupThumbsCacheDetailedAsync(
             IProgress<int> progress,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool acquireLock = true)
         {
             if (!TryGetBackupPath(out string currentBackupPath))
             {
                 return CacheOperationResult.Fail(CacheOperationFailureReason.BackupPathNotConfigured, "No backup folder selected. Choose a backup folder before backing up.");
             }
 
-            CacheBackupLock.AcquireResult lockResult = CacheBackupLock.TryAcquire(currentBackupPath, out Exception lockException);
-
-            if (lockResult != CacheBackupLock.AcquireResult.Acquired)
+            bool lockAcquiredHere = false;
+            if (acquireLock)
             {
-                return lockResult switch
+                CacheBackupLock.AcquireResult lockResult = CacheBackupLock.TryAcquire(currentBackupPath, out Exception lockException);
+
+                if (lockResult != CacheBackupLock.AcquireResult.Acquired)
                 {
-                    CacheBackupLock.AcquireResult.AlreadyHeldByThisProcess =>
-                        CacheOperationResult.Fail(
-                            CacheOperationFailureReason.AlreadyInProgress,
-                            "Skipped: a thumbnail cache backup is already running in this process."
-                        ),
+                    return lockResult switch
+                    {
+                        CacheBackupLock.AcquireResult.AlreadyHeldByThisProcess =>
+                            CacheOperationResult.Fail(
+                                CacheOperationFailureReason.AlreadyInProgress,
+                                "Skipped: a thumbnail cache backup is already running in this process."
+                            ),
 
-                    CacheBackupLock.AcquireResult.AlreadyHeldByAnotherProcess =>
-                        CacheOperationResult.Fail(
-                            CacheOperationFailureReason.AlreadyInProgress,
-                            "Skipped: another WinThumbsPreloader instance is already backing up the thumbnail cache."
-                        ),
+                        CacheBackupLock.AcquireResult.AlreadyHeldByAnotherProcess =>
+                            CacheOperationResult.Fail(
+                                CacheOperationFailureReason.AlreadyInProgress,
+                                "Skipped: another WinThumbsPreloader instance is already backing up the thumbnail cache."
+                            ),
 
-                    CacheBackupLock.AcquireResult.PermissionDenied =>
-                        CacheOperationResult.Fail(
-                            CacheOperationFailureReason.PermissionDenied,
-                            "Backup failed because Windows denied permission to create or open the backup lock file. Choose a writable backup folder or run as administrator.",
-                            lockException
-                        ),
+                        CacheBackupLock.AcquireResult.PermissionDenied =>
+                            CacheOperationResult.Fail(
+                                CacheOperationFailureReason.PermissionDenied,
+                                "Backup failed because Windows denied permission to create or open the backup lock file. Choose a writable backup folder or run as administrator.",
+                                lockException
+                            ),
 
-                    CacheBackupLock.AcquireResult.InvalidPath =>
-                        CacheOperationResult.Fail(
-                            CacheOperationFailureReason.InvalidBackupPath,
-                            "Backup failed because the selected backup folder path is invalid or unavailable.",
-                            lockException
-                        ),
+                        CacheBackupLock.AcquireResult.InvalidPath =>
+                            CacheOperationResult.Fail(
+                                CacheOperationFailureReason.InvalidBackupPath,
+                                "Backup failed because the selected backup folder path is invalid or unavailable.",
+                                lockException
+                            ),
 
-                    _ =>
-                        CacheOperationResult.Fail(
-                            CacheOperationFailureReason.Unknown,
-                            "Backup failed because the backup lock file could not be created or opened: " +
-                            (lockException?.Message ?? "Unknown lock error."),
-                            lockException
-                        )
-                };
+                        _ =>
+                            CacheOperationResult.Fail(
+                                CacheOperationFailureReason.Unknown,
+                                "Backup failed because the backup lock file could not be created or opened: " +
+                                (lockException?.Message ?? "Unknown lock error."),
+                                lockException
+                            )
+                    };
+                }
+
+                lockAcquiredHere = true;
             }
 
             try
@@ -2059,6 +2104,17 @@ namespace WinThumbsPreloader
                                     : "Thumbnail cache backup partially complete."
                             );
                         }
+                        lock (Services.CacheService.SettingsSync)
+                        {
+                            Services.OrphanMaintenanceLock.ClearCompactionSuppression();
+                            _autoRestoreFailedUntilCacheGrows = false;
+                            if (Settings.Default.ResetRecognized)
+                            {
+                                Settings.Default.ResetRecognized = false;
+                                Settings.Default.Save();
+                            }
+                            AboutForm.ResetCacheResetFlags();
+                        }
                         SaveLastBackupDateTimeForFolder(currentBackupPath);
                         NotifyBackupInfoChanged();
                         return CacheOperationResult.Complete("Thumbnail cache backup complete.");
@@ -2081,7 +2137,10 @@ namespace WinThumbsPreloader
             }
             finally
             {
-                CacheBackupLock.Release();
+                if (lockAcquiredHere)
+                {
+                    CacheBackupLock.Release();
+                }
             }
         }
 
@@ -2757,356 +2816,21 @@ namespace WinThumbsPreloader
         }
 
         internal static readonly string[] ThumbCacheStreamNames =
-        [
-            "16", "32", "48", "96", "256", "768", "1280", "1920", "2560",
-            "sr", "wide", "exif", "wide_alternate", "custom_stream"
-        ];
+            WinThumbsPreloader.Services.ThumbCacheBinaryCodec.ThumbCacheStreamNames;
 
-        private static readonly ulong[] ThumbCacheCrc64Table = BuildThumbCacheCrc64Table();
+        internal static ulong ComputeThumbCacheCrc64(ReadOnlySpan<byte> buffer) =>
+            WinThumbsPreloader.Services.ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(buffer);
 
-        private static ulong[] BuildThumbCacheCrc64Table()
-        {
-            var table = new ulong[256];
-            const ulong poly = 0x92C64265D32139A4UL;
-            for (int i = 0; i < 256; i++)
-            {
-                ulong crc = (ulong)i;
-                for (int b = 0; b < 8; b++)
-                {
-                    crc = (crc & 1UL) != 0 ? (crc >> 1) ^ poly : (crc >> 1);
-                }
-                table[i] = crc;
-            }
-            return table;
-        }
-
-        internal static ulong ComputeThumbCacheCrc64(ReadOnlySpan<byte> buffer)
-        {
-            ulong crc = ulong.MaxValue;
-            for (int i = 0; i < buffer.Length; i++)
-            {
-                byte idx = (byte)((byte)crc ^ buffer[i]);
-                crc = (crc >> 8) ^ ThumbCacheCrc64Table[idx];
-            }
-            return crc;
-        }
-
-        internal const long MaxThumbCacheIdxBytes = 256L * 1024 * 1024;
+        internal const long MaxThumbCacheIdxBytes =
+            WinThumbsPreloader.Services.ThumbCacheBinaryCodec.MaxThumbCacheIdxBytes;
 
         /// <summary>
         /// Validates and repairs Windows 10/11 <c>thumbcache_*.db</c> headers and <c>thumbcache_idx.db</c> stream pointers
         /// so that live-copy torn writes (stale <c>FirstFreeEntryOffset</c> or out-of-sync index pointers/counts) cannot
         /// trigger <c>thumbcache.dll</c> to reset the cache (<c>0x80041221</c>).
         /// </summary>
-        public static bool SanitizeThumbCacheDirectory(string directoryPath)
-        {
-            if (string.IsNullOrWhiteSpace(directoryPath) ||
-                !Directory.Exists(directoryPath) ||
-                PathSecurity.HasReparsePointOrJunctionInPath(directoryPath))
-            {
-                return false;
-            }
-
-            bool modified = false;
-
-            try
-            {
-                var activeBlocksByStream = new Dictionary<uint, ulong>[ThumbCacheStreamNames.Length];
-                var streamSizes = new uint[ThumbCacheStreamNames.Length];
-                var streamExists = new bool[ThumbCacheStreamNames.Length];
-                Span<byte> hdr = stackalloc byte[24];
-                Span<byte> freeBytes = stackalloc byte[4];
-
-                for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
-                {
-                    activeBlocksByStream[s] = new Dictionary<uint, ulong>();
-                    string streamPath = Path.Combine(directoryPath, $"thumbcache_{ThumbCacheStreamNames[s]}.db");
-                    if (!File.Exists(streamPath) || PathSecurity.IsReparsePoint(streamPath))
-                        continue;
-
-                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(streamPath);
-                    long fileLength;
-                    uint firstEntryOffset;
-                    uint headerFreeOffset;
-                    uint lastFreeOffset = 0;
-                    bool streamModified = false;
-
-                    using (var fs = new FileStream(streamPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
-                    {
-                        fileLength = fs.Length;
-                        if (fileLength < 24 || fileLength > uint.MaxValue)
-                            continue;
-
-                        streamExists[s] = true;
-                        streamSizes[s] = (uint)fileLength;
-
-                        if (fs.Read(hdr) != 24)
-                            continue;
-
-                        if (hdr[0] != (byte)'C' || hdr[1] != (byte)'M' || hdr[2] != (byte)'M' || hdr[3] != (byte)'M')
-                            continue;
-
-                        firstEntryOffset = BitConverter.ToUInt32(hdr.Slice(16, 4));
-                        headerFreeOffset = BitConverter.ToUInt32(hdr.Slice(20, 4));
-
-                        if (fileLength == 24)
-                        {
-                            lastFreeOffset = 24;
-                        }
-                        else
-                        {
-                            byte[] blockHdr = new byte[0x38];
-                            byte[] magicCheck = new byte[4];
-                            long pos = firstEntryOffset;
-
-                            while (pos >= 24 && pos + 0x38 <= fileLength)
-                            {
-                                fs.Position = pos;
-                                if (fs.Read(blockHdr, 0, 0x38) != 0x38)
-                                    break;
-
-                                if (blockHdr[0] != (byte)'C' || blockHdr[1] != (byte)'M' || blockHdr[2] != (byte)'M' || blockHdr[3] != (byte)'M')
-                                    break;
-
-                                uint cbEntry = BitConverter.ToUInt32(blockHdr, 4);
-                                if (cbEntry < 0x38 || pos + cbEntry > fileLength)
-                                    break;
-
-                                ulong ullHash = BitConverter.ToUInt64(blockHdr, 8);
-                                uint cbId = BitConverter.ToUInt32(blockHdr, 16);
-
-                                if (ullHash == 0 && cbId == 0)
-                                {
-                                    lastFreeOffset = (uint)pos;
-                                }
-                                else if (ullHash != 0)
-                                {
-                                    activeBlocksByStream[s][(uint)pos] = ullHash;
-                                }
-
-                                long next = pos + cbEntry;
-                                long rem = next % 8;
-                                if (rem != 0)
-                                {
-                                    long aligned = next + (8 - rem);
-                                    if (next + 4 <= fileLength)
-                                    {
-                                        fs.Position = next;
-                                        if (fs.Read(magicCheck, 0, 4) == 4 &&
-                                            magicCheck[0] == (byte)'C' && magicCheck[1] == (byte)'M' &&
-                                            magicCheck[2] == (byte)'M' && magicCheck[3] == (byte)'M')
-                                        {
-                                            pos = next;
-                                        }
-                                        else
-                                        {
-                                            pos = aligned;
-                                        }
-                                    }
-                                    else
-                                    {
-                                        pos = aligned;
-                                    }
-                                }
-                                else
-                                {
-                                    pos = next;
-                                }
-                            }
-                        }
-
-                        if (lastFreeOffset >= 24 && headerFreeOffset != lastFreeOffset)
-                        {
-                            fs.Position = 20;
-                            BitConverter.TryWriteBytes(freeBytes, lastFreeOffset);
-                            fs.Write(freeBytes);
-                            fs.Flush();
-                            streamModified = true;
-                            modified = true;
-                        }
-                    }
-
-                    if (streamModified)
-                    {
-                        try { File.SetLastWriteTimeUtc(streamPath, lastWriteUtc); } catch { }
-                    }
-                }
-
-                string idxPath = Path.Combine(directoryPath, "thumbcache_idx.db");
-                if (!File.Exists(idxPath) || PathSecurity.IsReparsePoint(idxPath))
-                    return modified;
-
-                DateTime idxLastWriteUtc = File.GetLastWriteTimeUtc(idxPath);
-                byte[] idxBytes;
-                using (var idxFs = new FileStream(idxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    long rawIdxLength = idxFs.Length;
-                    if (rawIdxLength < 144 || rawIdxLength > MaxThumbCacheIdxBytes)
-                        return modified;
-
-                    Span<byte> idxHdr = stackalloc byte[32];
-                    if (idxFs.Read(idxHdr) < 32 ||
-                        idxHdr[4] != (byte)'I' || idxHdr[5] != (byte)'M' || idxHdr[6] != (byte)'M' || idxHdr[7] != (byte)'M')
-                    {
-                        return modified;
-                    }
-
-                    uint previewSlots = BitConverter.ToUInt32(idxHdr.Slice(24, 4));
-                    if (144L + (long)previewSlots * 72L > rawIdxLength)
-                        return modified;
-
-                    idxFs.Position = 0;
-                    idxBytes = new byte[(int)rawIdxLength];
-                    int totalRead = 0;
-                    while (totalRead < idxBytes.Length)
-                    {
-                        int r = idxFs.Read(idxBytes, totalRead, idxBytes.Length - totalRead);
-                        if (r <= 0) break;
-                        totalRead += r;
-                    }
-                }
-
-                if (idxBytes.Length < 144 ||
-                    idxBytes[4] != (byte)'I' || idxBytes[5] != (byte)'M' || idxBytes[6] != (byte)'M' || idxBytes[7] != (byte)'M')
-                {
-                    return modified;
-                }
-
-                uint totalSlots = BitConverter.ToUInt32(idxBytes, 24);
-                if (144L + (long)totalSlots * 72L > idxBytes.Length)
-                    return modified;
-
-                bool idxModified = false;
-                uint usedSlots = 0;
-                var streamCounts = new uint[ThumbCacheStreamNames.Length];
-                var referencedOffsets = new HashSet<uint>[ThumbCacheStreamNames.Length];
-                for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
-                    referencedOffsets[s] = new HashSet<uint>();
-
-                for (uint i = 0; i < totalSlots; i++)
-                {
-                    int slotBase = 144 + (int)(i * 72);
-                    ulong slotHash = BitConverter.ToUInt64(idxBytes, slotBase);
-
-                    if (slotHash == 0 || slotHash == ulong.MaxValue)
-                    {
-                        for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
-                        {
-                            int offPos = slotBase + 16 + s * 4;
-                            if (BitConverter.ToUInt32(idxBytes, offPos) != uint.MaxValue)
-                            {
-                                BitConverter.TryWriteBytes(idxBytes.AsSpan(offPos, 4), uint.MaxValue);
-                                idxModified = true;
-                            }
-                        }
-                        continue;
-                    }
-
-                    usedSlots++;
-
-                    for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
-                    {
-                        int offPos = slotBase + 16 + s * 4;
-                        uint off = BitConverter.ToUInt32(idxBytes, offPos);
-                        if (off == uint.MaxValue)
-                            continue;
-
-                        if (!streamExists[s])
-                        {
-                            continue;
-                        }
-
-                        if (off >= 24 &&
-                            activeBlocksByStream[s].TryGetValue(off, out ulong blockHash) &&
-                            blockHash == slotHash &&
-                            referencedOffsets[s].Add(off))
-                        {
-                            streamCounts[s]++;
-                        }
-                        else
-                        {
-                            BitConverter.TryWriteBytes(idxBytes.AsSpan(offPos, 4), uint.MaxValue);
-                            idxModified = true;
-                        }
-                    }
-                }
-
-                // Mark any unreferenced active CMMM blocks in stream files as valid free blocks (with valid HeaderCrc64)
-                for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
-                {
-                    if (!streamExists[s])
-                        continue;
-
-                    if (activeBlocksByStream[s].Count > referencedOffsets[s].Count)
-                    {
-                        string streamPath = Path.Combine(directoryPath, $"thumbcache_{ThumbCacheStreamNames[s]}.db");
-                        DateTime lw = File.GetLastWriteTimeUtc(streamPath);
-                        using (var fs = new FileStream(streamPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
-                        {
-                            byte[] hdr56 = new byte[0x38];
-                            foreach (uint blockOff in activeBlocksByStream[s].Keys)
-                            {
-                                if (referencedOffsets[s].Contains(blockOff))
-                                    continue;
-
-                                fs.Position = blockOff;
-                                if (fs.Read(hdr56, 0, 0x38) == 0x38)
-                                {
-                                    Array.Clear(hdr56, 8, 40); // Zero +0x08..+0x2F
-                                    ulong crc = ComputeThumbCacheCrc64(hdr56.AsSpan(0, 0x30));
-                                    BitConverter.TryWriteBytes(hdr56.AsSpan(0x30, 8), crc);
-                                    fs.Position = blockOff;
-                                    fs.Write(hdr56, 0, 0x38);
-                                    modified = true;
-                                }
-                            }
-                            fs.Flush();
-                        }
-                        try { File.SetLastWriteTimeUtc(streamPath, lw); } catch { }
-                    }
-
-                    int sizePos = 28 + s * 4;
-                    if (BitConverter.ToUInt32(idxBytes, sizePos) != streamSizes[s])
-                    {
-                        BitConverter.TryWriteBytes(idxBytes.AsSpan(sizePos, 4), streamSizes[s]);
-                        idxModified = true;
-                    }
-
-                    int countPos = 84 + s * 4;
-                    if (BitConverter.ToUInt32(idxBytes, countPos) != streamCounts[s])
-                    {
-                        BitConverter.TryWriteBytes(idxBytes.AsSpan(countPos, 4), streamCounts[s]);
-                        idxModified = true;
-                    }
-                }
-
-                if (BitConverter.ToUInt32(idxBytes, 20) != usedSlots)
-                {
-                    BitConverter.TryWriteBytes(idxBytes.AsSpan(20, 4), usedSlots);
-                    idxModified = true;
-                }
-
-                if (idxModified)
-                {
-                    using (var idxFs = new FileStream(idxPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
-                    {
-                        idxFs.Position = 0;
-                        idxFs.Write(idxBytes, 0, idxBytes.Length);
-                        if (idxFs.Length != idxBytes.Length)
-                            idxFs.SetLength(idxBytes.Length);
-                        idxFs.Flush();
-                    }
-                    try { File.SetLastWriteTimeUtc(idxPath, idxLastWriteUtc); } catch { }
-                    modified = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteLine("SanitizeThumbCacheDirectory warning: " + ex.Message, LoggingFrequency.DebugLogging);
-            }
-
-            return modified;
-        }
+        public static bool SanitizeThumbCacheDirectory(string directoryPath) =>
+            WinThumbsPreloader.Services.ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(directoryPath);
 
         private static async Task<Success> DeleteExplorerThumbsCacheAsync(bool forceRestore)
         {
@@ -3166,24 +2890,60 @@ namespace WinThumbsPreloader
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        private const string TempRestartExplorerTaskName = "WinThumbsPreloader_RestartExplorer_Temp";
+
+        private static bool IsProcessInSession(Process process, int sessionId)
+        {
+            try
+            {
+                return process.SessionId == sessionId;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsExplorerRunningInSession(int sessionId)
+        {
+            Process[] existing = Process.GetProcessesByName("explorer");
+            try
+            {
+                foreach (Process p in existing)
+                {
+                    if (IsProcessInSession(p, sessionId))
+                        return true;
+                }
+                return false;
+            }
+            finally
+            {
+                foreach (Process p in existing)
+                    p.Dispose();
+            }
+        }
 
         private static async Task CloseExplorerAsync()
         {
             bool anyClosed = false;
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
 
             await Task.Run(() =>
             {
                 var processes = Process.GetProcessesByName("explorer");
                 try
                 {
-                    if (processes.Length > 0)
+                    var sessionExplorers = processes.Where(p => IsProcessInSession(p, currentSessionId)).ToArray();
+                    if (sessionExplorers.Length > 0)
                     {
                         WriteLine("Closing Explorer...", LoggingFrequency.GUILogging);
                     }
 
-                    foreach (var process in processes)
+                    foreach (var process in sessionExplorers)
                     {
                         try
                         {
@@ -3201,7 +2961,7 @@ namespace WinThumbsPreloader
                         }
                     }
 
-                    foreach (var process in processes)
+                    foreach (var process in sessionExplorers)
                     {
                         try
                         {
@@ -3218,12 +2978,15 @@ namespace WinThumbsPreloader
                     }
                 }
 
-                // Also stop any COM surrogate dllhost.exe instances hosting thumbcache.dll
+                // Also stop any COM surrogate dllhost.exe instances in the current session hosting thumbcache.dll
                 var dllHosts = Process.GetProcessesByName("dllhost");
                 try
                 {
                     foreach (var dllHost in dllHosts)
                     {
+                        if (!IsProcessInSession(dllHost, currentSessionId))
+                            continue;
+
                         try
                         {
                             bool hasThumbCache = false;
@@ -3262,23 +3025,83 @@ namespace WinThumbsPreloader
             }
         }
 
+        private static bool TryLaunchExplorerUnelevatedViaTaskScheduler(string explorerExe, int currentSessionId)
+        {
+            try
+            {
+                using var ts = new Microsoft.Win32.TaskScheduler.TaskService();
+                try
+                {
+                    var td = ts.NewTask();
+                    td.RegistrationInfo.Description = "Temporary non-elevated Explorer restart helper";
+                    td.Principal.LogonType = Microsoft.Win32.TaskScheduler.TaskLogonType.InteractiveToken;
+                    td.Principal.RunLevel = Microsoft.Win32.TaskScheduler.TaskRunLevel.LUA;
+                    td.Settings.AllowDemandStart = true;
+                    td.Settings.DisallowStartIfOnBatteries = false;
+                    td.Settings.StopIfGoingOnBatteries = false;
+                    td.Settings.ExecutionTimeLimit = TimeSpan.FromMinutes(1);
+                    td.Actions.Add(new Microsoft.Win32.TaskScheduler.ExecAction(explorerExe, null, null));
+
+                    var registered = ts.RootFolder.RegisterTaskDefinition(TempRestartExplorerTaskName, td);
+                    registered.Run();
+
+                    for (int i = 0; i < 20; i++)
+                    {
+                        if (IsExplorerRunningInSession(currentSessionId))
+                            return true;
+                        Thread.Sleep(100);
+                    }
+
+                    return IsExplorerRunningInSession(currentSessionId);
+                }
+                finally
+                {
+                    try { ts.RootFolder.DeleteTask(TempRestartExplorerTaskName, exceptionOnNotExists: false); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLine("Unelevated Explorer restart task failed: " + ex.Message, LoggingFrequency.DebugLogging);
+                return false;
+            }
+        }
+
         private static async Task RestartExplorerAsync()
         {
             try
             {
-                // Check if explorer is already running
-                var existing = Process.GetProcessesByName("explorer");
-                bool explorerRunning = existing.Length != 0;
-                foreach (var p in existing)
-                    p.Dispose();
+                int currentSessionId = Process.GetCurrentProcess().SessionId;
+                bool explorerRunning = IsExplorerRunningInSession(currentSessionId);
 
                 if (!explorerRunning)
                 {
+                    string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string explorerExe = string.IsNullOrWhiteSpace(windowsDir)
+                        ? string.Empty
+                        : Path.Combine(windowsDir, "explorer.exe");
+
+                    if (string.IsNullOrWhiteSpace(explorerExe) ||
+                        !File.Exists(explorerExe) ||
+                        PathSecurity.HasReparsePointOrJunctionInPath(explorerExe))
+                    {
+                        WriteLine("Refusing Explorer restart: invalid or unsafe explorer.exe path.", LoggingFrequency.GUILogging);
+                        return;
+                    }
+
                     WriteLine("Restarting Explorer...", LoggingFrequency.GUILogging);
 
                     await Task.Run(() =>
                     {
-                        Process.Start(new ProcessStartInfo { FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), UseShellExecute = true });
+                        if (Program.IsRunningAsAdministrator() &&
+                            TryLaunchExplorerUnelevatedViaTaskScheduler(explorerExe, currentSessionId))
+                        {
+                            return;
+                        }
+
+                        if (!IsExplorerRunningInSession(currentSessionId))
+                        {
+                            Process.Start(new ProcessStartInfo { FileName = explorerExe, UseShellExecute = true });
+                        }
                     });
                 }
                 else
@@ -3291,6 +3114,10 @@ namespace WinThumbsPreloader
                 WriteLine("Failed to restart explorer: " + e.Message, LoggingFrequency.GUILogging);
             }
         }
+
+        internal static Task CloseExplorerForMaintenanceAsync() => CloseExplorerAsync();
+
+        internal static Task RestartExplorerAfterMaintenanceAsync() => RestartExplorerAsync();
 
         private void AutoBackupCheckBox_CheckedChanged(object sender, EventArgs e)
         {
@@ -3307,15 +3134,19 @@ namespace WinThumbsPreloader
         }
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         private const int SW_MAXIMIZE = 3;
@@ -3631,10 +3462,22 @@ namespace WinThumbsPreloader
 
         public static async Task<Success> ClearExplorerCacheAsync()
         {
+            if (Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
+                return Success.Failure;
+
             return await Task.Run(() =>
             {
+                FileStream maintenanceLock = null;
                 try
                 {
+                    if (!Services.OrphanMaintenanceLock.TryAcquire(
+                            Services.OrphanMaintenanceLock.GetDefaultWorkDirectory(),
+                            out maintenanceLock,
+                            out _))
+                    {
+                        return Success.Failure;
+                    }
+
                     if (!Directory.Exists(explorerPath) ||
                         PathSecurity.HasReparsePointOrJunctionInPath(explorerPath, rejectAnyLeafOrParentReparsePoint: false) ||
                         PathSecurity.IsReparsePoint(explorerPath))
@@ -3673,6 +3516,10 @@ namespace WinThumbsPreloader
                 {
                     WriteLine("ClearExplorerCacheAsync exception: " + ex.Message, LoggingFrequency.GUILogging);
                     return Success.Failure;
+                }
+                finally
+                {
+                    try { maintenanceLock?.Dispose(); } catch { }
                 }
             });
         }

@@ -282,7 +282,9 @@ namespace WinThumbsPreloader.Services
 
                 SnapshotUpdated?.Invoke(this, snapshot);
 
-                if (Settings.Default.ThumbsResetAlert)
+                if (Settings.Default.ThumbsResetAlert &&
+                    !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
+                    !CacheBackupLock.IsHeldByThisProcess)
                 {
                     await _cacheService.CheckForCacheResetAsync(
                         checkResetRecognized: true,
@@ -311,6 +313,7 @@ namespace WinThumbsPreloader.Services
             try
             {
                 if (!AboutForm.IsCacheResetCheckInProgress &&
+                    !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                     !CacheBackupLock.IsHeldByThisProcess &&
                     Settings.Default.AutoBackupThumbs &&
                     CacheForm.TryGetBackupPath(out _))
@@ -352,16 +355,26 @@ namespace WinThumbsPreloader.Services
                 (long backupSize, long explorerSize) = await Task.Run(() =>
                     (CacheForm.BackupCacheSize(), CacheForm.ExplorerCacheSize()));
 
+                bool resetRecognized;
+                lock (CacheService.SettingsSync)
+                {
+                    resetRecognized = Settings.Default.ResetRecognized;
+                }
+
                 if (explorerSize >= backupSize)
                 {
                     CacheForm.AutoRestoreFailedUntilCacheGrows = false;
                 }
                 else if (!AboutForm.IsCacheResetCheckInProgress &&
+                         !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                          !CacheBackupLock.IsHeldByThisProcess &&
-                         !Settings.Default.ResetRecognized &&
+                         !resetRecognized &&
                          !CacheForm.AutoRestoreFailedUntilCacheGrows &&
                          Settings.Default.AutoRestoreThumbs &&
-                         backupSize > explorerSize)
+                         backupSize > explorerSize &&
+                         !OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(
+                             CacheForm.TryGetBackupPath(out string bp) ? bp : null,
+                             explorerSize))
                 {
                     WriteLine("Auto-restore triggered from TrayHostController", LoggingFrequency.DebugLogging);
                     var progress = new Progress<int>(percent =>

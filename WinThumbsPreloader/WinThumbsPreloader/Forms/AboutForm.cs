@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using WinThumbsPreloader.Forms;
 using WinThumbsPreloader.Properties;
+using WinThumbsPreloader.Services;
 using static WinThumbsPreloader.Logger;
 
 namespace WinThumbsPreloader
@@ -445,9 +446,13 @@ namespace WinThumbsPreloader
                 CacheForm.Success restoreResult = await CacheForm.RestoreThumbsCache(null, true);
                 if (restoreResult != CacheForm.Success.Failure && CacheForm.CompareThumbsCacheSize())
                 {
-                    Settings.Default.ResetRecognized = false;
-                    Settings.Default.Save();
-                    ResetCacheResetFlags();
+                    lock (CacheService.SettingsSync)
+                    {
+                        OrphanMaintenanceLock.ClearCompactionSuppression();
+                        Settings.Default.ResetRecognized = false;
+                        Settings.Default.Save();
+                        ResetCacheResetFlags();
+                    }
                     WriteLine("Explorer cache successfully restored", LoggingFrequency.DebugLogging);
                     MessageBox.Show("Explorer cache successfully restored.", "Restore Successful", MessageBoxButtons.OK);
                 }
@@ -464,7 +469,16 @@ namespace WinThumbsPreloader
             bool autoRestore,
             bool logOnly = false)
         {
-            if (checkResetRecognized && Settings.Default.ResetRecognized)
+            if (OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
+                return (false, false, false, false);
+
+            bool currentResetRecognized;
+            lock (CacheService.SettingsSync)
+            {
+                currentResetRecognized = Settings.Default.ResetRecognized;
+            }
+
+            if (checkResetRecognized && currentResetRecognized)
             {
                 if (!recognizedLogged)
                 {
@@ -474,18 +488,23 @@ namespace WinThumbsPreloader
                 return (false, false, false, false);
             }
 
-            if (CacheBackupLock.IsHeldByThisProcess)
-                return (false, false, false, false);
-
             if (System.Threading.Interlocked.CompareExchange(ref _cacheResetCheckInProgress, 1, 0) != 0)
                 return (false, false, false, false);
 
             try
             {
                 bool isReset = await Task.Run(() =>
-                    Settings.Default.ThumbsResetAlert && !CacheForm.CompareThumbsCacheSize());
+                    !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
+                    !CacheBackupLock.IsHeldByThisProcess &&
+                    Settings.Default.ThumbsResetAlert &&
+                    !CacheForm.CompareThumbsCacheSize());
 
-                if (!isReset)
+                if (!isReset || OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
+                    return (false, false, false, false);
+
+                string backupPath = CacheForm.TryGetBackupPath(out string configuredBackup) ? configuredBackup : null;
+                long explorerBytes = CacheForm.ExplorerCacheSize();
+                if (OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(backupPath, explorerBytes))
                     return (false, false, false, false);
 
                 if (!cacheResetLogged)
@@ -494,26 +513,38 @@ namespace WinThumbsPreloader
                     cacheResetLogged = true;
                 }
 
-                if (logOnly || Settings.Default.ResetRecognized)
+                lock (CacheService.SettingsSync)
+                {
+                    currentResetRecognized = Settings.Default.ResetRecognized;
+                }
+
+                if (logOnly || currentResetRecognized)
                     return (true, false, false, false);
 
                 if (checkResetRecognized)
                 {
-                    Settings.Default.ResetRecognized = true;
-                    Settings.Default.Save();
+                    lock (CacheService.SettingsSync)
+                    {
+                        Settings.Default.ResetRecognized = true;
+                        Settings.Default.Save();
+                    }
                     WriteLine("cacheResetRecognized set to true", LoggingFrequency.DebugLogging);
                 }
 
-                if (!autoRestore)
+                if (!autoRestore || OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
                     return (true, true, false, false);
 
                 CacheForm.Success restoreResult = await CacheForm.RestoreThumbsCacheAsync(null, forceRestore: true);
                 bool restoredOk = restoreResult != CacheForm.Success.Failure && CacheForm.CompareThumbsCacheSize();
                 if (restoredOk)
                 {
-                    Settings.Default.ResetRecognized = false;
-                    Settings.Default.Save();
-                    ResetCacheResetFlags();
+                    lock (CacheService.SettingsSync)
+                    {
+                        OrphanMaintenanceLock.ClearCompactionSuppression();
+                        Settings.Default.ResetRecognized = false;
+                        Settings.Default.Save();
+                        ResetCacheResetFlags();
+                    }
                     WriteLine("Explorer cache successfully restored", LoggingFrequency.DebugLogging);
                 }
                 else
