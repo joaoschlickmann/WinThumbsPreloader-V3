@@ -25,6 +25,12 @@ namespace WinThumbsPreloader
         public int codecsMask;
         public bool uninstallCodecs;
         public bool shutdownExisting;
+        public bool catalogDrives;
+        public bool cleanOrphans;
+        public bool dryRunOrphans;
+        public bool logicalOnlyOrphans;
+        public bool compactOrphans;
+        public bool noSyncBackupOrphans;
         public bool unknownFlagProvided;
         public bool invalidPathProvided;
         public string invalidPath = string.Empty;
@@ -38,6 +44,8 @@ namespace WinThumbsPreloader
             !applyCodecs &&
             !uninstallCodecs &&
             !shutdownExisting &&
+            !catalogDrives &&
+            !cleanOrphans &&
             !unknownFlagProvided &&
             (startMinimized || badOrNoArguments || paths == null || paths.Count == 0);
 
@@ -227,6 +235,44 @@ namespace WinThumbsPreloader
                     continue;
                 }
 
+                if (arg.Equals("-catalog", StringComparison.OrdinalIgnoreCase))
+                {
+                    catalogDrives = true;
+                    continue;
+                }
+
+                if (arg.Equals("-clean-orphans", StringComparison.OrdinalIgnoreCase))
+                {
+                    cleanOrphans = true;
+                    continue;
+                }
+
+                if (arg.Equals("-dry-run", StringComparison.OrdinalIgnoreCase))
+                {
+                    dryRunOrphans = true;
+                    continue;
+                }
+
+                if (arg.Equals("-logical-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    logicalOnlyOrphans = true;
+                    compactOrphans = false;
+                    continue;
+                }
+
+                if (arg.Equals("-compact", StringComparison.OrdinalIgnoreCase))
+                {
+                    compactOrphans = true;
+                    logicalOnlyOrphans = false;
+                    continue;
+                }
+
+                if (arg.Equals("-no-sync-backup", StringComparison.OrdinalIgnoreCase))
+                {
+                    noSyncBackupOrphans = true;
+                    continue;
+                }
+
                 // -m = multithread auto
                 if (arg.Equals("-m", StringComparison.OrdinalIgnoreCase))
                 {
@@ -309,7 +355,7 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            if (paths.Count == 0)
+            if (paths.Count == 0 && !catalogDrives && !cleanOrphans)
                 badOrNoArguments = true;
         }
 

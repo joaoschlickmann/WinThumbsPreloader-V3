@@ -39,15 +39,19 @@ namespace WinThumbsPreloader
         private const int SW_SHOW = 5;
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool BringWindowToTop(IntPtr hWnd);
 
         /// <summary>
@@ -116,6 +120,51 @@ namespace WinThumbsPreloader
                 return;
             }
 
+            if (options.catalogDrives)
+            {
+                WriteLine("Running connected drive cataloger via CLI.", LoggingFrequency.AllLogging);
+                var indexer = new ThumbnailCatalogIndexer();
+                IReadOnlyList<string> explicitRoots = options.paths != null && options.paths.Count > 0
+                    ? options.paths
+                    : null;
+                CatalogIndexResult idxRes = indexer.CatalogRootsAsync(explicitRoots).GetAwaiter().GetResult();
+                WriteLine($"CLI catalog result: Ok={idxRes.Ok}, Scanned={idxRes.ItemsScanned}, Cataloged={idxRes.ItemsCataloged}, Elapsed={idxRes.ElapsedMs}ms, Error={idxRes.FailureReason}", LoggingFrequency.AllLogging);
+                if (!idxRes.Ok)
+                {
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                if (!options.cleanOrphans)
+                {
+                    Environment.ExitCode = 0;
+                    return;
+                }
+            }
+
+            if (options.cleanOrphans)
+            {
+                WriteLine("Running fail-closed orphan thumbnail cleanup via CLI.", LoggingFrequency.AllLogging);
+                var orphanSvc = new OrphanThumbnailService();
+                if (options.dryRunOrphans)
+                {
+                    OrphanAnalysisReport report = orphanSvc.AnalyzeAsync().GetAwaiter().GetResult();
+                    WriteLine($"CLI orphan dry-run: Valid={report.Valid}, ConfirmedOrphans={report.ConfirmedOrphanCount} ({report.ConfirmedOrphanBytes} bytes), Slack={report.InternalSlackBytes} bytes, ProtectedOffline={report.ProtectedOfflineCount} ({report.ProtectedOfflineBytes} bytes), UnattributedLegacy={report.UnattributedLegacyCount} ({report.UnattributedLegacyBytes} bytes)", LoggingFrequency.AllLogging);
+                    Environment.ExitCode = report.Valid ? 0 : 1;
+                }
+                else
+                {
+                    OrphanCleanResult cleanRes = orphanSvc.ExecuteCleanAsync(new OrphanCleanOptions
+                    {
+                        Mode = options.logicalOnlyOrphans ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
+                        IncludeUnattributedLegacy = false,
+                        SyncBackupAfterClean = !options.noSyncBackupOrphans
+                    }).GetAwaiter().GetResult();
+                    WriteLine($"CLI orphan clean: Ok={cleanRes.Ok}, Removed={cleanRes.RemovedEntriesCount}, PreservedProtected={cleanRes.ProtectedEntriesPreservedCount}, Reclaimed={cleanRes.ReclaimedBytes}, RestartedExplorer={cleanRes.ExplorerWasRestarted}, BackupSynced={cleanRes.BackupSynced}, Error={cleanRes.FailureReason}", LoggingFrequency.AllLogging);
+                    Environment.ExitCode = cleanRes.Ok ? 0 : 1;
+                }
+                return;
+            }
+
             if (options.IsGuiLaunch)
             {
                 if (!SingleInstanceCoordinator.TryAcquireOrNotifyExisting(
@@ -158,6 +207,7 @@ namespace WinThumbsPreloader
             }
             finally
             {
+                ThumbnailCatalogWriterQueue.TryDisposeDefault();
                 CleanupTrayIconsOnExit();
                 ReleaseSingleInstanceCoordinator();
             }
@@ -433,6 +483,7 @@ namespace WinThumbsPreloader
 
         public static void ExitApplication(int exitCode = 0)
         {
+            ThumbnailCatalogWriterQueue.TryDisposeDefault();
             CleanupTrayIconsOnExit();
             ReleaseSingleInstanceCoordinator();
             Environment.Exit(exitCode);
