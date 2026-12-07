@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
 import { App } from './App';
@@ -211,6 +211,132 @@ describe('Shell, Core Views & Theme Accessibility', () => {
     await user.click(
       screen.getByRole('button', { name: /Save Scheduled Task/i })
     );
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('shows live preloading progress in ScheduleView, Sidebar, and OverviewView, preserves drafts, and supports Run Now / Stop Preloading with 0 axe violations', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Schedule$/i }));
+    expect(
+      await screen.findByRole('heading', { name: /Scheduled Preloading/i })
+    ).toBeInTheDocument();
+
+    const customPaths = screen.getByLabelText(
+      /Custom Paths/i
+    ) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(customPaths.value).toContain('D:\\Media\\Incoming');
+    });
+    await user.type(customPaths, '\nD:\\UnsavedDraft');
+    expect(customPaths.value).toContain('D:\\UnsavedDraft');
+
+    const primaryNav = screen.getByRole('navigation', { name: /Primary/i });
+
+    // Run Now starts live preloading feedback
+    await user.click(screen.getByRole('button', { name: /Run Now/i }));
+    const liveRegion = await screen.findByRole('region', {
+      name: /Live Preloading Feedback/i,
+    });
+    expect(
+      within(liveRegion).getByLabelText(/Preloading progress \(42%\)/i)
+    ).toBeInTheDocument();
+    expect(within(liveRegion).getByText('420 / 1,000')).toBeInTheDocument();
+    expect(
+      within(liveRegion).getByText(/300 new · 120 cached/i)
+    ).toBeInTheDocument();
+    expect(
+      within(liveRegion).getByText(/studio_shoot_0412\.jpg/i)
+    ).toBeInTheDocument();
+    expect(within(liveRegion).getByText('42%')).toBeInTheDocument();
+    expect(within(primaryNav).getByText('42%')).toBeInTheDocument();
+    expect(customPaths.value).toContain('D:\\UnsavedDraft');
+
+    // Push live schedule:progress event -> UI updates without resetting unsaved draft
+    act(() => {
+      dispatchSyntheticBridgeEvent('schedule:progress', {
+        isTaskRunningInScheduler: true,
+        isPreloadingActive: true,
+        taskStateText: 'Running',
+        activeRuns: [
+          {
+            processId: 4242,
+            processStartTimeUtcTicks: 0,
+            runId: 'mock-run-1',
+            isSilent: true,
+            isScheduled: true,
+            state: 'Processing',
+            paths: ['D:\\', 'D:\\Media\\Incoming'],
+            activePath: 'D:\\Media\\Incoming',
+            activePathIndex: 2,
+            totalPaths: 2,
+            currentFile: 'raw_frame_0680.cr3',
+            discoveredItems: 1000,
+            processedItems: 680,
+            scanCompleted: true,
+            percent: 68,
+            cachedHits: 180,
+            extractedCount: 500,
+            itemsPerSecond: 44.2,
+            elapsedSeconds: 15.4,
+            estimatedRemainingSeconds: 7.2,
+            startedAtUtc: new Date().toISOString(),
+            updatedAtUtc: new Date().toISOString(),
+            finishedAtUtc: null,
+            errorMessage: null,
+          },
+        ],
+        lastCompletedRun: null,
+      });
+    });
+
+    expect(
+      await within(liveRegion).findByLabelText(/Preloading progress \(68%\)/i)
+    ).toBeInTheDocument();
+    expect(within(liveRegion).getByText('680 / 1,000')).toBeInTheDocument();
+    expect(
+      within(liveRegion).getByText(/raw_frame_0680\.cr3/i)
+    ).toBeInTheDocument();
+    expect(within(liveRegion).getByText('68%')).toBeInTheDocument();
+    expect(within(primaryNav).getByText('68%')).toBeInTheDocument();
+    expect(customPaths.value).toContain('D:\\UnsavedDraft');
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('dark');
+
+    // Overview card reflects running state
+    await user.click(within(primaryNav).getByRole('button', { name: /^Overview$/i }));
+    expect(
+      await screen.findByText(/Running · 68%/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/680 \/ 1,000 items · 500 extracted/i)
+    ).toBeInTheDocument();
+
+    // Return to ScheduleView and stop running preload (destructive dialog focuses Cancel)
+    await user.click(within(primaryNav).getByRole('button', { name: /^Schedule\b/i }));
+    await user.click(screen.getByRole('button', { name: /Stop Preloading/i }));
+    const stopDialog = await screen.findByRole('dialog');
+    const cancelBtn = within(stopDialog).getByRole('button', { name: /^Cancel$/i });
+    expect(document.activeElement).toBe(cancelBtn);
+    await user.click(
+      within(stopDialog).getByRole('button', { name: /^Stop Preloading$/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: /Live Preloading Feedback/i })
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText(/Last run summary: 420 items/i)
+    ).toBeInTheDocument();
 
     expect(await axe(container)).toHaveNoViolations();
     setThemeAttribute('light');

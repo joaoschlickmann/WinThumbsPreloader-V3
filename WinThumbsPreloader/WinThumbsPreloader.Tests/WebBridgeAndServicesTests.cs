@@ -457,10 +457,28 @@ namespace WinThumbsPreloader.Tests
                 customPaths: ["C:\\Space Folder", "C:\\Bad\t-flag", "-evilFlag"]);
 
             Assert.NotNull(built);
+            Assert.Contains("-scheduled", built, StringComparison.Ordinal);
             Assert.Contains("-m:4", built, StringComparison.Ordinal);
             Assert.Contains("\"C:\\Space Folder\"", built, StringComparison.Ordinal);
             Assert.DoesNotContain("-flag", built, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("-evilFlag", built, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task WebBridge_ScheduleGetProgress_ReturnsExecutionStatus()
+        {
+            WebBridge bridge = CreateBridge();
+            string origin = WebBridge.TrustedOrigin + "/index.html";
+
+            string resp = await bridge.HandleMessageJsonAsync(
+                """{"id":"sp1","cmd":"schedule.getProgress","payload":{}}""",
+                origin);
+
+            using JsonDocument doc = JsonDocument.Parse(resp);
+            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+            JsonElement data = doc.RootElement.GetProperty("data");
+            Assert.Equal(JsonValueKind.String, data.GetProperty("taskStateText").ValueKind);
+            Assert.Equal(JsonValueKind.Array, data.GetProperty("activeRuns").ValueKind);
         }
 
         [Fact]

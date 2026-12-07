@@ -218,5 +218,18 @@ namespace WinThumbsPreloader.Tests
             // Assert
             Assert.True(options.reopenOptimizer);
         }
+
+        [Fact]
+        public void Constructor_WithScheduledFlag_SetsIsScheduledAndSilentMode()
+        {
+            var options = new Options(["-r", "-s", "-scheduled", _tempDir]);
+
+            Assert.False(options.badOrNoArguments);
+            Assert.True(options.includeNestedDirectories);
+            Assert.True(options.silentMode);
+            Assert.True(options.isScheduled);
+            Assert.Single(options.paths);
+            Assert.Equal(Path.GetFullPath(_tempDir), options.paths[0]);
+        }
     }
 }
