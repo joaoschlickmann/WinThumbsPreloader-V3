@@ -17,7 +17,9 @@ import type {
   CacheSnapshot,
   ExplorerCloseFrequency,
   ExplorerDeletionMethod,
+  OrphanJobStatusDto,
 } from '../lib/types';
+import { OrphanCleanupPanel } from '../components/OrphanCleanupPanel';
 import { Button } from '../components/ui/Button';
 import { DraftNumberInput } from '../components/ui/DraftNumberInput';
 import { GlassPanel } from '../components/ui/GlassPanel';
@@ -28,6 +30,8 @@ import { Switch } from '../components/ui/Switch';
 export interface CacheViewProps {
   snapshot: CacheSnapshot | null;
   progress: CacheProgressEvent | null;
+  orphanStatus?: OrphanJobStatusDto | null;
+  onOrphanStatusUpdated?: (next: OrphanJobStatusDto) => void;
   onSnapshotUpdated: (next: CacheSnapshot) => void;
   onClearProgress?: () => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
@@ -68,12 +72,23 @@ function formatBucketSizeMb(bytes: number): string {
 export function CacheView({
   snapshot,
   progress,
+  orphanStatus = null,
+  onOrphanStatusUpdated,
   onSnapshotUpdated,
   onClearProgress,
   onNotify,
 }: CacheViewProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [lastFeedback, setLastFeedback] = useState<string | null>(null);
+  const [localOrphanStatus, setLocalOrphanStatus] = useState<OrphanJobStatusDto | null>(orphanStatus);
+
+  const handleOrphanStatusUpdated = useCallback(
+    (next: OrphanJobStatusDto) => {
+      setLocalOrphanStatus(next);
+      onOrphanStatusUpdated?.(next);
+    },
+    [onOrphanStatusUpdated]
+  );
 
   const [backupFolderInput, setBackupFolderInput] = useState('');
   const [safetyMode, setSafetyMode] =
@@ -240,6 +255,12 @@ export function CacheView({
     );
   };
 
+  const effectiveOrphanStatus = orphanStatus ?? localOrphanStatus;
+  const isOrphanJobRunning =
+    effectiveOrphanStatus?.state === 'analyzing' ||
+    effectiveOrphanStatus?.state === 'cleaning' ||
+    effectiveOrphanStatus?.state === 'indexing';
+
   const hasBackupPath = Boolean(snapshot?.backupFolderPath?.trim());
   const saturatedBuckets = useMemo(
     () => (snapshot?.buckets ?? []).filter((b) => b.saturated),
@@ -262,7 +283,7 @@ export function CacheView({
         <div className="ds-primary-actions">
           <Button
             variant="primary"
-            disabled={busyAction !== null || !hasBackupPath}
+            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
             loading={busyAction === 'backup'}
             loadingLabel="Backing Up..."
             onClick={() => {
@@ -278,7 +299,7 @@ export function CacheView({
           </Button>
           <Button
             variant="secondary"
-            disabled={busyAction !== null || !hasBackupPath}
+            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
             loading={busyAction === 'restore'}
             onClick={() => setConfirmAction('restore')}
           >
@@ -287,7 +308,7 @@ export function CacheView({
           </Button>
           <Button
             variant="secondary"
-            disabled={busyAction !== null || !hasBackupPath}
+            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
             loading={busyAction === 'forceRestore'}
             onClick={() => setConfirmAction('forceRestore')}
           >
@@ -738,6 +759,13 @@ export function CacheView({
         </div>
       </GlassPanel>
 
+      <OrphanCleanupPanel
+        status={effectiveOrphanStatus}
+        onStatusUpdated={handleOrphanStatusUpdated}
+        onNotify={onNotify}
+        disabled={busyAction !== null}
+      />
+
       <section className="ds-danger-zone" aria-label="Maintenance and danger zone">
         <div className="ds-danger-zone-meta">
           <h2 className="ds-danger-zone-title">Maintenance &amp; Danger Zone</h2>
@@ -776,7 +804,7 @@ export function CacheView({
           <Button
             variant="danger"
             size="sm"
-            disabled={busyAction !== null || !hasBackupPath}
+            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
             loading={busyAction === 'clearBackup'}
             onClick={() => setConfirmAction('clearBackup')}
           >
@@ -786,7 +814,7 @@ export function CacheView({
           <Button
             variant="danger"
             size="sm"
-            disabled={busyAction !== null}
+            disabled={busyAction !== null || isOrphanJobRunning}
             loading={busyAction === 'clearCache'}
             onClick={() => setConfirmAction('clearCache')}
           >

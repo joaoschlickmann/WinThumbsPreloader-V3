@@ -124,6 +124,16 @@ const CLI_REFERENCE: ReadonlyArray<{
     example: 'WinThumbsPreloader.exe -uninstall-codecs',
   },
   {
+    flag: '-catalog',
+    description: 'Index connected drive files into the local thumbnail catalog (metadata-only).',
+    example: 'WinThumbsPreloader.exe -catalog -s',
+  },
+  {
+    flag: '-clean-orphans',
+    description: 'Fail-closed orphan analysis/cleanup protecting disconnected USB and offline network drives (-dry-run, -compact, -logical-only, -no-sync-backup).',
+    example: 'WinThumbsPreloader.exe -clean-orphans -compact -s',
+  },
+  {
     flag: '-shutdown',
     description: 'Signal any running GUI instance to exit cleanly.',
     example: 'WinThumbsPreloader.exe -shutdown',

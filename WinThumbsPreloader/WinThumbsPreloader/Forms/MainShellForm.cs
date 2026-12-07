@@ -32,6 +32,8 @@ namespace WinThumbsPreloader.Forms
         private readonly SettingsService _settingsService;
         private readonly OptimizerService _optimizerService;
         private readonly CodecsService _codecsService;
+        private readonly OrphanThumbnailService _orphanService;
+        private readonly OrphanScheduleService _orphanScheduleService;
         private readonly WebBridge _bridge;
         private readonly string? _explicitUserDataFolderOverride;
 
@@ -66,6 +68,9 @@ namespace WinThumbsPreloader.Forms
             _settingsService = new SettingsService();
             _optimizerService = new OptimizerService();
             _codecsService = new CodecsService();
+            _orphanService = new OrphanThumbnailService();
+            _orphanScheduleService = new OrphanScheduleService();
+            _orphanService.StatusChanged += OrphanService_StatusChanged;
 
             _bridge = new WebBridge(
                 _trayHost.CacheService,
@@ -81,7 +86,9 @@ namespace WinThumbsPreloader.Forms
                 onThemeChanged: OnThemeChangedFromWeb,
                 onMinimizeToTray: () => BeginInvoke(new Action(HideToTray)),
                 onQuit: () => BeginInvoke(new Action(RequestExit)),
-                getInitialView: () => _initialView);
+                getInitialView: () => _initialView,
+                orphanService: _orphanService,
+                orphanScheduleService: _orphanScheduleService);
 
             SuspendLayout();
             Name = nameof(MainShellForm);
@@ -501,6 +508,39 @@ namespace WinThumbsPreloader.Forms
             return File.Exists(fullPath);
         }
 
+        public async Task<bool> ScrollHeadingIntoViewAsync(string headingText)
+        {
+            if (string.IsNullOrWhiteSpace(headingText) || headingText.Length > 200 || IsDisposed || Disposing)
+                return false;
+
+            try
+            {
+                await _readyTcs.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(true);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (IsDisposed || Disposing || _webView.CoreWebView2 == null)
+                return false;
+
+            string jsonTarget = System.Text.Json.JsonSerializer.Serialize(headingText);
+            string script =
+                $"(() => {{" +
+                $" const target = {jsonTarget};" +
+                $" const nodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, .ds-panel-title'));" +
+                $" const el = nodes.find(n => (n.textContent || '').trim().includes(target));" +
+                $" if (!el) return false;" +
+                $" const panel = el.closest('.ds-panel, section, .ds-card') || el;" +
+                $" panel.scrollIntoView({{ behavior: 'instant', block: 'start' }});" +
+                $" return true;" +
+                $"}})()";
+
+            string rawResult = await _webView.CoreWebView2.ExecuteScriptAsync(script).ConfigureAwait(true);
+            return string.Equals(rawResult, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
         public void RequestExit()
         {
             _allowExplicitClose = true;
@@ -535,6 +575,7 @@ namespace WinThumbsPreloader.Forms
             _trayHost.CacheResetDetected -= TrayHost_CacheResetDetected;
             _trayHost.UpdateAvailableDetected -= TrayHost_UpdateAvailableDetected;
             _trayHost.PreloadStatusUpdated -= TrayHost_PreloadStatusUpdated;
+            _orphanService.StatusChanged -= OrphanService_StatusChanged;
 
             _readyTcs.TrySetCanceled();
             DisposeWebViewSafe();
@@ -703,6 +744,18 @@ namespace WinThumbsPreloader.Forms
             if (Visible && _coreInitialized && !IsDisposed)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("schedule:progress", status));
+            }
+        }
+
+        private void OrphanService_StatusChanged(OrphanJobStatus status)
+        {
+            if (_coreInitialized && !IsDisposed)
+            {
+                _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:orphanProgress", WebBridge.MapOrphanStatusDto(status)));
+                if (status.JobKind == "clean" && status.State == "completed")
+                {
+                    _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:telemetry", _trayHost.CacheService.GetSnapshot()));
+                }
             }
         }
 

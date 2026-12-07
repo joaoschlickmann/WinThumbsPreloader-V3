@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Versioning;
@@ -61,6 +62,8 @@ namespace WinThumbsPreloader.Services
         private readonly OptimizerService _optimizerService;
         private readonly CodecsService _codecsService;
         private readonly UpdateService _updateService;
+        private readonly OrphanThumbnailService _orphanService;
+        private readonly OrphanScheduleService _orphanScheduleService;
 
         private readonly Func<IWin32Window?>? _ownerProvider;
         private readonly Func<Func<object?>, Task<object?>>? _uiInvokeAsync;
@@ -85,7 +88,9 @@ namespace WinThumbsPreloader.Services
             Action<string>? onThemeChanged = null,
             Action? onMinimizeToTray = null,
             Action? onQuit = null,
-            Func<string>? getInitialView = null)
+            Func<string>? getInitialView = null,
+            OrphanThumbnailService? orphanService = null,
+            OrphanScheduleService? orphanScheduleService = null)
         {
             _cacheService = cacheService ?? throw new ArgumentNullException(nameof(cacheService));
             _preloadService = preloadService ?? throw new ArgumentNullException(nameof(preloadService));
@@ -94,6 +99,8 @@ namespace WinThumbsPreloader.Services
             _optimizerService = optimizerService ?? throw new ArgumentNullException(nameof(optimizerService));
             _codecsService = codecsService ?? throw new ArgumentNullException(nameof(codecsService));
             _updateService = updateService ?? throw new ArgumentNullException(nameof(updateService));
+            _orphanService = orphanService ?? new OrphanThumbnailService();
+            _orphanScheduleService = orphanScheduleService ?? new OrphanScheduleService();
 
             _ownerProvider = ownerProvider;
             _uiInvokeAsync = uiInvokeAsync;
@@ -234,7 +241,7 @@ namespace WinThumbsPreloader.Services
             catch (Exception ex)
             {
                 WriteLine($"IPC command '{command}' failed: {ex.Message}", LoggingFrequency.GUILogging);
-                return SerializeError(requestId, "command_failed", ex.Message);
+                return SerializeError(requestId, "command_failed", "The requested command failed due to an internal error.");
             }
         }
 
@@ -508,6 +515,99 @@ namespace WinThumbsPreloader.Services
                     return await Task.Run(() => _cacheService.ResetAdvancedCacheDefaults(scope), cancellationToken)
                         .ConfigureAwait(false);
                 }
+
+                case "cache.getOrphanStatus":
+                    return await Task.Run(() => MapOrphanStatusDto(_orphanService.GetCurrentStatus()), cancellationToken)
+                        .ConfigureAwait(false);
+
+                case "cache.startOrphanAnalysis":
+                {
+                    bool started = await Task.Run(() => _orphanService.StartAnalyzeJob(), cancellationToken)
+                        .ConfigureAwait(false);
+                    return new { started, status = MapOrphanStatusDto(_orphanService.GetCurrentStatus()) };
+                }
+
+                case "cache.startOrphanCleanup":
+                {
+                    string modeRaw = GetStrictString(payload, hasPayload, "mode", "compact");
+                    bool logicalOnly = string.Equals(modeRaw, "logicalOnly", StringComparison.OrdinalIgnoreCase);
+                    bool compact = string.Equals(modeRaw, "compact", StringComparison.OrdinalIgnoreCase);
+                    if (!logicalOnly && !compact)
+                        throw new IpcCommandException("invalid_payload", $"Unsupported orphan cleanup mode '{modeRaw}'.");
+
+                    bool includeLegacy = GetStrictBool(payload, hasPayload, "includeUnattributedLegacy", false);
+                    bool syncBackup = GetStrictBool(payload, hasPayload, "syncBackupAfterClean", true);
+                    bool started = await Task.Run(() => _orphanService.StartCleanJob(new OrphanCleanOptions
+                    {
+                        Mode = logicalOnly ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
+                        IncludeUnattributedLegacy = includeLegacy,
+                        SyncBackupAfterClean = syncBackup
+                    }), cancellationToken).ConfigureAwait(false);
+                    return new { started, status = MapOrphanStatusDto(_orphanService.GetCurrentStatus()) };
+                }
+
+                case "cache.startCatalogIndex":
+                {
+                    string[] rawRoots = GetStrictStringArray(payload, hasPayload, "roots");
+                    if (rawRoots.Length > 32)
+                        throw new IpcCommandException("invalid_payload", "Too many catalog root paths specified (maximum 32).");
+
+                    foreach (string root in rawRoots)
+                    {
+                        if (root.Length > 1024 ||
+                            !Path.IsPathFullyQualified(root) ||
+                            root.StartsWith(@"\\", StringComparison.Ordinal))
+                        {
+                            throw new IpcCommandException("invalid_payload", $"Catalog root path must be a fully qualified local drive path under 1024 characters: '{root}'.");
+                        }
+                    }
+
+                    bool started = await Task.Run(() => _orphanService.StartCatalogJob(rawRoots.Length > 0 ? rawRoots : null), cancellationToken)
+                        .ConfigureAwait(false);
+                    return new { started, status = MapOrphanStatusDto(_orphanService.GetCurrentStatus()) };
+                }
+
+                case "cache.cancelOrphanJob":
+                {
+                    _orphanService.CancelActiveJob();
+                    return new { ok = true, status = MapOrphanStatusDto(_orphanService.GetCurrentStatus()) };
+                }
+
+                case "cache.setVolumePinned":
+                {
+                    string volumeId = GetStrictString(payload, hasPayload, "volumeId", string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(volumeId) || volumeId.Length > 512)
+                        throw new IpcCommandException("invalid_payload", "Invalid volumeId.");
+
+                    bool pinned = GetStrictBool(payload, hasPayload, "pinned", true);
+                    bool ok = await Task.Run(() => _orphanService.SetVolumePinned(volumeId, pinned), cancellationToken)
+                        .ConfigureAwait(false);
+                    return new { ok, status = MapOrphanStatusDto(_orphanService.GetCurrentStatus()) };
+                }
+
+                case "cache.getOrphanSchedule":
+                    return await Task.Run(() => _orphanScheduleService.GetState(), cancellationToken)
+                        .ConfigureAwait(false);
+
+                case "cache.setOrphanSchedule":
+                {
+                    OrphanScheduleSaveRequest req;
+                    try
+                    {
+                        req = DeserializePayload<OrphanScheduleSaveRequest>(payload, hasPayload)
+                            ?? new OrphanScheduleSaveRequest();
+                    }
+                    catch (JsonException)
+                    {
+                        throw new IpcCommandException("invalid_payload", "Invalid orphan schedule payload.");
+                    }
+                    return await Task.Run(() => _orphanScheduleService.SaveSchedule(req), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                case "cache.deleteOrphanSchedule":
+                    return await Task.Run(() => _orphanScheduleService.DeleteSchedule(), cancellationToken)
+                        .ConfigureAwait(false);
 
                 // ---- Schedule ----
                 case "schedule.getState":
@@ -802,6 +902,185 @@ namespace WinThumbsPreloader.Services
                 }
             }
             return list.ToArray();
+        }
+
+        private static string GetStrictString(JsonElement payload, bool hasPayload, string propertyName, string fallback)
+        {
+            if (!hasPayload || !payload.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind == JsonValueKind.Null)
+                return fallback;
+
+            if (prop.ValueKind != JsonValueKind.String)
+                throw new IpcCommandException("invalid_payload", $"Property '{propertyName}' must be a string.");
+
+            return prop.GetString() ?? fallback;
+        }
+
+        private static bool GetStrictBool(JsonElement payload, bool hasPayload, string propertyName, bool fallback)
+        {
+            if (!hasPayload || !payload.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind == JsonValueKind.Null)
+                return fallback;
+
+            if (prop.ValueKind == JsonValueKind.True) return true;
+            if (prop.ValueKind == JsonValueKind.False) return false;
+
+            throw new IpcCommandException("invalid_payload", $"Property '{propertyName}' must be a boolean.");
+        }
+
+        private static string[] GetStrictStringArray(JsonElement payload, bool hasPayload, string propertyName)
+        {
+            if (!hasPayload || !payload.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind == JsonValueKind.Null)
+                return Array.Empty<string>();
+
+            if (prop.ValueKind != JsonValueKind.Array)
+                throw new IpcCommandException("invalid_payload", $"Property '{propertyName}' must be an array of strings or null.");
+
+            var list = new List<string>();
+            foreach (JsonElement item in prop.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                    throw new IpcCommandException("invalid_payload", $"All items in '{propertyName}' must be strings.");
+
+                string? s = item.GetString();
+                if (!string.IsNullOrWhiteSpace(s))
+                    list.Add(s.Trim());
+            }
+            return list.ToArray();
+        }
+
+        internal static object MapOrphanStatusDto(OrphanJobStatus status)
+        {
+            CatalogStatsSnapshot? stats = status.CatalogStats;
+            OrphanAnalysisReport? analysis = status.LastAnalysis;
+            OrphanCleanResult? clean = status.LastCleanResult;
+            CatalogIndexResult? catalog = status.LastCatalogResult;
+
+            return new
+            {
+                state = status.State,
+                jobKind = status.JobKind,
+                percent = status.Percent,
+                phase = status.Phase,
+                message = status.Message,
+                catalogStats = stats == null ? null : new
+                {
+                    databasePath = stats.DatabasePath,
+                    totalEntries = stats.TotalEntries,
+                    distinctHashes = stats.DistinctHashes,
+                    volumeCount = stats.VolumeCount,
+                    pinnedVolumeCount = stats.PinnedVolumeCount,
+                    databaseBytes = stats.DatabaseBytes,
+                    databaseSizeFormatted = CacheService.FormatByteSizeInvariant(stats.DatabaseBytes),
+                    lastIndexedIso = stats.LastIndexedUtcTicks > 0
+                        ? new DateTime(stats.LastIndexedUtcTicks, DateTimeKind.Utc).ToString("O")
+                        : null
+                },
+                lastAnalysis = analysis == null ? null : new
+                {
+                    valid = analysis.Valid,
+                    failureReason = analysis.FailureReason,
+                    analyzedAtIso = analysis.AnalyzedAtUtcTicks > 0
+                        ? new DateTime(analysis.AnalyzedAtUtcTicks, DateTimeKind.Utc).ToString("O")
+                        : null,
+                    totalCacheBytes = analysis.TotalCacheBytes,
+                    totalCacheFormatted = CacheService.FormatByteSizeInvariant(analysis.TotalCacheBytes),
+                    activeEntriesCount = analysis.ActiveEntriesCount,
+                    aliveCount = analysis.AliveCount,
+                    aliveBytes = analysis.AliveBytes,
+                    aliveFormatted = CacheService.FormatByteSizeInvariant(analysis.AliveBytes),
+                    protectedOfflineCount = analysis.ProtectedOfflineCount,
+                    protectedOfflineBytes = analysis.ProtectedOfflineBytes,
+                    protectedOfflineFormatted = CacheService.FormatByteSizeInvariant(analysis.ProtectedOfflineBytes),
+                    confirmedOrphanCount = analysis.ConfirmedOrphanCount,
+                    confirmedOrphanBytes = analysis.ConfirmedOrphanBytes,
+                    confirmedOrphanFormatted = CacheService.FormatByteSizeInvariant(analysis.ConfirmedOrphanBytes),
+                    unattributedLegacyCount = analysis.UnattributedLegacyCount,
+                    unattributedLegacyBytes = analysis.UnattributedLegacyBytes,
+                    unattributedLegacyFormatted = CacheService.FormatByteSizeInvariant(analysis.UnattributedLegacyBytes),
+                    internalSlackBytes = analysis.InternalSlackBytes,
+                    internalSlackFormatted = CacheService.FormatByteSizeInvariant(analysis.InternalSlackBytes),
+                    defaultReclaimableBytes = analysis.DefaultReclaimableBytes,
+                    defaultReclaimableFormatted = CacheService.FormatByteSizeInvariant(analysis.DefaultReclaimableBytes),
+                    withLegacyReclaimableBytes = analysis.WithLegacyReclaimableBytes,
+                    withLegacyReclaimableFormatted = CacheService.FormatByteSizeInvariant(analysis.WithLegacyReclaimableBytes),
+                    buckets = analysis.Buckets.Select(b => new
+                    {
+                        bucket = b.Bucket,
+                        fileBytes = b.FileBytes,
+                        fileFormatted = CacheService.FormatByteSizeInvariant(b.FileBytes),
+                        aliveBytes = b.AliveBytes,
+                        protectedOfflineBytes = b.ProtectedOfflineBytes,
+                        confirmedOrphanBytes = b.ConfirmedOrphanBytes,
+                        unattributedLegacyBytes = b.UnattributedLegacyBytes,
+                        slackBytes = b.SlackBytes,
+                        defaultReclaimableBytes = b.DefaultReclaimableBytes,
+                        defaultReclaimableFormatted = CacheService.FormatByteSizeInvariant(b.DefaultReclaimableBytes)
+                    }).ToArray(),
+                    volumes = analysis.Volumes.Select(v => new
+                    {
+                        volumeId = v.VolumeId,
+                        displayName = v.DisplayName,
+                        kind = v.Kind.ToString(),
+                        status = v.Status.ToString(),
+                        isPinned = v.IsPinned,
+                        promotedFailClosed = v.PromotedFailClosed,
+                        driveLetter = v.DriveLetter,
+                        uncRoot = v.UncRoot,
+                        catalogedEntriesCount = v.CatalogedEntriesCount,
+                        protectedSlotsCount = v.ProtectedSlotsCount,
+                        orphanSlotsCount = v.OrphanSlotsCount,
+                        protectionReason = v.ProtectionReason
+                    }).ToArray(),
+                    offlineHints = analysis.OfflineHints.Select(h => new
+                    {
+                        volumeId = h.VolumeId,
+                        displayName = h.DisplayName,
+                        kind = h.Kind.ToString(),
+                        status = h.Status.ToString(),
+                        driveLetter = h.DriveLetter,
+                        uncRoot = h.UncRoot,
+                        sourceHint = h.SourceHint,
+                        errorReason = h.ErrorReason
+                    }).ToArray()
+                },
+                lastCleanResult = clean == null ? null : new
+                {
+                    ok = clean.Ok,
+                    canceled = clean.Canceled,
+                    rolledBack = clean.RolledBack,
+                    explorerWasRestarted = clean.ExplorerWasRestarted,
+                    backupSynced = clean.BackupSynced,
+                    mode = clean.Mode == OrphanCleanupMode.LogicalOnly ? "logicalOnly" : "compact",
+                    includedUnattributedLegacy = clean.IncludedUnattributedLegacy,
+                    removedEntriesCount = clean.RemovedEntriesCount,
+                    protectedEntriesPreservedCount = clean.ProtectedEntriesPreservedCount,
+                    beforeBytes = clean.BeforeBytes,
+                    beforeFormatted = CacheService.FormatByteSizeInvariant(clean.BeforeBytes),
+                    afterBytes = clean.AfterBytes,
+                    afterFormatted = CacheService.FormatByteSizeInvariant(clean.AfterBytes),
+                    reclaimedBytes = clean.ReclaimedBytes,
+                    reclaimedFormatted = CacheService.FormatByteSizeInvariant(clean.ReclaimedBytes),
+                    message = clean.Message,
+                    failureReason = clean.FailureReason,
+                    lockingProcessesObserved = clean.LockingProcessesObserved.Select(l => new
+                    {
+                        processId = l.ProcessId,
+                        appName = l.AppName,
+                        serviceName = l.ServiceName,
+                        appType = l.AppType.ToString(),
+                        isRestartable = l.IsRestartable
+                    }).ToArray()
+                },
+                lastCatalogResult = catalog == null ? null : new
+                {
+                    ok = catalog.Ok,
+                    canceled = catalog.Canceled,
+                    itemsScanned = catalog.ItemsScanned,
+                    itemsCataloged = catalog.ItemsCataloged,
+                    volumesUpdated = catalog.VolumesUpdated,
+                    elapsedMs = catalog.ElapsedMs,
+                    failureReason = catalog.FailureReason
+                }
+            };
         }
 
         private static string SerializeOk(string? id, object? data)

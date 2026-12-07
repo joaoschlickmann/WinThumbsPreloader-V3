@@ -11,6 +11,11 @@ import type {
   LoggingSaveRequest,
   OptimizerProfileDto,
   OptimizerStateDto,
+  OrphanAnalysisReportDto,
+  OrphanCleanupMode,
+  OrphanJobStatusDto,
+  OrphanScheduleSaveRequest,
+  OrphanScheduleState,
   PreloadInitialState,
   PreloadPathValidationItem,
   PreloadRunRequest,
@@ -122,10 +127,129 @@ interface MockState {
   theme: ThemeMode;
   presets: BulkPreset[];
   cache: CacheSnapshot;
+  orphanStatus: OrphanJobStatusDto;
+  orphanSchedule: OrphanScheduleState;
   schedule: ScheduleState;
   codecs: CodecsStateDto;
   optimizer: OptimizerStateDto;
   settings: SettingsStateDto;
+}
+
+function buildInitialOrphanAnalysis(explorerBytes: number): OrphanAnalysisReportDto {
+  const orphanBytes = 148 * 1024 * 1024;
+  const slackBytes = 64 * 1024 * 1024;
+  const protectedBytes = 310 * 1024 * 1024;
+  const legacyBytes = 92 * 1024 * 1024;
+  const aliveBytes = Math.max(0, explorerBytes - orphanBytes - slackBytes - protectedBytes - legacyBytes);
+
+  return {
+    valid: true,
+    failureReason: '',
+    analyzedAtIso: new Date(Date.now() - 1_800_000).toISOString(),
+    totalCacheBytes: explorerBytes,
+    totalCacheFormatted: formatBytes(explorerBytes, 'MB'),
+    activeEntriesCount: 28410,
+    aliveCount: 16420,
+    aliveBytes,
+    aliveFormatted: formatBytes(aliveBytes, 'MB'),
+    protectedOfflineCount: 6840,
+    protectedOfflineBytes: protectedBytes,
+    protectedOfflineFormatted: formatBytes(protectedBytes, 'MB'),
+    confirmedOrphanCount: 3120,
+    confirmedOrphanBytes: orphanBytes,
+    confirmedOrphanFormatted: formatBytes(orphanBytes, 'MB'),
+    unattributedLegacyCount: 2030,
+    unattributedLegacyBytes: legacyBytes,
+    unattributedLegacyFormatted: formatBytes(legacyBytes, 'MB'),
+    internalSlackBytes: slackBytes,
+    internalSlackFormatted: formatBytes(slackBytes, 'MB'),
+    defaultReclaimableBytes: orphanBytes + slackBytes,
+    defaultReclaimableFormatted: formatBytes(orphanBytes + slackBytes, 'MB'),
+    withLegacyReclaimableBytes: orphanBytes + slackBytes + legacyBytes,
+    withLegacyReclaimableFormatted: formatBytes(orphanBytes + slackBytes + legacyBytes, 'MB'),
+    buckets: [
+      {
+        bucket: '256',
+        fileBytes: 418 * 1024 * 1024,
+        fileFormatted: '418 MB',
+        aliveBytes: 170 * 1024 * 1024,
+        protectedOfflineBytes: 138 * 1024 * 1024,
+        confirmedOrphanBytes: 72 * 1024 * 1024,
+        unattributedLegacyBytes: 18 * 1024 * 1024,
+        slackBytes: 20 * 1024 * 1024,
+        defaultReclaimableBytes: 92 * 1024 * 1024,
+        defaultReclaimableFormatted: '92 MB',
+      },
+      {
+        bucket: '768',
+        fileBytes: 210 * 1024 * 1024,
+        fileFormatted: '210 MB',
+        aliveBytes: 82 * 1024 * 1024,
+        protectedOfflineBytes: 74 * 1024 * 1024,
+        confirmedOrphanBytes: 36 * 1024 * 1024,
+        unattributedLegacyBytes: 8 * 1024 * 1024,
+        slackBytes: 10 * 1024 * 1024,
+        defaultReclaimableBytes: 46 * 1024 * 1024,
+        defaultReclaimableFormatted: '46 MB',
+      },
+    ],
+    volumes: [
+      {
+        volumeId: 'vol:\\\\?\\VOLUME{11111111-1111-1111-1111-111111111111}\\',
+        displayName: 'C:\\ (System NVMe)',
+        kind: 'FixedLocal',
+        status: 'Online',
+        isPinned: false,
+        promotedFailClosed: false,
+        driveLetter: 'C:',
+        uncRoot: null,
+        catalogedEntriesCount: 19540,
+        protectedSlotsCount: 0,
+        orphanSlotsCount: 3120,
+        protectionReason: null,
+      },
+      {
+        volumeId: 'vol:\\\\?\\VOLUME{22222222-2222-2222-2222-222222222222}\\',
+        displayName: 'E: (MyPassport 4TB USB)',
+        kind: 'ExternalRemovable',
+        status: 'OfflineDisconnected',
+        isPinned: true,
+        promotedFailClosed: false,
+        driveLetter: 'E:',
+        uncRoot: null,
+        catalogedEntriesCount: 4120,
+        protectedSlotsCount: 4120,
+        orphanSlotsCount: 0,
+        protectionReason: 'Pinned (Always Protected)',
+      },
+      {
+        volumeId: 'unc:\\\\nas\\photography',
+        displayName: '\\\\nas\\photography',
+        kind: 'NetworkShare',
+        status: 'OfflineDisconnected',
+        isPinned: false,
+        promotedFailClosed: false,
+        driveLetter: 'Z:',
+        uncRoot: '\\\\nas\\photography',
+        catalogedEntriesCount: 2720,
+        protectedSlotsCount: 2720,
+        orphanSlotsCount: 0,
+        protectionReason: 'Network share unreachable',
+      },
+    ],
+    offlineHints: [
+      {
+        volumeId: 'unc:\\\\nas\\photography',
+        displayName: '\\\\nas\\photography',
+        kind: 'NetworkShare',
+        status: 'OfflineDisconnected',
+        driveLetter: 'Z:',
+        uncRoot: '\\\\nas\\photography',
+        sourceHint: 'MappedOrRememberedNetworkShare',
+        errorReason: 'The network path was not found.',
+      },
+    ],
+  };
 }
 
 function createInitialMockState(): MockState {
@@ -188,6 +312,43 @@ function createInitialMockState(): MockState {
       autoBackupIntervalMs: 5000,
       autoRestoreIntervalMs: 5000,
       buckets,
+    },
+    orphanStatus: {
+      state: 'idle',
+      jobKind: null,
+      percent: 0,
+      phase: 'Ready',
+      message: null,
+      catalogStats: {
+        databasePath: 'C:\\Users\\Demo\\AppData\\Local\\WinThumbsPreloader\\Catalog\\thumb-catalog.db',
+        totalEntries: 26380,
+        distinctHashes: 26380,
+        volumeCount: 3,
+        pinnedVolumeCount: 1,
+        databaseBytes: 4_820_000,
+        databaseSizeFormatted: '4.60 MB',
+        lastIndexedIso: new Date(Date.now() - 3_600_000).toISOString(),
+      },
+      lastAnalysis: buildInitialOrphanAnalysis(explorerBytes),
+      lastCleanResult: null,
+      lastCatalogResult: null,
+    },
+    orphanSchedule: {
+      taskExists: false,
+      enabled: false,
+      frequency: 'Week',
+      hour: 3,
+      minute: 0,
+      dayOfWeek: 0,
+      dayOfMonth: 1,
+      onIdle: true,
+      onlyOnAcPower: true,
+      cleanupMode: 'Compact',
+      syncBackupAfterClean: true,
+      lastRunTimeText: 'Never',
+      nextRunTimeText: 'N/A',
+      lastTaskResult: 0,
+      statusMessage: 'Orphan cleanup schedule not configured.',
     },
     schedule: {
       taskExists: true,
@@ -800,6 +961,216 @@ export async function handleMockCommand<T>(
         snapshot: { ...mockState.cache },
       } as T;
     }
+
+    case 'cache.getOrphanStatus':
+      return { ...mockState.orphanStatus } as T;
+
+    case 'cache.startOrphanAnalysis': {
+      const nextReport = buildInitialOrphanAnalysis(mockState.cache.explorerSizeBytes);
+      mockState.orphanStatus = {
+        ...mockState.orphanStatus,
+        state: 'completed',
+        jobKind: 'analyze',
+        percent: 100,
+        phase: 'Analysis complete',
+        message: `Found ${nextReport.confirmedOrphanCount} confirmed orphans and ${nextReport.protectedOfflineCount} protected offline entries.`,
+        lastAnalysis: nextReport,
+      };
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      return { started: true, status: { ...mockState.orphanStatus } } as T;
+    }
+
+    case 'cache.startCatalogIndex': {
+      mockState.orphanStatus = {
+        ...mockState.orphanStatus,
+        state: 'completed',
+        jobKind: 'catalog',
+        percent: 100,
+        phase: 'Catalog complete',
+        message: 'Cataloged 19,540 items across 1 connected volume(s).',
+        catalogStats: {
+          ...(mockState.orphanStatus.catalogStats ?? {
+            databasePath: 'thumb-catalog.db',
+            totalEntries: 26380,
+            distinctHashes: 26380,
+            volumeCount: 3,
+            pinnedVolumeCount: 1,
+            databaseBytes: 4_820_000,
+            databaseSizeFormatted: '4.60 MB',
+            lastIndexedIso: new Date().toISOString(),
+          }),
+          lastIndexedIso: new Date().toISOString(),
+        },
+        lastCatalogResult: {
+          ok: true,
+          canceled: false,
+          itemsScanned: 19540,
+          itemsCataloged: 19540,
+          volumesUpdated: 1,
+          elapsedMs: 420,
+          failureReason: null,
+        },
+      };
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      return { started: true, status: { ...mockState.orphanStatus } } as T;
+    }
+
+    case 'cache.startOrphanCleanup': {
+      const mode: OrphanCleanupMode = p.mode === 'logicalOnly' ? 'logicalOnly' : 'compact';
+      const includeLegacy = Boolean(p.includeUnattributedLegacy);
+      const syncBackup = p.syncBackupAfterClean !== false;
+      const beforeBytes = mockState.cache.explorerSizeBytes;
+      const prev = mockState.orphanStatus.lastAnalysis;
+      const removedCount = (prev?.confirmedOrphanCount ?? 0) + (includeLegacy ? (prev?.unattributedLegacyCount ?? 0) : 0);
+      const reclaimable = mode === 'compact'
+        ? (includeLegacy ? (prev?.withLegacyReclaimableBytes ?? 0) : (prev?.defaultReclaimableBytes ?? 0))
+        : 0;
+      const afterBytes = Math.max(0, beforeBytes - reclaimable);
+
+      if (mode === 'compact' && reclaimable > 0) {
+        mockState.cache.explorerSizeBytes = afterBytes;
+        if (syncBackup && mockState.cache.backupFolderPath) {
+          mockState.cache.backupSizeBytesNullable = afterBytes;
+          mockState.cache.lastBackupDateTimeIso = new Date().toISOString();
+        }
+        syncCacheFormatting();
+      }
+
+      const refreshed: OrphanAnalysisReportDto = {
+        ...(prev ?? buildInitialOrphanAnalysis(afterBytes)),
+        analyzedAtIso: new Date().toISOString(),
+        totalCacheBytes: afterBytes,
+        totalCacheFormatted: formatBytes(afterBytes, mockState.cache.cacheSizeFormat),
+        confirmedOrphanCount: 0,
+        confirmedOrphanBytes: 0,
+        confirmedOrphanFormatted: '0.00 MB',
+        unattributedLegacyCount: includeLegacy ? 0 : (prev?.unattributedLegacyCount ?? 0),
+        unattributedLegacyBytes: includeLegacy ? 0 : (prev?.unattributedLegacyBytes ?? 0),
+        unattributedLegacyFormatted: includeLegacy ? '0.00 MB' : (prev?.unattributedLegacyFormatted ?? '0.00 MB'),
+        internalSlackBytes: mode === 'compact' ? 0 : (prev?.internalSlackBytes ?? 0),
+        internalSlackFormatted: mode === 'compact' ? '0.00 MB' : (prev?.internalSlackFormatted ?? '0.00 MB'),
+        defaultReclaimableBytes: mode === 'compact' ? 0 : (prev?.internalSlackBytes ?? 0),
+        defaultReclaimableFormatted: mode === 'compact' ? '0.00 MB' : (prev?.internalSlackFormatted ?? '0.00 MB'),
+        withLegacyReclaimableBytes: mode === 'compact' ? 0 : ((prev?.internalSlackBytes ?? 0) + (includeLegacy ? 0 : (prev?.unattributedLegacyBytes ?? 0))),
+        withLegacyReclaimableFormatted: mode === 'compact' ? '0.00 MB' : formatBytes((prev?.internalSlackBytes ?? 0) + (includeLegacy ? 0 : (prev?.unattributedLegacyBytes ?? 0)), mockState.cache.cacheSizeFormat),
+      };
+
+      mockState.orphanStatus = {
+        ...mockState.orphanStatus,
+        state: 'completed',
+        jobKind: 'clean',
+        percent: 100,
+        phase: 'Cleanup complete',
+        message: `Removed ${removedCount} orphaned entries while preserving ${prev?.protectedOfflineCount ?? 0} protected offline entries.`,
+        lastAnalysis: refreshed,
+        lastCleanResult: {
+          ok: true,
+          canceled: false,
+          rolledBack: false,
+          explorerWasRestarted: mode === 'compact',
+          backupSynced: syncBackup && Boolean(mockState.cache.backupFolderPath),
+          mode,
+          includedUnattributedLegacy: includeLegacy,
+          removedEntriesCount: removedCount,
+          protectedEntriesPreservedCount: prev?.protectedOfflineCount ?? 0,
+          beforeBytes,
+          beforeFormatted: formatBytes(beforeBytes, mockState.cache.cacheSizeFormat),
+          afterBytes,
+          afterFormatted: formatBytes(afterBytes, mockState.cache.cacheSizeFormat),
+          reclaimedBytes: beforeBytes - afterBytes,
+          reclaimedFormatted: formatBytes(beforeBytes - afterBytes, mockState.cache.cacheSizeFormat),
+          message: `Removed ${removedCount} orphaned entries (${formatBytes(beforeBytes - afterBytes, mockState.cache.cacheSizeFormat)} reclaimed) while preserving ${prev?.protectedOfflineCount ?? 0} protected offline entries.`,
+          failureReason: null,
+        },
+      };
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      dispatchSyntheticBridgeEvent('cache:telemetry', { ...mockState.cache });
+      return { started: true, status: { ...mockState.orphanStatus } } as T;
+    }
+
+    case 'cache.cancelOrphanJob':
+      mockState.orphanStatus = {
+        ...mockState.orphanStatus,
+        state: 'canceled',
+        percent: 0,
+        phase: 'Canceled',
+        message: 'Orphan maintenance job canceled.',
+      };
+      return { ok: true, status: { ...mockState.orphanStatus } } as T;
+
+    case 'cache.setVolumePinned': {
+      const volId = String(p.volumeId ?? '');
+      const pinned = Boolean(p.pinned);
+      const analysis = mockState.orphanStatus.lastAnalysis;
+      if (analysis) {
+        const nextVolumes = analysis.volumes.map((v) =>
+          v.volumeId === volId
+            ? {
+                ...v,
+                isPinned: pinned,
+                protectionReason: pinned ? 'Pinned (Always Protected)' : (v.status === 'Online' ? null : 'Disconnected / Offline'),
+              }
+            : v
+        );
+        mockState.orphanStatus = {
+          ...mockState.orphanStatus,
+          catalogStats: mockState.orphanStatus.catalogStats
+            ? {
+                ...mockState.orphanStatus.catalogStats,
+                pinnedVolumeCount: nextVolumes.filter((v) => v.isPinned).length,
+              }
+            : null,
+          lastAnalysis: {
+            ...analysis,
+            volumes: nextVolumes,
+          },
+        };
+      }
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      return { ok: true, status: { ...mockState.orphanStatus } } as T;
+    }
+
+    case 'cache.getOrphanSchedule':
+      return { ...mockState.orphanSchedule } as T;
+
+    case 'cache.setOrphanSchedule': {
+      const req = p as unknown as OrphanScheduleSaveRequest;
+      mockState.orphanSchedule = {
+        ...mockState.orphanSchedule,
+        taskExists: true,
+        enabled: req.enabled !== false,
+        frequency: req.frequency || 'Week',
+        hour: Number(req.hour ?? 3),
+        minute: Number(req.minute ?? 0),
+        dayOfWeek: Number(req.dayOfWeek ?? 0),
+        dayOfMonth: Number(req.dayOfMonth ?? 1),
+        onIdle: req.onIdle !== false,
+        onlyOnAcPower: req.onlyOnAcPower !== false,
+        cleanupMode: req.cleanupMode === 'LogicalOnly' ? 'LogicalOnly' : 'Compact',
+        syncBackupAfterClean: req.syncBackupAfterClean !== false,
+        nextRunTimeText: 'Tomorrow at 03:00 AM',
+        statusMessage: 'Scheduled orphan cleanup task saved.',
+      };
+      return {
+        ok: true,
+        message: 'Scheduled orphan cleanup task saved.',
+        state: { ...mockState.orphanSchedule },
+      } as T;
+    }
+
+    case 'cache.deleteOrphanSchedule':
+      mockState.orphanSchedule = {
+        ...mockState.orphanSchedule,
+        taskExists: false,
+        enabled: false,
+        nextRunTimeText: 'N/A',
+        statusMessage: 'Orphan cleanup schedule deleted.',
+      };
+      return {
+        ok: true,
+        message: 'Orphan cleanup schedule deleted.',
+        state: { ...mockState.orphanSchedule },
+      } as T;
 
     case 'schedule.getState':
       return { ...mockState.schedule } as T;

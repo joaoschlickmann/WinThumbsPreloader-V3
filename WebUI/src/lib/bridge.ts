@@ -20,6 +20,13 @@ import type {
   OptimizerActionResult,
   OptimizerProfileDto,
   OptimizerStateDto,
+  OrphanCleanupMode,
+  OrphanJobStartResult,
+  OrphanJobStatusDto,
+  OrphanPinResult,
+  OrphanScheduleActionResult,
+  OrphanScheduleSaveRequest,
+  OrphanScheduleState,
   PreloadExportResult,
   PreloadFolderPickResult,
   PreloadInitialState,
@@ -385,6 +392,28 @@ export const bridge = {
       invoke<CacheOperationSummary>('cache.saveAdvanced', req),
     resetAdvanced: (scope: 'all' | 'general' | 'cache' | 'backup' = 'all') =>
       invoke<CacheOperationSummary>('cache.resetAdvanced', { scope }),
+    getOrphanStatus: () => invoke<OrphanJobStatusDto>('cache.getOrphanStatus'),
+    startOrphanAnalysis: () =>
+      invoke<OrphanJobStartResult>('cache.startOrphanAnalysis'),
+    startOrphanCleanup: (options: {
+      mode: OrphanCleanupMode;
+      includeUnattributedLegacy: boolean;
+      syncBackupAfterClean: boolean;
+    }) => invoke<OrphanJobStartResult>('cache.startOrphanCleanup', options),
+    startCatalogIndex: (roots: string[] = []) =>
+      invoke<OrphanJobStartResult>('cache.startCatalogIndex', { roots }),
+    cancelOrphanJob: () =>
+      invoke<{ ok: boolean; status: OrphanJobStatusDto }>(
+        'cache.cancelOrphanJob'
+      ),
+    setVolumePinned: (volumeId: string, pinned: boolean) =>
+      invoke<OrphanPinResult>('cache.setVolumePinned', { volumeId, pinned }),
+    getOrphanSchedule: () =>
+      invoke<OrphanScheduleState>('cache.getOrphanSchedule'),
+    setOrphanSchedule: (req: OrphanScheduleSaveRequest) =>
+      invoke<OrphanScheduleActionResult>('cache.setOrphanSchedule', req),
+    deleteOrphanSchedule: () =>
+      invoke<OrphanScheduleActionResult>('cache.deleteOrphanSchedule'),
   },
 
   schedule: {

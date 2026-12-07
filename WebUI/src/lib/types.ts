@@ -240,6 +240,186 @@ export interface CacheResetEvent {
   message: string;
 }
 
+export type OrphanCleanupMode = 'compact' | 'logicalOnly';
+
+export interface CatalogStatsDto {
+  databasePath: string;
+  totalEntries: number;
+  distinctHashes: number;
+  volumeCount: number;
+  pinnedVolumeCount: number;
+  databaseBytes: number;
+  databaseSizeFormatted: string;
+  lastIndexedIso: string | null;
+}
+
+export interface OrphanBucketSummaryDto {
+  bucket: string;
+  fileBytes: number;
+  fileFormatted: string;
+  aliveBytes: number;
+  protectedOfflineBytes: number;
+  confirmedOrphanBytes: number;
+  unattributedLegacyBytes: number;
+  slackBytes: number;
+  defaultReclaimableBytes: number;
+  defaultReclaimableFormatted: string;
+}
+
+export interface OrphanVolumeSummaryDto {
+  volumeId: string;
+  displayName: string;
+  kind: string;
+  status: string;
+  isPinned: boolean;
+  promotedFailClosed: boolean;
+  driveLetter: string | null;
+  uncRoot: string | null;
+  catalogedEntriesCount: number;
+  protectedSlotsCount: number;
+  orphanSlotsCount: number;
+  protectionReason: string | null;
+}
+
+export interface ProtectedVolumeHintDto {
+  volumeId: string;
+  displayName: string;
+  kind: string;
+  status: string;
+  driveLetter: string | null;
+  uncRoot: string | null;
+  sourceHint: string;
+  errorReason: string | null;
+}
+
+export interface OrphanAnalysisReportDto {
+  valid: boolean;
+  failureReason: string;
+  analyzedAtIso: string | null;
+  totalCacheBytes: number;
+  totalCacheFormatted: string;
+  activeEntriesCount: number;
+  aliveCount: number;
+  aliveBytes: number;
+  aliveFormatted: string;
+  protectedOfflineCount: number;
+  protectedOfflineBytes: number;
+  protectedOfflineFormatted: string;
+  confirmedOrphanCount: number;
+  confirmedOrphanBytes: number;
+  confirmedOrphanFormatted: string;
+  unattributedLegacyCount: number;
+  unattributedLegacyBytes: number;
+  unattributedLegacyFormatted: string;
+  internalSlackBytes: number;
+  internalSlackFormatted: string;
+  defaultReclaimableBytes: number;
+  defaultReclaimableFormatted: string;
+  withLegacyReclaimableBytes: number;
+  withLegacyReclaimableFormatted: string;
+  buckets: OrphanBucketSummaryDto[];
+  volumes: OrphanVolumeSummaryDto[];
+  offlineHints: ProtectedVolumeHintDto[];
+}
+
+export interface LockingProcessInfoDto {
+  processId: number;
+  appName: string;
+  serviceName: string;
+  appType: string;
+  isRestartable: boolean;
+}
+
+export interface OrphanCleanResultDto {
+  ok: boolean;
+  canceled: boolean;
+  rolledBack: boolean;
+  explorerWasRestarted: boolean;
+  backupSynced: boolean;
+  mode: OrphanCleanupMode;
+  includedUnattributedLegacy: boolean;
+  removedEntriesCount: number;
+  protectedEntriesPreservedCount: number;
+  beforeBytes: number;
+  beforeFormatted: string;
+  afterBytes: number;
+  afterFormatted: string;
+  reclaimedBytes: number;
+  reclaimedFormatted: string;
+  message: string;
+  failureReason: string | null;
+  lockingProcessesObserved?: LockingProcessInfoDto[];
+}
+
+export interface CatalogIndexResultDto {
+  ok: boolean;
+  canceled: boolean;
+  itemsScanned: number;
+  itemsCataloged: number;
+  volumesUpdated: number;
+  elapsedMs: number;
+  failureReason: string | null;
+}
+
+export interface OrphanJobStatusDto {
+  state: 'idle' | 'analyzing' | 'cleaning' | 'indexing' | 'completed' | 'failed' | 'canceled' | string;
+  jobKind: 'analyze' | 'clean' | 'catalog' | null;
+  percent: number;
+  phase: string;
+  message: string | null;
+  catalogStats: CatalogStatsDto | null;
+  lastAnalysis: OrphanAnalysisReportDto | null;
+  lastCleanResult: OrphanCleanResultDto | null;
+  lastCatalogResult: CatalogIndexResultDto | null;
+}
+
+export interface OrphanJobStartResult {
+  started: boolean;
+  status: OrphanJobStatusDto;
+}
+
+export interface OrphanPinResult {
+  ok: boolean;
+  status: OrphanJobStatusDto;
+}
+
+export interface OrphanScheduleState {
+  taskExists: boolean;
+  enabled: boolean;
+  frequency: 'Day' | 'Week' | 'Month' | string;
+  hour: number;
+  minute: number;
+  dayOfWeek: number;
+  dayOfMonth: number;
+  onIdle: boolean;
+  onlyOnAcPower: boolean;
+  cleanupMode: 'Compact' | 'LogicalOnly' | string;
+  syncBackupAfterClean: boolean;
+  lastRunTimeText: string;
+  nextRunTimeText: string;
+  lastTaskResult: number;
+  statusMessage: string;
+}
+
+export interface OrphanScheduleSaveRequest {
+  enabled: boolean;
+  frequency: 'Day' | 'Week' | 'Month';
+  hour: number;
+  minute: number;
+  dayOfWeek: number;
+  dayOfMonth: number;
+  onIdle: boolean;
+  onlyOnAcPower: boolean;
+  cleanupMode: 'Compact' | 'LogicalOnly';
+  syncBackupAfterClean: boolean;
+}
+
+export interface OrphanScheduleActionResult {
+  ok: boolean;
+  message: string;
+  state: OrphanScheduleState;
+}
+
 /* ---- Schedule ---- */
 
 export type ScheduleFrequency = 'Hour' | 'Day' | 'Week' | 'Month' | '';
@@ -552,6 +732,7 @@ export interface BridgeEventMap {
   'shell:navigate': { view: ViewId };
   'cache:telemetry': CacheSnapshot;
   'cache:progress': CacheProgressEvent;
+  'cache:orphanProgress': OrphanJobStatusDto;
   'cache:resetDetected': CacheResetEvent;
   'schedule:progress': ScheduleExecutionStatus;
   'update:progress': UpdateProgressEvent;

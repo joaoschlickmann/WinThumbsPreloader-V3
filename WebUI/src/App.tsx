@@ -7,6 +7,7 @@ import type {
   CacheSnapshot,
   CodecsStateDto,
   OptimizerStateDto,
+  OrphanJobStatusDto,
   PreloadPathValidationItem,
   ScheduleExecutionStatus,
   ScheduleState,
@@ -41,6 +42,7 @@ export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
   const [activeView, setActiveView] = useState<ViewId>('overview');
   const [cacheSnapshot, setCacheSnapshot] = useState<CacheSnapshot | null>(null);
+  const [orphanStatus, setOrphanStatus] = useState<OrphanJobStatusDto | null>(null);
   const [cacheProgress, setCacheProgress] = useState<CacheProgressEvent | null>(
     null
   );
@@ -124,7 +126,8 @@ export function App() {
       bridge.codecs.getState(),
       bridge.optimizer.getState(),
       bridge.schedule.getState(),
-    ]).then(([bootRes, cacheRes, codecsRes, optimizerRes, scheduleRes]) => {
+      bridge.cache.getOrphanStatus(),
+    ]).then(([bootRes, cacheRes, codecsRes, optimizerRes, scheduleRes, orphanRes]) => {
       if (!active) return;
       if (bootRes.status === 'fulfilled') {
         const b = bootRes.value;
@@ -146,6 +149,9 @@ export function App() {
         if (scheduleRes.value.executionStatus) {
           setScheduleExecution(scheduleRes.value.executionStatus);
         }
+      }
+      if (orphanRes.status === 'fulfilled') {
+        setOrphanStatus(orphanRes.value);
       }
     });
 
@@ -174,6 +180,11 @@ export function App() {
       subscribe<CacheSnapshot>('cache:telemetry', (snap) => {
         if (snap) {
           setCacheSnapshot(snap);
+        }
+      }),
+      subscribe<OrphanJobStatusDto>('cache:orphanProgress', (ev) => {
+        if (ev) {
+          setOrphanStatus(ev);
         }
       }),
       subscribe<CacheProgressEvent>('cache:progress', (ev) => {
@@ -329,6 +340,8 @@ export function App() {
           <CacheView
             snapshot={cacheSnapshot}
             progress={cacheProgress}
+            orphanStatus={orphanStatus}
+            onOrphanStatusUpdated={setOrphanStatus}
             onSnapshotUpdated={setCacheSnapshot}
             onClearProgress={() => setCacheProgress(null)}
             onNotify={notify}
