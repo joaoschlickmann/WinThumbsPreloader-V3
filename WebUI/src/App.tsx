@@ -277,7 +277,7 @@ export function App() {
         activeView={activeView}
         onNavigate={setActiveView}
         appName={bootstrap?.appName ?? 'WinThumbsPreloader'}
-        version={bootstrap?.version ?? '3.4.0'}
+        version={bootstrap?.version ?? '3.5.0'}
         isAdmin={bootstrap?.isRunningAsAdmin ?? false}
         effectiveTheme={effectiveTheme}
         onToggleTheme={() =>
@@ -373,7 +373,7 @@ export function App() {
 
       <UpdateModal
         open={updateModalOpen}
-        currentVersion={bootstrap?.version ?? '3.4.0'}
+        currentVersion={bootstrap?.version ?? '3.5.0'}
         updateStatus={updateStatus}
         progress={updateProgress}
         onStatusUpdated={setUpdateStatus}

@@ -113,7 +113,7 @@ Building upon the foundation of **v1** (core preloading and Explorer context men
 ## Installation
 
 ### Option 1: Installer (Recommended)
-1. Run `WinThumbsPreloader-3.4.0-setup.exe` (located in `InnoSetup/Output/` when compiled locally, or from the [Releases page](https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases)).
+1. Run `WinThumbsPreloader-3.5.0-setup.exe` (located in `InnoSetup/Output/` when compiled locally, or from the [Releases page](https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases)).
 2. The installer registers the Windows Explorer right-click context menus for **Folders**, **Folder Backgrounds**, and **Drives**, configures `SilentCleanup` cache protection, and adds `WinThumbsPreloader` to your system `PATH`.
 
 ### Option 2: Standalone Executable
@@ -149,6 +149,7 @@ WinThumbsPreloader [options] <path1> [path2 ...]
 | `-m` | **Multi-threaded (Auto)**: Enable multi-threaded extraction using the configured/default thread count. |
 | `-m:<n>` or `-m<n>` | **Multi-threaded (Custom)**: Enable multi-threaded extraction with `<n>` worker threads (`1`–`256`, e.g., `-m:16` or `-m16`). |
 | `-maxinstances:<n>` or `-p:<n>` | Limit the maximum number of paths processed concurrently when multiple paths are passed (`1`–`32`). |
+| `-scheduled` | Marks a Task Scheduler preloading run so the desktop shell tracks live progress and supports stopping it. |
 | `-startminimized` | Launch the Cache Manager minimized to the Windows system tray. |
 | `-reopensettings` | Focus the running GUI instance on **Settings** (WebView2 shell view, or classic `SettingsForm` in fallback mode). |
 | `-reopenoptimizer` | Focus the running GUI instance on **Optimize** (WebView2 shell view, or classic `WindowsOptimizerForm` in fallback mode). |
@@ -207,7 +208,7 @@ dotnet test "WinThumbsPreloader\WinThumbsPreloader.sln" --locked-mode
 dotnet build "WinThumbsPreloader\WinThumbsPreloader.csproj" -c Release -r win-x64 --no-self-contained
 .\scripts\build-codecs.ps1 -Configuration Release -SkipPdfiumDownload -CopyToOutput
 
-# Compile the Inno Setup installer (outputs to InnoSetup\Output\WinThumbsPreloader-3.4.0-setup.exe)
+# Compile the Inno Setup installer (outputs to InnoSetup\Output\WinThumbsPreloader-3.5.0-setup.exe)
 ISCC.exe "InnoSetup\installer.iss"
 ```
 

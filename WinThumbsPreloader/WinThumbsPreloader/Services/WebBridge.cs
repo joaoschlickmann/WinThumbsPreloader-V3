@@ -130,7 +130,7 @@ namespace WinThumbsPreloader.Services
                     return clean;
             }
 
-            return asm.GetName().Version?.ToString(3) ?? "3.4.0";
+            return asm.GetName().Version?.ToString(3) ?? "3.5.0";
         }
 
         public static string SerializeEvent(string eventName, object? payload)

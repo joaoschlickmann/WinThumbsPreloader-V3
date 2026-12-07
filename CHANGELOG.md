@@ -4,6 +4,18 @@ All notable changes to **WinThumbsPreloader** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-07
+
+### Added
+- **Cross-Process Live Preloading Telemetry (`PreloadProgressTracker`, `PreloadRunReporter`, `Options`)**: Added atomic JSON progress snapshots under `%LocalAppData%\WinThumbsPreloader\Progress`, stale-PID cleanup, named-event cross-process cancellation, and the `-scheduled` CLI flag so Task Scheduler runs report live progress to the desktop GUI and can be stopped cleanly.
+- **Live Schedule Progress Bar & Execution Controls (`ScheduleService`, `TrayHostController`, `WebBridge`, `ScheduleView`, `OverviewView`, `Shell`)**: Added a live progress banner on the **Schedule** view displaying determinate/indeterminate progress bar, percentage, processed/total file counts, active folder path, throughput, elapsed time, ETA, completion summary, and **Run Now** / **Stop Preloading** IPC controls (`schedule:runNow`, `schedule:stop`), alongside live running indicators in the **Overview** cockpit and left sidebar navigation.
+
+### Fixed
+- **Schedule Form Draft Preservation (`App.tsx`, `ScheduleView.tsx`)**: Memoized `onScheduleUpdated` and stabilized callback/completion refs in `ScheduleView` to stop parent re-renders from re-fetching schedule state and clearing in-progress custom path edits.
+
+### Testing
+- **Live Progress & Accessibility Coverage**: Added `PreloadProgressTrackerTests` and expanded `OptionsTests`, `WebBridgeAndServicesTests`, and Vitest + `vitest-axe` `App.test.tsx` tests for `-scheduled` parsing, cross-process cancellation, IPC run/stop handling, and Schedule progress accessibility.
+
 ## [3.4.0] - 2026-11-23
 
 ### Added
