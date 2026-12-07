@@ -18,6 +18,7 @@ import {
 import type {
   CacheProgressEvent,
   CacheSnapshot,
+  ScheduleExecutionStatus,
   UpdateStatusDto,
   ViewId,
 } from '../lib/types';
@@ -64,6 +65,7 @@ export interface ShellProps {
   activeCodecsCount: number;
   totalCodecsCount: number;
   scheduleEnabled: boolean | null;
+  scheduleExecution?: ScheduleExecutionStatus | null;
   appliedOptimizationsCount: number | null;
   totalOptimizationsCount: number | null;
   updateStatus: UpdateStatusDto | null;
@@ -87,6 +89,7 @@ export function Shell({
   activeCodecsCount,
   totalCodecsCount,
   scheduleEnabled,
+  scheduleExecution,
   appliedOptimizationsCount,
   totalOptimizationsCount,
   updateStatus,
@@ -112,6 +115,12 @@ export function Shell({
       case 'cache':
         return cacheSnapshot?.explorerSizeFormatted ?? null;
       case 'schedule':
+        if (scheduleExecution?.isPreloadingActive) {
+          const primaryRun = scheduleExecution.activeRuns[0];
+          return primaryRun && primaryRun.percent >= 0
+            ? `${primaryRun.percent}%`
+            : 'RUN';
+        }
         return scheduleEnabled === null ? null : scheduleEnabled ? 'ON' : 'OFF';
       case 'codecs':
         return totalCodecsCount > 0

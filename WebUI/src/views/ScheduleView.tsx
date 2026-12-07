@@ -1,15 +1,23 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   ExternalLink,
   FolderPlus,
   HardDrive,
+  Loader2,
+  Play,
   RotateCcw,
   Save,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
-import type { DriveSortChoice, ScheduleState } from '../lib/types';
+import type {
+  DriveSortChoice,
+  PreloadRunSnapshot,
+  ScheduleExecutionStatus,
+  ScheduleState,
+} from '../lib/types';
 import { Button } from '../components/ui/Button';
 import { DraftNumberInput } from '../components/ui/DraftNumberInput';
 import { GlassPanel } from '../components/ui/GlassPanel';
@@ -19,6 +27,8 @@ import { StatusPill } from '../components/ui/StatusPill';
 import { Switch } from '../components/ui/Switch';
 
 export interface ScheduleViewProps {
+  executionStatus?: ScheduleExecutionStatus | null;
+  onExecutionStatusUpdated?: (next: ScheduleExecutionStatus) => void;
   onScheduleUpdated?: (next: ScheduleState) => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -44,14 +54,65 @@ function to24Hour(hour12: number, period: 'AM' | 'PM'): number {
   return period === 'PM' ? normalized + 12 : normalized;
 }
 
+function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}h ${pad2(mins)}m ${pad2(secs)}s`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${pad2(secs)}s`;
+  }
+  return `${secs}s`;
+}
+
+function getRunPhaseLabel(run: PreloadRunSnapshot): string {
+  switch (run.state) {
+    case 'Scanning':
+      return 'Scanning directories...';
+    case 'BackingUp':
+      return 'Backing up thumbnail cache...';
+    case 'Done':
+      return 'Completed';
+    case 'Canceled':
+      return 'Canceled';
+    case 'Failed':
+      return 'Failed';
+    default:
+      return 'Preloading thumbnails...';
+  }
+}
+
 export function ScheduleView({
+  executionStatus,
+  onExecutionStatusUpdated,
   onScheduleUpdated,
   onNotify,
 }: ScheduleViewProps) {
   const [state, setState] = useState<ScheduleState | null>(null);
+  const [localExecution, setLocalExecution] =
+    useState<ScheduleExecutionStatus | null>(executionStatus ?? null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [runningAction, setRunningAction] = useState<'runNow' | 'stop' | null>(
+    null
+  );
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmStopOpen, setConfirmStopOpen] = useState(false);
+  const wasRunningRef = useRef(false);
+  const lastCompletedRunRef = useRef(executionStatus?.lastCompletedRun ?? null);
+  const callbacksRef = useRef({
+    onExecutionStatusUpdated,
+    onScheduleUpdated,
+    onNotify,
+  });
+  callbacksRef.current = {
+    onExecutionStatusUpdated,
+    onScheduleUpdated,
+    onNotify,
+  };
 
   const [enabled, setEnabled] = useState(true);
   const [frequency, setFrequency] = useState<ActiveFrequency>('Day');
@@ -75,11 +136,14 @@ export function ScheduleView({
   const threadsId = useId();
   const customPathsId = useId();
 
-  const applyServerState = useCallback(
-    (next: ScheduleState) => {
-      setState(next);
-      onScheduleUpdated?.(next);
-      setEnabled(next.taskExists ? next.enabled : true);
+  const applyServerState = useCallback((next: ScheduleState) => {
+    setState(next);
+    callbacksRef.current.onScheduleUpdated?.(next);
+    if (next.executionStatus) {
+      setLocalExecution(next.executionStatus);
+      callbacksRef.current.onExecutionStatusUpdated?.(next.executionStatus);
+    }
+    setEnabled(next.taskExists ? next.enabled : true);
     setFrequency(
       next.frequency === 'Hour' ||
         next.frequency === 'Day' ||
@@ -99,22 +163,36 @@ export function ScheduleView({
     setDriveSortChoice(next.driveSortChoice);
     setTwentyFourHourMode(next.twentyFourHourMode);
     setDetailedTimeMode(next.detailedTimeMode);
-  }, [onScheduleUpdated]);
+  }, []);
+
+  useEffect(() => {
+    if (executionStatus) {
+      setLocalExecution(executionStatus);
+    }
+  }, [executionStatus]);
 
   useEffect(() => {
     let active = true;
-    bridge.schedule
-      .getState()
-      .then((res) => {
+    Promise.allSettled([
+      bridge.schedule.getState(),
+      bridge.schedule.getProgress(),
+    ])
+      .then(([stateRes, progressRes]) => {
         if (!active) return;
-        applyServerState(res);
-      })
-      .catch((err) => {
-        if (!active) return;
-        onNotify(
-          'error',
-          err instanceof Error ? err.message : 'Failed to load scheduled task.'
-        );
+        if (stateRes.status === 'fulfilled') {
+          applyServerState(stateRes.value);
+        } else {
+          callbacksRef.current.onNotify(
+            'error',
+            stateRes.reason instanceof Error
+              ? stateRes.reason.message
+              : 'Failed to load scheduled task.'
+          );
+        }
+        if (progressRes.status === 'fulfilled') {
+          setLocalExecution(progressRes.value);
+          callbacksRef.current.onExecutionStatusUpdated?.(progressRes.value);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -122,7 +200,57 @@ export function ScheduleView({
     return () => {
       active = false;
     };
-  }, [applyServerState, onNotify]);
+  }, [applyServerState]);
+
+  const effectiveExecution = executionStatus ?? localExecution;
+  const isRunning = Boolean(effectiveExecution?.isPreloadingActive);
+  const activeRuns = effectiveExecution?.activeRuns ?? [];
+  const lastCompletedRun = effectiveExecution?.lastCompletedRun ?? null;
+  lastCompletedRunRef.current = lastCompletedRun;
+
+  useEffect(() => {
+    const prevRunning = wasRunningRef.current;
+    wasRunningRef.current = isRunning;
+
+    if (prevRunning && !isRunning) {
+      let active = true;
+      bridge.schedule
+        .getState()
+        .then((next) => {
+          if (!active) return;
+          // Refresh read-only task status metadata without resetting any unsaved form edits
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  taskExists: next.taskExists,
+                  enabled: next.enabled,
+                  lastRunTimeText: next.lastRunTimeText,
+                  nextRunTimeText: next.nextRunTimeText,
+                  statusMessage: next.statusMessage,
+                  executionStatus: next.executionStatus,
+                }
+              : next
+          );
+          callbacksRef.current.onScheduleUpdated?.(next);
+          const completedSummary =
+            next.executionStatus?.lastCompletedRun ?? lastCompletedRunRef.current;
+          if (completedSummary) {
+            callbacksRef.current.onNotify(
+              'info',
+              completedSummary.state === 'Canceled'
+                ? 'Preloading stopped.'
+                : `Preloading finished: ${completedSummary.processedItems.toLocaleString('en-US')} items (${completedSummary.extractedCount.toLocaleString('en-US')} new, ${completedSummary.cachedHits.toLocaleString('en-US')} cached).`
+            );
+          }
+        })
+        .catch(() => {});
+
+      return () => {
+        active = false;
+      };
+    }
+  }, [isRunning]);
 
   const sortedDrives = useMemo(() => {
     const drives = state?.availableDrives ?? [];
@@ -336,7 +464,74 @@ export function ScheduleView({
     }
   };
 
+  const handleRunNow = async () => {
+    setRunningAction('runNow');
+    try {
+      const res = await bridge.schedule.runNow();
+      if (res.state) {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                lastRunTimeText: res.state!.lastRunTimeText,
+                nextRunTimeText: res.state!.nextRunTimeText,
+                statusMessage: res.state!.statusMessage,
+                executionStatus: res.state!.executionStatus,
+              }
+            : res.state
+        );
+        if (res.state.executionStatus) {
+          setLocalExecution(res.state.executionStatus);
+          onExecutionStatusUpdated?.(res.state.executionStatus);
+        }
+      }
+      onNotify(res.ok ? 'info' : 'error', res.message);
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Failed to start scheduled task.'
+      );
+    } finally {
+      setRunningAction(null);
+    }
+  };
+
+  const handleStopRunning = async () => {
+    setConfirmStopOpen(false);
+    setRunningAction('stop');
+    try {
+      const res = await bridge.schedule.stopRunning();
+      if (res.state) {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                lastRunTimeText: res.state!.lastRunTimeText,
+                nextRunTimeText: res.state!.nextRunTimeText,
+                statusMessage: res.state!.statusMessage,
+                executionStatus: res.state!.executionStatus,
+              }
+            : res.state
+        );
+        if (res.state.executionStatus) {
+          setLocalExecution(res.state.executionStatus);
+          onExecutionStatusUpdated?.(res.state.executionStatus);
+        }
+      }
+      onNotify(res.ok ? 'info' : 'warning', res.message);
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Failed to stop running preload.'
+      );
+    } finally {
+      setRunningAction(null);
+    }
+  };
+
   const { hour12, period } = to12HourParts(hour);
+  const primaryRun = activeRuns[0] ?? null;
+  const primaryPercent = primaryRun ? primaryRun.percent : -1;
 
   return (
     <div className="ds-stack-md">
@@ -360,6 +555,36 @@ export function ScheduleView({
             <Save size={14} strokeWidth={2} aria-hidden="true" />
             <span>Save Scheduled Task</span>
           </Button>
+          {isRunning ? (
+            <Button
+              variant="danger"
+              size="sm"
+              loading={runningAction === 'stop'}
+              loadingLabel="Stopping..."
+              disabled={saving || runningAction !== null}
+              onClick={() => setConfirmStopOpen(true)}
+            >
+              <Square size={14} strokeWidth={2} aria-hidden="true" />
+              <span>Stop Preloading</span>
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={runningAction === 'runNow'}
+              loadingLabel="Starting..."
+              disabled={
+                !state?.taskExists ||
+                !state?.enabled ||
+                saving ||
+                runningAction !== null
+              }
+              onClick={() => void handleRunNow()}
+            >
+              <Play size={14} strokeWidth={2} aria-hidden="true" />
+              <span>Run Now</span>
+            </Button>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -374,7 +599,21 @@ export function ScheduleView({
       <GlassPanel
         title="Task Status"
         actions={
-          state?.taskExists ? (
+          isRunning ? (
+            <StatusPill
+              tone="active"
+              icon={
+                <Loader2
+                  size={13}
+                  strokeWidth={2}
+                  className="ds-spinner"
+                  aria-hidden="true"
+                />
+              }
+            >
+              {primaryPercent >= 0 ? `Running · ${primaryPercent}%` : 'Running'}
+            </StatusPill>
+          ) : state?.taskExists ? (
             <StatusPill tone={state.enabled ? 'ok' : 'warning'}>
               {state.enabled ? 'Enabled' : 'Disabled'}
             </StatusPill>
@@ -399,6 +638,16 @@ export function ScheduleView({
                 {state.nextRunTimeText}
               </p>
             )}
+            {!isRunning && lastCompletedRun && (
+              <p className="ds-hint" style={{ margin: 0 }}>
+                Last run summary:{' '}
+                {lastCompletedRun.processedItems.toLocaleString('en-US')} items (
+                {lastCompletedRun.extractedCount.toLocaleString('en-US')} new,{' '}
+                {lastCompletedRun.cachedHits.toLocaleString('en-US')} cached) in{' '}
+                {formatDuration(lastCompletedRun.elapsedSeconds)} ·{' '}
+                {lastCompletedRun.state}
+              </p>
+            )}
           </div>
 
           <div className="ds-card">
@@ -415,6 +664,162 @@ export function ScheduleView({
             />
           </div>
         </div>
+
+        {isRunning && (
+          <div className="ds-stack-sm" role="region" aria-label="Live Preloading Feedback">
+            {activeRuns.length > 0 ? (
+              activeRuns.map((run) => {
+                const progressId = `schedule-run-progress-${run.processId}`;
+                const isDeterminate = run.percent >= 0;
+                return (
+                  <div
+                    key={run.runId || run.processId}
+                    className="ds-live-run-card"
+                  >
+                    <div className="ds-row-between">
+                      <div className="ds-row" style={{ gap: 8 }}>
+                        <StatusPill
+                          tone="active"
+                          icon={
+                            <Loader2
+                              size={13}
+                              strokeWidth={2}
+                              className="ds-spinner"
+                              aria-hidden="true"
+                            />
+                          }
+                        >
+                          {run.isScheduled
+                            ? 'Scheduled Preloading'
+                            : 'Active Preloading'}
+                        </StatusPill>
+                        <span className="ds-hint">
+                          {getRunPhaseLabel(run)}
+                        </span>
+                      </div>
+                      <span
+                        className="ds-label ds-mono"
+                        style={{ letterSpacing: '0.06em' }}
+                      >
+                        {isDeterminate ? `${run.percent}%` : 'Scanning...'}
+                      </span>
+                    </div>
+
+                    <div className="ds-stack-sm">
+                      <label htmlFor={progressId} className="ds-label">
+                        {isDeterminate
+                          ? `Preloading progress (${run.percent}%)`
+                          : 'Scanning folders for media files...'}
+                      </label>
+                      <progress
+                        id={progressId}
+                        className="ds-progress ds-progress-ok"
+                        value={isDeterminate ? run.percent : undefined}
+                        max={100}
+                      />
+                    </div>
+
+                    <div className="ds-live-run-stats">
+                      <div className="ds-live-run-stat">
+                        <span className="ds-label">Items</span>
+                        <span className="ds-resource-name ds-mono">
+                          {run.processedItems.toLocaleString('en-US')} /{' '}
+                          {run.discoveredItems.toLocaleString('en-US')}
+                          {run.scanCompleted ? '' : '+'}
+                        </span>
+                        {!run.scanCompleted && (
+                          <span className="ds-hint">Discovering files...</span>
+                        )}
+                      </div>
+
+                      <div className="ds-live-run-stat">
+                        <span className="ds-label">Thumbnails</span>
+                        <span className="ds-resource-name ds-mono">
+                          {run.extractedCount.toLocaleString('en-US')} new ·{' '}
+                          {run.cachedHits.toLocaleString('en-US')} cached
+                        </span>
+                      </div>
+
+                      <div className="ds-live-run-stat">
+                        <span className="ds-label">Speed</span>
+                        <span className="ds-resource-name ds-mono">
+                          {run.itemsPerSecond > 0
+                            ? `${run.itemsPerSecond.toFixed(1)} items/s`
+                            : 'Calculating...'}
+                        </span>
+                      </div>
+
+                      <div className="ds-live-run-stat">
+                        <span className="ds-label">Elapsed / ETA</span>
+                        <span className="ds-resource-name ds-mono">
+                          {formatDuration(run.elapsedSeconds)}
+                          {run.estimatedRemainingSeconds !== null &&
+                          run.estimatedRemainingSeconds > 0
+                            ? ` · ~${formatDuration(run.estimatedRemainingSeconds)} left`
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="ds-live-run-meta">
+                      {run.activePath && (
+                        <span
+                          className="ds-hint ds-mono ds-ellipsis"
+                          title={run.activePath}
+                        >
+                          {run.totalPaths > 1
+                            ? `Folder ${run.activePathIndex}/${run.totalPaths}: `
+                            : 'Target: '}
+                          {run.activePath}
+                        </span>
+                      )}
+                      <span
+                        className="ds-hint ds-mono ds-ellipsis"
+                        title={run.currentFile}
+                      >
+                        Current file: {run.currentFile || 'Preparing...'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="ds-live-run-card">
+                <div className="ds-row-between">
+                  <StatusPill
+                    tone="active"
+                    icon={
+                      <Loader2
+                        size={13}
+                        strokeWidth={2}
+                        className="ds-spinner"
+                        aria-hidden="true"
+                      />
+                    }
+                  >
+                    Scheduled Task Running
+                  </StatusPill>
+                  <span className="ds-hint">Windows Task Scheduler</span>
+                </div>
+                <div className="ds-stack-sm">
+                  <label htmlFor="schedule-fallback-progress" className="ds-label">
+                    Waiting for preloader telemetry...
+                  </label>
+                  <progress
+                    id="schedule-fallback-progress"
+                    className="ds-progress ds-progress-ok"
+                    max={100}
+                  />
+                </div>
+                <p className="ds-hint" style={{ margin: 0 }}>
+                  WinThumbsPreloaderTask is running in Windows Task Scheduler. Live
+                  file-level telemetry appears automatically for tasks started by
+                  this version.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
       </GlassPanel>
 
       <GlassPanel title="Trigger &amp; Timing">
@@ -733,6 +1138,16 @@ export function ScheduleView({
         destructive
         onConfirm={() => void handleDeleteTask()}
         onCancel={() => setConfirmDeleteOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmStopOpen}
+        title="Stop running preload?"
+        description="This sends a graceful stop signal to the active preloading process so already-cached thumbnails and open cache files close cleanly."
+        confirmLabel="Stop Preloading"
+        destructive
+        onConfirm={() => void handleStopRunning()}
+        onCancel={() => setConfirmStopOpen(false)}
       />
     </div>
   );

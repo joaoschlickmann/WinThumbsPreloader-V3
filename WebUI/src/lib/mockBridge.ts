@@ -14,7 +14,9 @@ import type {
   PreloadInitialState,
   PreloadPathValidationItem,
   PreloadRunRequest,
+  PreloadRunSnapshot,
   ScheduleDriveInfo,
+  ScheduleExecutionStatus,
   ScheduleSaveRequest,
   ScheduleState,
   SettingsStateDto,
@@ -206,6 +208,13 @@ function createInitialMockState(): MockState {
       twentyFourHourMode: false,
       detailedTimeMode: false,
       availableDrives: buildAvailableDrives(),
+      executionStatus: {
+        isTaskRunningInScheduler: false,
+        isPreloadingActive: false,
+        taskStateText: 'Ready',
+        activeRuns: [],
+        lastCompletedRun: null,
+      },
     },
     codecs: buildInitialCodecsState(),
     optimizer: buildInitialOptimizerState(),
@@ -804,6 +813,12 @@ export async function handleMockCommand<T>(
         } as T;
       }
       mockState.schedule.enabled = Boolean(p.enabled);
+      if (mockState.schedule.executionStatus && !mockState.schedule.executionStatus.isTaskRunningInScheduler) {
+        mockState.schedule.executionStatus = {
+          ...mockState.schedule.executionStatus,
+          taskStateText: mockState.schedule.enabled ? 'Ready' : 'Disabled',
+        };
+      }
       return {
         ok: true,
         message: mockState.schedule.enabled
@@ -840,6 +855,19 @@ export async function handleMockCommand<T>(
         lastRunTimeText: 'The task has not run yet.',
         nextRunTimeText: 'Next run time: Scheduled',
         statusMessage: 'Task saved successfully.',
+        executionStatus: {
+          ...(mockState.schedule.executionStatus ?? {
+            isTaskRunningInScheduler: false,
+            isPreloadingActive: false,
+            activeRuns: [],
+            lastCompletedRun: null,
+          }),
+          taskStateText: mockState.schedule.executionStatus?.isTaskRunningInScheduler
+            ? 'Running'
+            : req.enabled
+              ? 'Ready'
+              : 'Disabled',
+        },
       };
       return {
         ok: true,
@@ -856,6 +884,13 @@ export async function handleMockCommand<T>(
         lastRunTimeText: 'Task not found.',
         nextRunTimeText: '',
         statusMessage: 'Task deleted successfully.',
+        executionStatus: {
+          isTaskRunningInScheduler: false,
+          isPreloadingActive: false,
+          taskStateText: 'Not Scheduled',
+          activeRuns: [],
+          lastCompletedRun: mockState.schedule.executionStatus?.lastCompletedRun ?? null,
+        },
       };
       return {
         ok: true,
@@ -896,6 +931,122 @@ export async function handleMockCommand<T>(
 
     case 'schedule.openTaskScheduler':
       return { ok: true, message: 'Task Scheduler opened.', state: null } as T;
+
+    case 'schedule.getProgress':
+      return {
+        ...(mockState.schedule.executionStatus ?? {
+          isTaskRunningInScheduler: false,
+          isPreloadingActive: false,
+          taskStateText: mockState.schedule.taskExists
+            ? mockState.schedule.enabled
+              ? 'Ready'
+              : 'Disabled'
+            : 'Not Scheduled',
+          activeRuns: [],
+          lastCompletedRun: null,
+        }),
+      } as T;
+
+    case 'schedule.runNow': {
+      if (!mockState.schedule.taskExists) {
+        return {
+          ok: false,
+          message: 'Scheduled task does not exist yet. Save a task first.',
+          state: { ...mockState.schedule },
+        } as T;
+      }
+      if (!mockState.schedule.enabled) {
+        return {
+          ok: false,
+          message: 'Enable the scheduled task before running it.',
+          state: { ...mockState.schedule },
+        } as T;
+      }
+      const targetPaths = [
+        ...mockState.schedule.drives.map((d) => `${d}:\\`),
+        ...mockState.schedule.customPaths,
+      ];
+      const activeRun: PreloadRunSnapshot = {
+        processId: 4242,
+        processStartTimeUtcTicks: 0,
+        runId: 'mock-run-1',
+        isSilent: true,
+        isScheduled: true,
+        state: 'Processing',
+        paths: targetPaths.length > 0 ? targetPaths : ['D:\\Media\\Incoming'],
+        activePath: targetPaths[0] ?? 'D:\\Media\\Incoming',
+        activePathIndex: 1,
+        totalPaths: Math.max(1, targetPaths.length),
+        currentFile: 'studio_shoot_0412.jpg',
+        discoveredItems: 1000,
+        processedItems: 420,
+        scanCompleted: true,
+        percent: 42,
+        cachedHits: 120,
+        extractedCount: 300,
+        itemsPerSecond: 38.5,
+        elapsedSeconds: 10.9,
+        estimatedRemainingSeconds: 15.1,
+        startedAtUtc: new Date(Date.now() - 10_900).toISOString(),
+        updatedAtUtc: new Date().toISOString(),
+        finishedAtUtc: null,
+        errorMessage: null,
+      };
+      const nextExec: ScheduleExecutionStatus = {
+        isTaskRunningInScheduler: true,
+        isPreloadingActive: true,
+        taskStateText: 'Running',
+        activeRuns: [activeRun],
+        lastCompletedRun: mockState.schedule.executionStatus?.lastCompletedRun ?? null,
+      };
+      mockState.schedule = {
+        ...mockState.schedule,
+        lastRunTimeText: 'Task is currently running...',
+        statusMessage: 'Scheduled task started.',
+        executionStatus: nextExec,
+      };
+      dispatchSyntheticBridgeEvent('schedule:progress', nextExec);
+      return {
+        ok: true,
+        message: 'Scheduled task started.',
+        state: { ...mockState.schedule },
+      } as T;
+    }
+
+    case 'schedule.stopRunning': {
+      const prevRun = mockState.schedule.executionStatus?.activeRuns[0] ?? null;
+      const finishedRun: PreloadRunSnapshot | null = prevRun
+        ? {
+            ...prevRun,
+            state: 'Canceled',
+            finishedAtUtc: new Date().toISOString(),
+            updatedAtUtc: new Date().toISOString(),
+          }
+        : mockState.schedule.executionStatus?.lastCompletedRun ?? null;
+      const nextExec: ScheduleExecutionStatus = {
+        isTaskRunningInScheduler: false,
+        isPreloadingActive: false,
+        taskStateText: mockState.schedule.taskExists
+          ? mockState.schedule.enabled
+            ? 'Ready'
+            : 'Disabled'
+          : 'Not Scheduled',
+        activeRuns: [],
+        lastCompletedRun: finishedRun,
+      };
+      mockState.schedule = {
+        ...mockState.schedule,
+        lastRunTimeText: 'Last run time: Just now',
+        statusMessage: 'Stop signal sent to active preload.',
+        executionStatus: nextExec,
+      };
+      dispatchSyntheticBridgeEvent('schedule:progress', nextExec);
+      return {
+        ok: true,
+        message: 'Stop signal sent to active preload.',
+        state: { ...mockState.schedule },
+      } as T;
+    }
 
     /* ---- Codecs ---- */
     case 'codecs.getState':

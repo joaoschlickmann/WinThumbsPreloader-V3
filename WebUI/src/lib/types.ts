@@ -253,6 +253,41 @@ export interface ScheduleDriveInfo {
   label: string;
 }
 
+export interface PreloadRunSnapshot {
+  processId: number;
+  processStartTimeUtcTicks: number;
+  runId: string;
+  isSilent: boolean;
+  isScheduled: boolean;
+  state: 'Scanning' | 'Processing' | 'BackingUp' | 'Done' | 'Canceled' | 'Failed' | string;
+  paths: string[];
+  activePath: string;
+  activePathIndex: number;
+  totalPaths: number;
+  currentFile: string;
+  discoveredItems: number;
+  processedItems: number;
+  scanCompleted: boolean;
+  percent: number;
+  cachedHits: number;
+  extractedCount: number;
+  itemsPerSecond: number;
+  elapsedSeconds: number;
+  estimatedRemainingSeconds: number | null;
+  startedAtUtc: string;
+  updatedAtUtc: string;
+  finishedAtUtc: string | null;
+  errorMessage: string | null;
+}
+
+export interface ScheduleExecutionStatus {
+  isTaskRunningInScheduler: boolean;
+  isPreloadingActive: boolean;
+  taskStateText: 'Running' | 'Ready' | 'Disabled' | 'Not Scheduled' | string;
+  activeRuns: PreloadRunSnapshot[];
+  lastCompletedRun: PreloadRunSnapshot | null;
+}
+
 export interface ScheduleState {
   taskExists: boolean;
   enabled: boolean;
@@ -272,6 +307,7 @@ export interface ScheduleState {
   twentyFourHourMode: boolean;
   detailedTimeMode: boolean;
   availableDrives: ScheduleDriveInfo[];
+  executionStatus?: ScheduleExecutionStatus;
 }
 
 export interface ScheduleSaveRequest {
@@ -517,6 +553,7 @@ export interface BridgeEventMap {
   'cache:telemetry': CacheSnapshot;
   'cache:progress': CacheProgressEvent;
   'cache:resetDetected': CacheResetEvent;
+  'schedule:progress': ScheduleExecutionStatus;
   'update:progress': UpdateProgressEvent;
   'update:available': UpdateStatusDto;
 }

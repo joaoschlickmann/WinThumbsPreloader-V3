@@ -8,6 +8,7 @@ import type {
   CodecsStateDto,
   OptimizerStateDto,
   PreloadPathValidationItem,
+  ScheduleExecutionStatus,
   ScheduleState,
   UpdateProgressEvent,
   UpdateStatusDto,
@@ -47,6 +48,8 @@ export function App() {
   const [optimizerState, setOptimizerState] =
     useState<OptimizerStateDto | null>(null);
   const [scheduleState, setScheduleState] = useState<ScheduleState | null>(null);
+  const [scheduleExecution, setScheduleExecution] =
+    useState<ScheduleExecutionStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null);
   const [updateProgress, setUpdateProgress] =
     useState<UpdateProgressEvent | null>(null);
@@ -140,6 +143,9 @@ export function App() {
       }
       if (scheduleRes.status === 'fulfilled') {
         setScheduleState(scheduleRes.value);
+        if (scheduleRes.value.executionStatus) {
+          setScheduleExecution(scheduleRes.value.executionStatus);
+        }
       }
     });
 
@@ -195,6 +201,11 @@ export function App() {
           .then((snap) => setCacheSnapshot(snap))
           .catch(() => {});
       }),
+      subscribe<ScheduleExecutionStatus>('schedule:progress', (status) => {
+        if (status) {
+          setScheduleExecution(status);
+        }
+      }),
       subscribe<UpdateProgressEvent>('update:progress', (ev) => {
         if (ev) setUpdateProgress(ev);
       }),
@@ -248,6 +259,13 @@ export function App() {
     []
   );
 
+  const handleScheduleUpdated = useCallback((next: ScheduleState) => {
+    setScheduleState(next);
+    if (next.executionStatus) {
+      setScheduleExecution(next.executionStatus);
+    }
+  }, []);
+
   return (
     <>
       <LiveAnnouncer
@@ -271,6 +289,7 @@ export function App() {
         activeCodecsCount={activeCodecsCount}
         totalCodecsCount={totalCodecsCount}
         scheduleEnabled={scheduleEnabled}
+        scheduleExecution={scheduleExecution}
         appliedOptimizationsCount={appliedOptimizationsCount}
         totalOptimizationsCount={totalOptimizationsCount}
         updateStatus={updateStatus}
@@ -285,6 +304,7 @@ export function App() {
             codecsState={codecsState}
             optimizerState={optimizerState}
             scheduleState={scheduleState}
+            scheduleExecution={scheduleExecution}
             preloadQueueCount={preloadQueue.length}
             onStagePreloadItems={mergePreloadItems}
             onCacheSnapshotUpdated={setCacheSnapshot}
@@ -316,7 +336,9 @@ export function App() {
         )}
         {activeView === 'schedule' && (
           <ScheduleView
-            onScheduleUpdated={setScheduleState}
+            executionStatus={scheduleExecution}
+            onExecutionStatusUpdated={setScheduleExecution}
+            onScheduleUpdated={handleScheduleUpdated}
             onNotify={notify}
           />
         )}

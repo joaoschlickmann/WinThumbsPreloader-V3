@@ -28,6 +28,7 @@ import type {
   PreloadStartResult,
   PreloadValidateResult,
   ScheduleActionResult,
+  ScheduleExecutionStatus,
   ScheduleSaveRequest,
   ScheduleState,
   SetBackupFolderResult,
@@ -403,6 +404,12 @@ export const bridge = {
       invoke<ScheduleActionResult>('schedule.resetPreferences'),
     openTaskScheduler: () =>
       invoke<ScheduleActionResult>('schedule.openTaskScheduler'),
+    getProgress: () =>
+      invoke<ScheduleExecutionStatus>('schedule.getProgress'),
+    runNow: () =>
+      invoke<ScheduleActionResult>('schedule.runNow'),
+    stopRunning: () =>
+      invoke<ScheduleActionResult>('schedule.stopRunning'),
   },
 
   codecs: {

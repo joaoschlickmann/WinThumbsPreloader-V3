@@ -1418,6 +1418,41 @@ dialog.ds-dialog[open]::backdrop {
   background: var(--ds-warning-bg);
 }
 
+/* Schedule Live Preloading Feedback */
+.ds-live-run-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-3);
+  padding: 14px 16px;
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-ok-border);
+}
+
+.ds-live-run-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--ds-space-2);
+}
+
+.ds-live-run-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--ds-radius-item);
+  background: var(--ds-glass-bg);
+  border: 1px solid var(--ds-glass-border);
+  min-width: 0;
+}
+
+.ds-live-run-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 /* Schedule drive grid */
 .ds-drive-grid {
   display: grid;
@@ -1668,6 +1703,8 @@ dialog.ds-dialog[open]::backdrop {
   .ds-resource-item,
   .ds-drive-btn,
   .ds-segmented,
+  .ds-live-run-card,
+  .ds-live-run-stat,
   dialog.ds-dialog {
     box-shadow: none;
     border: 1px solid CanvasText;

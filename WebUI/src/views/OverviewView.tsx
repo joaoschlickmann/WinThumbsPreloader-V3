@@ -5,6 +5,7 @@ import {
   Database,
   FolderOpen,
   FolderUp,
+  Loader2,
   RotateCcw,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
@@ -15,6 +16,7 @@ import type {
   CodecsStateDto,
   OptimizerStateDto,
   PreloadPathValidationItem,
+  ScheduleExecutionStatus,
   ScheduleState,
   ViewId,
 } from '../lib/types';
@@ -28,6 +30,7 @@ export interface OverviewViewProps {
   codecsState: CodecsStateDto | null;
   optimizerState: OptimizerStateDto | null;
   scheduleState: ScheduleState | null;
+  scheduleExecution?: ScheduleExecutionStatus | null;
   preloadQueueCount: number;
   onStagePreloadItems: (items: PreloadPathValidationItem[]) => void;
   onCacheSnapshotUpdated: (next: CacheSnapshot) => void;
@@ -57,6 +60,7 @@ export function OverviewView({
   codecsState,
   optimizerState,
   scheduleState,
+  scheduleExecution,
   preloadQueueCount,
   onStagePreloadItems,
   onCacheSnapshotUpdated,
@@ -150,13 +154,20 @@ export function OverviewView({
           ? 'error'
           : 'neutral';
 
-  const scheduleSummary = !scheduleState
-    ? 'Checking status...'
-    : !scheduleState.taskExists
-      ? 'No automated Windows Task configured yet.'
-      : scheduleState.nextRunTimeText ||
-        scheduleState.statusMessage ||
-        `Frequency: ${scheduleState.frequency || 'Day'}`;
+  const isSchedulePreloading = Boolean(scheduleExecution?.isPreloadingActive);
+  const primaryScheduleRun = scheduleExecution?.activeRuns?.[0] ?? null;
+
+  const scheduleSummary = isSchedulePreloading
+    ? primaryScheduleRun
+      ? `${primaryScheduleRun.processedItems.toLocaleString('en-US')} / ${primaryScheduleRun.discoveredItems.toLocaleString('en-US')}${primaryScheduleRun.scanCompleted ? '' : '+'} items · ${primaryScheduleRun.extractedCount.toLocaleString('en-US')} extracted`
+      : 'Scheduled task running in background...'
+    : !scheduleState
+      ? 'Checking status...'
+      : !scheduleState.taskExists
+        ? 'No automated Windows Task configured yet.'
+        : scheduleState.nextRunTimeText ||
+          scheduleState.statusMessage ||
+          `Frequency: ${scheduleState.frequency || 'Day'}`;
 
   return (
     <div className="ds-stack-md">
@@ -387,30 +398,62 @@ export function OverviewView({
         >
           <div className="ds-row-between">
             <span className="ds-label">Schedule</span>
-            <StatusPill
-              tone={
-                !scheduleState?.taskExists
-                  ? 'neutral'
+            {isSchedulePreloading ? (
+              <StatusPill
+                tone="active"
+                icon={
+                  <Loader2
+                    size={13}
+                    strokeWidth={2}
+                    className="ds-spinner"
+                    aria-hidden="true"
+                  />
+                }
+              >
+                {primaryScheduleRun && primaryScheduleRun.percent >= 0
+                  ? `Running · ${primaryScheduleRun.percent}%`
+                  : 'Running'}
+              </StatusPill>
+            ) : (
+              <StatusPill
+                tone={
+                  !scheduleState?.taskExists
+                    ? 'neutral'
+                    : scheduleState.enabled
+                      ? 'ok'
+                      : 'warning'
+                }
+              >
+                {!scheduleState?.taskExists
+                  ? 'Not Scheduled'
                   : scheduleState.enabled
-                    ? 'ok'
-                    : 'warning'
-              }
-            >
-              {!scheduleState?.taskExists
-                ? 'Not Scheduled'
-                : scheduleState.enabled
-                  ? 'Enabled'
-                  : 'Disabled'}
-            </StatusPill>
+                    ? 'Enabled'
+                    : 'Disabled'}
+              </StatusPill>
+            )}
           </div>
           <span className="ds-overview-card-title">
             {scheduleState?.taskExists
               ? `${scheduleState.frequency || 'Daily'} Automation`
-              : 'Task Scheduler'}
+              : isSchedulePreloading
+                ? 'Active Preloading'
+                : 'Task Scheduler'}
           </span>
+          {isSchedulePreloading && (
+            <progress
+              aria-hidden="true"
+              className="ds-progress ds-progress-compact ds-progress-ok"
+              value={
+                primaryScheduleRun && primaryScheduleRun.percent >= 0
+                  ? primaryScheduleRun.percent
+                  : undefined
+              }
+              max={100}
+            />
+          )}
           <span className="ds-hint">{scheduleSummary}</span>
           <span className="ds-overview-card-cta">
-            <span>Edit Schedule</span>
+            <span>{isSchedulePreloading ? 'View Live Progress' : 'Edit Schedule'}</span>
             <ArrowRight size={13} strokeWidth={2} aria-hidden="true" />
           </span>
         </button>
