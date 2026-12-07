@@ -62,7 +62,7 @@ namespace WinThumbsPreloader.Forms
             _explicitUserDataFolderOverride = explicitUserDataFolderOverride;
 
             _preloadService = new PreloadService();
-            _scheduleService = new ScheduleService();
+            _scheduleService = _trayHost.ScheduleService;
             _settingsService = new SettingsService();
             _optimizerService = new OptimizerService();
             _codecsService = new CodecsService();
@@ -114,6 +114,7 @@ namespace WinThumbsPreloader.Forms
             _trayHost.ProgressUpdated += TrayHost_ProgressUpdated;
             _trayHost.CacheResetDetected += TrayHost_CacheResetDetected;
             _trayHost.UpdateAvailableDetected += TrayHost_UpdateAvailableDetected;
+            _trayHost.PreloadStatusUpdated += TrayHost_PreloadStatusUpdated;
         }
 
         public static bool IsWebView2RuntimeAvailable()
@@ -533,6 +534,7 @@ namespace WinThumbsPreloader.Forms
             _trayHost.ProgressUpdated -= TrayHost_ProgressUpdated;
             _trayHost.CacheResetDetected -= TrayHost_CacheResetDetected;
             _trayHost.UpdateAvailableDetected -= TrayHost_UpdateAvailableDetected;
+            _trayHost.PreloadStatusUpdated -= TrayHost_PreloadStatusUpdated;
 
             _readyTcs.TrySetCanceled();
             DisposeWebViewSafe();
@@ -693,6 +695,14 @@ namespace WinThumbsPreloader.Forms
             if (_coreInitialized && !IsDisposed)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("update:available", status));
+            }
+        }
+
+        private void TrayHost_PreloadStatusUpdated(object? sender, ScheduleExecutionStatus status)
+        {
+            if (Visible && _coreInitialized && !IsDisposed)
+            {
+                _ = PostEventJsonAsync(WebBridge.SerializeEvent("schedule:progress", status));
             }
         }
 

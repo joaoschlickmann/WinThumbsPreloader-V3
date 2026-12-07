@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.Versioning;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -24,6 +25,7 @@ namespace WinThumbsPreloader.Services
     {
         private readonly CacheService _cacheService;
         private readonly UpdateService _updateService;
+        private readonly ScheduleService _scheduleService;
         private readonly Action<string?> _onNavigateRequest;
 
         private readonly Control _marshalControl;
@@ -47,6 +49,7 @@ namespace WinThumbsPreloader.Services
         private readonly System.Windows.Forms.Timer _updateTimer;
         private readonly System.Windows.Forms.Timer _autoBackupTimer;
         private readonly System.Windows.Forms.Timer _autoRestoreTimer;
+        private readonly System.Windows.Forms.Timer _scheduleStatusTimer;
 
         private UpdateStatusDto? _latestUpdate;
         private Font? _ownedOpenFont;
@@ -56,25 +59,32 @@ namespace WinThumbsPreloader.Services
         private bool _updateTickBusy;
         private bool _autoBackupBusy;
         private bool _autoRestoreBusy;
+        private bool _scheduleTickBusy;
+        private bool _wasPreloadingActive;
+        private string _lastScheduleStatusSignature = string.Empty;
 
         public event EventHandler<CacheSnapshot>? SnapshotUpdated;
         public event EventHandler<TrayProgressEventArgs>? ProgressUpdated;
         public event EventHandler<CacheResetEventArgs>? CacheResetDetected;
         public event EventHandler<UpdateStatusDto>? UpdateAvailableDetected;
+        public event EventHandler<ScheduleExecutionStatus>? PreloadStatusUpdated;
 
         public CacheService CacheService => _cacheService;
         public UpdateService UpdateService => _updateService;
+        public ScheduleService ScheduleService => _scheduleService;
 
         public bool IsTrayIconVisible => !_disposed && _notifyIcon.Visible;
 
         public TrayHostController(
             CacheService cacheService,
             UpdateService updateService,
-            Action<string?> onNavigateRequest)
+            Action<string?> onNavigateRequest,
+            ScheduleService? scheduleService = null)
         {
             _cacheService = cacheService ?? throw new ArgumentNullException(nameof(cacheService));
             _updateService = updateService ?? throw new ArgumentNullException(nameof(updateService));
             _onNavigateRequest = onNavigateRequest ?? throw new ArgumentNullException(nameof(onNavigateRequest));
+            _scheduleService = scheduleService ?? new ScheduleService();
 
             _marshalControl = new Control();
             _ = _marshalControl.Handle;
@@ -137,10 +147,12 @@ namespace WinThumbsPreloader.Services
             _updateTimer = new System.Windows.Forms.Timer();
             _autoBackupTimer = new System.Windows.Forms.Timer();
             _autoRestoreTimer = new System.Windows.Forms.Timer();
+            _scheduleStatusTimer = new System.Windows.Forms.Timer { Interval = 1000 };
 
             _updateTimer.Tick += UpdateTimer_Tick;
             _autoBackupTimer.Tick += AutoBackupTimer_Tick;
             _autoRestoreTimer.Tick += AutoRestoreTimer_Tick;
+            _scheduleStatusTimer.Tick += ScheduleStatusTimer_Tick;
 
             _cacheService.SettingsChanged += OnCacheSettingsChanged;
             _cacheService.CacheResetDetected += OnServiceCacheResetDetected;
@@ -152,6 +164,7 @@ namespace WinThumbsPreloader.Services
             _updateTimer.Start();
             _autoBackupTimer.Start();
             _autoRestoreTimer.Start();
+            _scheduleStatusTimer.Start();
         }
 
         public void InvokeOnUiThread(Action action)
@@ -376,6 +389,56 @@ namespace WinThumbsPreloader.Services
             }
         }
 
+        private async void ScheduleStatusTimer_Tick(object? sender, EventArgs e)
+        {
+            if (_disposed || _scheduleTickBusy)
+                return;
+
+            bool hasSubscribers = PreloadStatusUpdated != null;
+            _scheduleTickBusy = true;
+            _scheduleStatusTimer.Stop();
+            try
+            {
+                ScheduleExecutionStatus? status = await Task.Run<ScheduleExecutionStatus?>(() =>
+                {
+                    var activeRuns = PreloadProgressTracker.ReadActiveRuns();
+                    if (!hasSubscribers && activeRuns.Count == 0 && !_wasPreloadingActive)
+                        return null;
+
+                    return _scheduleService.GetExecutionStatus();
+                });
+
+                if (_disposed || status == null)
+                    return;
+
+                _wasPreloadingActive = status.IsPreloadingActive;
+                string signature = BuildScheduleStatusSignature(status);
+                if (!string.Equals(signature, _lastScheduleStatusSignature, StringComparison.Ordinal))
+                {
+                    _lastScheduleStatusSignature = signature;
+                    PreloadStatusUpdated?.Invoke(this, status);
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLine("Schedule status telemetry tick error: " + ex.Message, LoggingFrequency.DebugLogging);
+            }
+            finally
+            {
+                _scheduleTickBusy = false;
+                if (!_disposed)
+                    _scheduleStatusTimer.Start();
+            }
+        }
+
+        private static string BuildScheduleStatusSignature(ScheduleExecutionStatus status)
+        {
+            string runsPart = string.Join(";", status.ActiveRuns.Select(r =>
+                $"{r.ProcessId}:{r.State}:{r.Percent}:{r.ProcessedItems}/{r.DiscoveredItems}:{r.ExtractedCount}:{r.CachedHits}:{r.CurrentFile}:{r.ActivePath}:{r.ScanCompleted}:{r.UpdatedAtUtc}"));
+
+            return $"{status.IsPreloadingActive}|{status.IsTaskRunningInScheduler}|{status.TaskStateText}|{runsPart}|{status.LastCompletedRun?.FinishedAtUtc}|{status.LastCompletedRun?.State}";
+        }
+
         private void OnStartWithWindowsClick(object? sender, EventArgs e)
         {
             _cacheService.SetStartWithWindows(!Settings.Default.StartWithWindows);
@@ -559,6 +622,14 @@ namespace WinThumbsPreloader.Services
                 _autoRestoreTimer.Stop();
                 _autoRestoreTimer.Tick -= AutoRestoreTimer_Tick;
                 _autoRestoreTimer.Dispose();
+            }
+            catch { }
+
+            try
+            {
+                _scheduleStatusTimer.Stop();
+                _scheduleStatusTimer.Tick -= ScheduleStatusTimer_Tick;
+                _scheduleStatusTimer.Dispose();
             }
             catch { }
 

@@ -264,7 +264,11 @@ namespace WinThumbsPreloader
 
                 if (OutputTextBox.Text.Length == 0)
                 {
-                    if (task.LastTaskResult != 0x41303)
+                    if (task.State == TaskState.Running)
+                    {
+                        OutputTextBox.Text = "Task is currently running...";
+                    }
+                    else if (task.LastTaskResult != 0x41303)
                     {
                         OutputTextBox.Text = $"Last run time: {lastRunTime}";
                     }
@@ -689,7 +693,7 @@ namespace WinThumbsPreloader
         private string ConstructArguments()
         {
             WriteLine("Constructing arguments", LoggingFrequency.DebugLogging);
-            string arguments = "-r -s ";
+            string arguments = "-r -s -scheduled ";
 
             if (MultithreadedCheckBox.Checked)
             {

@@ -9,6 +9,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
+using System.Threading;
 using WinThumbsPreloader.Properties;
 using static WinThumbsPreloader.Logger;
 using TaskSchedulerTask = Microsoft.Win32.TaskScheduler.Task;
@@ -45,6 +46,7 @@ namespace WinThumbsPreloader.Services
         public bool TwentyFourHourMode { get; init; }
         public bool DetailedTimeMode { get; init; }
         public IReadOnlyList<ScheduleDriveInfo> AvailableDrives { get; init; } = Array.Empty<ScheduleDriveInfo>();
+        public ScheduleExecutionStatus ExecutionStatus { get; init; } = new();
     }
 
     public sealed class ScheduleSaveRequest
@@ -74,6 +76,16 @@ namespace WinThumbsPreloader.Services
         public const string TaskName = ScheduleForm.TaskName;
         private const string DefaultTaskDescription = "Runs WinThumbsPreloader based on user's schedule";
         private const int SW_MAXIMIZE = 3;
+        private readonly string? _statusDirectoryOverride;
+
+        public ScheduleService() : this(null)
+        {
+        }
+
+        internal ScheduleService(string? statusDirectoryOverride)
+        {
+            _statusDirectoryOverride = statusDirectoryOverride;
+        }
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
@@ -111,6 +123,7 @@ namespace WinThumbsPreloader.Services
             string lastRunTimeText = "The task has not been scheduled yet.";
             string nextRunTimeText = string.Empty;
             string statusMessage = statusOverride ?? string.Empty;
+            bool isTaskRunningInScheduler = false;
 
             try
             {
@@ -120,6 +133,7 @@ namespace WinThumbsPreloader.Services
                 {
                     taskExists = true;
                     enabled = task.Enabled;
+                    isTaskRunningInScheduler = task.State == TaskState.Running;
                     onIdle = task.Definition.Triggers.Any(t => t.TriggerType == TaskTriggerType.Idle);
 
                     string arguments = (task.Definition.Actions.FirstOrDefault() as ExecAction)?.Arguments ?? string.Empty;
@@ -144,7 +158,9 @@ namespace WinThumbsPreloader.Services
                         minute = timeTrigger.StartBoundary.Minute;
                     }
 
-                    if (task.LastTaskResult != 0x41303)
+                    if (isTaskRunningInScheduler || task.LastTaskResult == 0x41301)
+                        lastRunTimeText = "Task is currently running...";
+                    else if (task.LastTaskResult != 0x41303)
                         lastRunTimeText = $"Last run time: {task.LastRunTime.ToString("g", CultureInfo.InvariantCulture)}";
                     else if (!enabled)
                         lastRunTimeText = "The task has not been enabled yet.";
@@ -172,6 +188,11 @@ namespace WinThumbsPreloader.Services
                     statusMessage = "Failed to query Windows Task Scheduler: " + ex.Message;
             }
 
+            ScheduleExecutionStatus executionStatus = BuildExecutionStatus(
+                taskExists,
+                enabled,
+                isTaskRunningInScheduler);
+
             return new ScheduleState
             {
                 TaskExists = taskExists,
@@ -191,8 +212,197 @@ namespace WinThumbsPreloader.Services
                 DriveSortChoice = driveSortChoice,
                 TwentyFourHourMode = twentyFourHourMode,
                 DetailedTimeMode = detailedTimeMode,
-                AvailableDrives = availableDrives
+                AvailableDrives = availableDrives,
+                ExecutionStatus = executionStatus
             };
+        }
+
+        public ScheduleExecutionStatus GetExecutionStatus()
+        {
+            bool taskExists = false;
+            bool enabled = false;
+            bool isTaskRunningInScheduler = false;
+
+            try
+            {
+                using var ts = new TaskService();
+                TaskSchedulerTask? task = ts.GetTask(TaskName);
+                if (task != null)
+                {
+                    taskExists = true;
+                    enabled = task.Enabled;
+                    isTaskRunningInScheduler = task.State == TaskState.Running;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLine("ScheduleService.GetExecutionStatus error: " + ex.Message, LoggingFrequency.DebugLogging);
+            }
+
+            return BuildExecutionStatus(taskExists, enabled, isTaskRunningInScheduler);
+        }
+
+        internal ScheduleExecutionStatus BuildExecutionStatus(
+            bool taskExists,
+            bool enabled,
+            bool isTaskRunningInScheduler,
+            Func<int, long, bool>? isProcessAliveOverride = null)
+        {
+            IReadOnlyList<PreloadRunSnapshot> rawActive = PreloadProgressTracker.ReadActiveRuns(
+                _statusDirectoryOverride,
+                isProcessAliveOverride);
+
+            var projectedRuns = new List<PreloadRunSnapshot>(rawActive.Count);
+            foreach (PreloadRunSnapshot run in rawActive)
+            {
+                if (isTaskRunningInScheduler && run.IsSilent && !run.IsScheduled)
+                {
+                    projectedRuns.Add(PreloadProgressTracker.WithScheduledFlag(run, true));
+                }
+                else
+                {
+                    projectedRuns.Add(run);
+                }
+            }
+
+            PreloadRunSnapshot? lastCompleted = PreloadProgressTracker.ReadLastCompletedRun(_statusDirectoryOverride);
+
+            string taskStateText = isTaskRunningInScheduler
+                ? "Running"
+                : !taskExists
+                    ? "Not Scheduled"
+                    : enabled
+                        ? "Ready"
+                        : "Disabled";
+
+            return new ScheduleExecutionStatus
+            {
+                IsTaskRunningInScheduler = isTaskRunningInScheduler,
+                IsPreloadingActive = isTaskRunningInScheduler || projectedRuns.Count > 0,
+                TaskStateText = taskStateText,
+                ActiveRuns = projectedRuns,
+                LastCompletedRun = lastCompleted
+            };
+        }
+
+        public ScheduleActionResult RunTaskNow()
+        {
+            WriteLine("Starting scheduled task manually via ScheduleService", LoggingFrequency.GUILogging);
+            try
+            {
+                using var ts = new TaskService();
+                TaskSchedulerTask? task = ts.GetTask(TaskName);
+                if (task == null)
+                {
+                    return new ScheduleActionResult
+                    {
+                        Ok = false,
+                        Message = "Scheduled task does not exist yet. Save a task first.",
+                        State = GetState("Task not found.")
+                    };
+                }
+
+                if (!task.Enabled)
+                {
+                    return new ScheduleActionResult
+                    {
+                        Ok = false,
+                        Message = "Enable the scheduled task before running it.",
+                        State = GetState()
+                    };
+                }
+
+                if (task.State == TaskState.Running)
+                {
+                    return new ScheduleActionResult
+                    {
+                        Ok = false,
+                        Message = "Scheduled task is already running.",
+                        State = GetState()
+                    };
+                }
+
+                task.Run();
+                return new ScheduleActionResult
+                {
+                    Ok = true,
+                    Message = "Scheduled task started.",
+                    State = GetState("Scheduled task started.")
+                };
+            }
+            catch (Exception ex)
+            {
+                WriteLine("Failed to run scheduled task: " + ex.Message, LoggingFrequency.GUILogging);
+                return new ScheduleActionResult
+                {
+                    Ok = false,
+                    Message = "Failed to start scheduled task. Try restarting as admin if access is denied.",
+                    State = GetState()
+                };
+            }
+        }
+
+        public ScheduleActionResult StopRunningTask()
+        {
+            WriteLine("Stopping active preload via ScheduleService", LoggingFrequency.GUILogging);
+            try
+            {
+                IReadOnlyList<PreloadRunSnapshot> activeRuns = PreloadProgressTracker.ReadActiveRuns(_statusDirectoryOverride);
+                bool anySignaled = false;
+                var signaledPids = new HashSet<int>();
+
+                foreach (PreloadRunSnapshot run in activeRuns)
+                {
+                    if (run.ProcessId > 0 && PreloadProgressTracker.SignalCancel(run.ProcessId))
+                    {
+                        anySignaled = true;
+                        signaledPids.Add(run.ProcessId);
+                    }
+                }
+
+                if (signaledPids.Count > 0)
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 1000)
+                    {
+                        var remaining = PreloadProgressTracker.ReadActiveRuns(_statusDirectoryOverride);
+                        if (!remaining.Any(r => signaledPids.Contains(r.ProcessId)))
+                            break;
+
+                        Thread.Sleep(100);
+                    }
+                }
+
+                bool stoppedViaScheduler = false;
+                using var ts = new TaskService();
+                TaskSchedulerTask? task = ts.GetTask(TaskName);
+                if (task != null && task.State == TaskState.Running)
+                {
+                    task.Stop();
+                    stoppedViaScheduler = true;
+                }
+
+                string msg = anySignaled || stoppedViaScheduler
+                    ? "Stop signal sent to active preload."
+                    : "No active preload is currently running.";
+
+                return new ScheduleActionResult
+                {
+                    Ok = anySignaled || stoppedViaScheduler,
+                    Message = msg,
+                    State = GetState(msg)
+                };
+            }
+            catch (Exception ex)
+            {
+                WriteLine("Failed to stop scheduled task: " + ex.Message, LoggingFrequency.GUILogging);
+                return new ScheduleActionResult
+                {
+                    Ok = false,
+                    Message = "Failed to stop scheduled task. Try restarting as admin if access is denied.",
+                    State = GetState()
+                };
+            }
         }
 
         public ScheduleActionResult SetTaskEnabled(bool enabled)
@@ -592,7 +802,7 @@ namespace WinThumbsPreloader.Services
 
         internal static string? ConstructArguments(bool multithreaded, int threads, string[]? drives, string[]? customPaths)
         {
-            string arguments = "-r -s ";
+            string arguments = "-r -s -scheduled ";
             if (multithreaded)
             {
                 arguments += threads > 0 ? $"-m:{Math.Clamp(threads, 1, 256)} " : "-m ";

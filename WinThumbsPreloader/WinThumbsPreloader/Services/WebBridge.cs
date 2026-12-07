@@ -548,6 +548,18 @@ namespace WinThumbsPreloader.Services
                     return await Task.Run(() => _scheduleService.OpenWindowsTaskScheduler(), cancellationToken)
                         .ConfigureAwait(false);
 
+                case "schedule.getProgress":
+                    return await Task.Run(() => _scheduleService.GetExecutionStatus(), cancellationToken)
+                        .ConfigureAwait(false);
+
+                case "schedule.runNow":
+                    return await Task.Run(() => _scheduleService.RunTaskNow(), cancellationToken)
+                        .ConfigureAwait(false);
+
+                case "schedule.stopRunning":
+                    return await Task.Run(() => _scheduleService.StopRunningTask(), cancellationToken)
+                        .ConfigureAwait(false);
+
                 // ---- Codecs ----
                 case "codecs.getState":
                     return await Task.Run(() => _codecsService.GetState(), cancellationToken).ConfigureAwait(false);
