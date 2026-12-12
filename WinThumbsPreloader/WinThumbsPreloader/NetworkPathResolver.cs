@@ -188,6 +188,9 @@ namespace WinThumbsPreloader
             return false;
         }
 
+        internal static bool IsSafeUniversalNameBufferSize(int bufferSize) =>
+            bufferSize > 0 && bufferSize <= 65536;
+
         private static bool TryWNetGetUniversalName(string localPath, out string? universalName)
         {
             universalName = null;
@@ -201,7 +204,11 @@ namespace WinThumbsPreloader
 
                 if (result == ERROR_MORE_DATA)
                 {
+                    if (!IsSafeUniversalNameBufferSize(bufferSize))
+                        return false;
+
                     Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
                     buffer = Marshal.AllocHGlobal(bufferSize);
                     result = WNetGetUniversalNameW(localPath, UNIVERSAL_NAME_INFO_LEVEL, buffer, ref bufferSize);
                 }
@@ -223,7 +230,10 @@ namespace WinThumbsPreloader
             finally
             {
                 if (buffer != IntPtr.Zero)
+                {
                     Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                }
             }
 
             return false;

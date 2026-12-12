@@ -404,5 +404,104 @@ namespace WinThumbsPreloader.Tests
             Assert.Equal(2, pass2Hits);
             Assert.Equal(0, pass2Extracted);
         }
+
+        [Fact]
+        public async Task ThumbnailsPreloader_WaitAfterPreloading_ZeroDelay_ExitsImmediatelyOnRequestCancel()
+        {
+            bool origWaitAfter = Properties.Settings.Default.WaitAfterPreloading;
+            int origWaitTime = Properties.Settings.Default.WaitTimeAfterPreloading;
+            bool origFormOpen = Program.formOpen;
+            Program.formOpen = true;
+            Properties.Settings.Default.WaitAfterPreloading = true;
+            Properties.Settings.Default.WaitTimeAfterPreloading = 0;
+
+            try
+            {
+                var preloader = new ThumbnailsPreloader(
+                    _tempDir,
+                    includeNestedDirectories: false,
+                    silentMode: false,
+                    multiThreaded: false,
+                    threadCount: 1);
+
+                Task waitTask = preloader.WaitAfterPreloadingDelayAsync(simulateDialogOpenForTesting: true);
+                await Task.Delay(50);
+                Assert.False(waitTask.IsCompleted);
+
+                preloader.RequestCancel();
+                await waitTask.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(ThumbnailsPreloader.ThumbnailsPreloaderState.Canceled, preloader.state);
+            }
+            finally
+            {
+                Properties.Settings.Default.WaitAfterPreloading = origWaitAfter;
+                Properties.Settings.Default.WaitTimeAfterPreloading = origWaitTime;
+                Program.formOpen = origFormOpen;
+            }
+        }
+
+        [Fact]
+        public async Task ThumbnailsPreloader_StartPreloaderAsync_SilentEmptyDirAndPostRunCancel_CompletesCleanly()
+        {
+            bool origFormOpen = Program.formOpen;
+            int baselineActive = Interlocked.CompareExchange(ref Program.activeInstances, 0, 0);
+            Program.formOpen = true;
+            Interlocked.Increment(ref Program.activeInstances);
+
+            try
+            {
+                var preloader = new ThumbnailsPreloader(
+                    _tempDir,
+                    includeNestedDirectories: false,
+                    silentMode: true,
+                    multiThreaded: false,
+                    threadCount: 1);
+
+                await preloader.StartPreloaderAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(baselineActive, Interlocked.CompareExchange(ref Program.activeInstances, 0, 0));
+
+                // Post-completion RequestCancel must not double-decrement or throw ObjectDisposedException
+                preloader.RequestCancel();
+                Assert.Equal(baselineActive, Interlocked.CompareExchange(ref Program.activeInstances, 0, 0));
+            }
+            finally
+            {
+                Interlocked.Exchange(ref Program.activeInstances, baselineActive);
+                Program.formOpen = origFormOpen;
+            }
+        }
+
+        [Fact]
+        public async Task ThumbnailsPreloader_CacheCheckTimer_FiresWithoutWinFormsPump()
+        {
+            bool origFormOpen = Program.formOpen;
+            Program.formOpen = true;
+            var preloader = new ThumbnailsPreloader(
+                _tempDir,
+                includeNestedDirectories: false,
+                silentMode: true,
+                multiThreaded: false,
+                threadCount: 1);
+
+            try
+            {
+                preloader.InitializeCacheCheckTimer(intervalMs: 40);
+                preloader.StartCacheCheckTimer(dueTimeMs: 40, periodMs: 40);
+
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (preloader.CacheCheckTickCountForTesting == 0 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(25);
+                }
+
+                Assert.True(preloader.CacheCheckTickCountForTesting > 0, "Threading cacheCheckTimer should fire off-UI-thread without a WinForms pump.");
+                preloader.StopAndDisposeCacheCheckTimer();
+            }
+            finally
+            {
+                preloader.StopAndDisposeCacheCheckTimer();
+                Program.formOpen = origFormOpen;
+            }
+        }
     }
 }

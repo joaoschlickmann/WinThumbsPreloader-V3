@@ -119,5 +119,15 @@ namespace WinThumbsPreloader.Tests
             // Assert
             Assert.NotNull(mappedDrives);
         }
+
+        [Fact]
+        public void IsSafeUniversalNameBufferSize_EnforcesBounds()
+        {
+            Assert.True(NetworkPathResolver.IsSafeUniversalNameBufferSize(1024));
+            Assert.True(NetworkPathResolver.IsSafeUniversalNameBufferSize(65536));
+            Assert.False(NetworkPathResolver.IsSafeUniversalNameBufferSize(0));
+            Assert.False(NetworkPathResolver.IsSafeUniversalNameBufferSize(-1));
+            Assert.False(NetworkPathResolver.IsSafeUniversalNameBufferSize(65537));
+        }
     }
 }

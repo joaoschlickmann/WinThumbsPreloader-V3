@@ -634,5 +634,90 @@ namespace WinThumbsPreloader.Tests
                 try { store.CheckpointTruncate(); } catch { }
             }
         }
+
+        [Fact]
+        public void CacheService_GetSnapshot_RepeatedIdlePolls_NeverWriteTempProbeFiles()
+        {
+            string backupDir = Path.Combine(_tempDir, "IdleNoTempBackup");
+            Directory.CreateDirectory(backupDir);
+
+            string originalBackupPath = Settings.Default.BackupCacheFolderPath;
+            var svc = new CacheService();
+
+            try
+            {
+                var setRes = svc.SetBackupFolder(backupDir, confirmAdminWarning: true);
+                Assert.True(setRes.Ok);
+
+                // Warm status cache once (if needed)
+                _ = svc.GetSnapshot();
+
+                int createdTempProbes = 0;
+                using var watcher = new FileSystemWatcher(backupDir, ".WinThumbsPreloader_WriteTest_*.tmp")
+                {
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime,
+                    EnableRaisingEvents = true
+                };
+                watcher.Created += (_, _) => Interlocked.Increment(ref createdTempProbes);
+
+                for (int i = 0; i < 10; i++)
+                {
+                    CacheSnapshot snap = svc.GetSnapshot();
+                    Assert.Equal(14, snap.Buckets.Count);
+                }
+
+                Assert.Equal(0, Volatile.Read(ref createdTempProbes));
+            }
+            finally
+            {
+                Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Settings.Default.Save();
+                CacheForm.NotifyBackupPathChanged();
+            }
+        }
+
+        [Fact]
+        public void CacheService_FormatByteSizeInvariant_HandlesNullCacheSizeFormatSetting()
+        {
+            string? originalFormat = Settings.Default.CacheSizeFormat;
+            try
+            {
+                Settings.Default.CacheSizeFormat = null;
+                string formatted = CacheService.FormatByteSizeInvariant(2048, null);
+                Assert.False(string.IsNullOrWhiteSpace(formatted));
+            }
+            finally
+            {
+                Settings.Default.CacheSizeFormat = originalFormat;
+                Settings.Default.Save();
+            }
+        }
+
+        [Fact]
+        public void PreloadService_SaveAndDeletePreset_PropagateFailureOnUnsafeJunctionTarget()
+        {
+            string realTargetDir = Path.Combine(_tempDir, "PresetRealTarget");
+            string junctionDir = Path.Combine(_tempDir, "PresetJunctionTarget");
+            Directory.CreateDirectory(realTargetDir);
+            string realPresetPath = Path.Combine(realTargetDir, "presets.json");
+            File.WriteAllText(realPresetPath, """[{"Name":"Existing","Paths":[]}]""");
+            CreateNtfsJunction(junctionDir, realTargetDir);
+
+            string blockedPath = Path.Combine(junctionDir, "presets.json");
+            var svc = new PreloadService();
+
+            PreloadPresetsResult saveRes = svc.SavePreset(new BulkPreloaderForm.BulkPreset
+            {
+                Name = "ShouldFail",
+                Paths = [_tempDir]
+            }, blockedPath);
+
+            Assert.False(saveRes.Ok);
+            Assert.Contains("reparse", saveRes.Message, StringComparison.OrdinalIgnoreCase);
+
+            PreloadPresetsResult deleteRes = svc.DeletePreset("Existing", blockedPath);
+            Assert.False(deleteRes.Ok);
+            Assert.Contains("reparse", deleteRes.Message, StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

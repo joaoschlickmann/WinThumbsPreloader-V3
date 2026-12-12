@@ -203,4 +203,27 @@ describe('OrphanCleanupPanel in CacheView', () => {
     expect(screen.getAllByText(/canceled/i).length).toBeGreaterThanOrEqual(1);
     cancelSpy.mockRestore();
   });
+
+  it('shows error toast instead of success toast when cache.setVolumePinned returns ok: false', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Cache$/i }));
+    await user.click(await screen.findByRole('button', { name: /Analyze Orphans/i }));
+
+    const pinButtons = await screen.findAllByRole('button', { name: /Pin .* as protected/i });
+    const pinButton = pinButtons[0];
+    const currentStatus = await bridge.cache.getOrphanStatus();
+    const pinSpy = vi.spyOn(bridge.cache, 'setVolumePinned').mockResolvedValueOnce({
+      ok: false,
+      status: currentStatus,
+    });
+
+    await user.click(pinButton);
+    expect(pinSpy).toHaveBeenCalledTimes(1);
+    const errorMessages = await screen.findAllByText(/Failed to pin volume as always protected\./i);
+    expect(errorMessages.length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Volume pinned as always protected\./i)).not.toBeInTheDocument();
+    pinSpy.mockRestore();
+  });
 });

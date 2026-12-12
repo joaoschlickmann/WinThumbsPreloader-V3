@@ -1114,13 +1114,34 @@ namespace WinThumbsPreloader
             catch { }
         }
 
+        internal static string? ReadProcessCommandLineFromUnicodeStringBuffer(IntPtr buffer, int bufferSize)
+        {
+            int ptrOffset = IntPtr.Size == 8 ? 8 : 4;
+            int minHeaderSize = IntPtr.Size == 8 ? 16 : 8;
+            if (buffer == IntPtr.Zero || bufferSize < minHeaderSize)
+                return null;
+
+            ushort lengthBytes = (ushort)Marshal.ReadInt16(buffer, 0);
+            IntPtr strPtr = Marshal.ReadIntPtr(buffer, ptrOffset);
+            if (strPtr == IntPtr.Zero || lengthBytes == 0 || (lengthBytes & 1) != 0 || lengthBytes > bufferSize)
+                return null;
+
+            long baseAddr = buffer.ToInt64();
+            long strAddr = strPtr.ToInt64();
+            if (strAddr < baseAddr || strAddr - baseAddr > bufferSize - lengthBytes)
+                return null;
+
+            return Marshal.PtrToStringUni(strPtr, lengthBytes / 2);
+        }
+
         private static string? TryGetProcessCommandLine(Process process)
         {
             const int ProcessCommandLineInformation = 60;
             int bufferSize = 4096;
-            IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+            IntPtr buffer = IntPtr.Zero;
             try
             {
+                buffer = Marshal.AllocHGlobal(bufferSize);
                 int status = NtQueryInformationProcess(
                     process.Handle,
                     ProcessCommandLineInformation,
@@ -1131,6 +1152,7 @@ namespace WinThumbsPreloader
                 if (status != 0 && needed > bufferSize && needed <= 65536)
                 {
                     Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
                     bufferSize = needed;
                     buffer = Marshal.AllocHGlobal(bufferSize);
                     status = NtQueryInformationProcess(
@@ -1144,12 +1166,7 @@ namespace WinThumbsPreloader
                 if (status != 0)
                     return null;
 
-                ushort lengthBytes = (ushort)Marshal.ReadInt16(buffer, 0);
-                IntPtr strPtr = Marshal.ReadIntPtr(buffer, IntPtr.Size == 8 ? 8 : 4);
-                if (strPtr == IntPtr.Zero || lengthBytes == 0)
-                    return null;
-
-                return Marshal.PtrToStringUni(strPtr, lengthBytes / 2);
+                return ReadProcessCommandLineFromUnicodeStringBuffer(buffer, bufferSize);
             }
             catch
             {
@@ -1157,7 +1174,11 @@ namespace WinThumbsPreloader
             }
             finally
             {
-                Marshal.FreeHGlobal(buffer);
+                if (buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                }
             }
         }
 

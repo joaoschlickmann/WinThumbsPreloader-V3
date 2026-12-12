@@ -16,6 +16,7 @@ namespace WinThumbsPreloader
         public bool reopenSettings;
         public bool reopenOptimizer;
         public bool reopenCodecs;
+        public bool openBulkPreloader;
         public bool applyOptimizations;
         public bool hasExplicitOptimizationProfile;
         public int optimizationProfileMask;
@@ -47,7 +48,7 @@ namespace WinThumbsPreloader
             !catalogDrives &&
             !cleanOrphans &&
             !unknownFlagProvided &&
-            (startMinimized || badOrNoArguments || paths == null || paths.Count == 0);
+            (startMinimized || openBulkPreloader || badOrNoArguments || paths == null || paths.Count == 0);
 
         public Options(string[] arguments)
         {
@@ -101,6 +102,11 @@ namespace WinThumbsPreloader
                 else if (arg.Equals("-reopencodecs", StringComparison.OrdinalIgnoreCase))
                 {
                     reopenCodecs = true;
+                    break;
+                }
+                else if (arg.Equals("-b", StringComparison.OrdinalIgnoreCase))
+                {
+                    openBulkPreloader = true;
                     break;
                 }
                 else if (arg.Equals("-apply-codecs", StringComparison.OrdinalIgnoreCase))
@@ -355,7 +361,7 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            if (paths.Count == 0 && !catalogDrives && !cleanOrphans)
+            if (paths.Count == 0 && !catalogDrives && !cleanOrphans && !openBulkPreloader)
                 badOrNoArguments = true;
         }
 

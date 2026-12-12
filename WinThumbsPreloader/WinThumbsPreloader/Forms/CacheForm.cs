@@ -513,7 +513,7 @@ namespace WinThumbsPreloader
             }
         }
 
-        private static bool _autoRestoreFailedUntilCacheGrows = false;
+        private static volatile bool _autoRestoreFailedUntilCacheGrows = false;
         internal static bool AutoRestoreFailedUntilCacheGrows
         {
             get => _autoRestoreFailedUntilCacheGrows;
@@ -589,6 +589,7 @@ namespace WinThumbsPreloader
 
         public static void NotifyBackupPathChanged()
         {
+            InvalidateBackupFolderStatusCache();
             BackupPathChanged?.Invoke(null, EventArgs.Empty);
             NotifyBackupInfoChanged();
         }
@@ -652,10 +653,12 @@ namespace WinThumbsPreloader
         internal static string FormatByteSize(long bytes, string sizeFormat = null)
         {
             string individualFormat = string.IsNullOrWhiteSpace(sizeFormat)
-                ? Properties.Settings.Default.CacheSizeFormat
+                ? (Properties.Settings.Default.CacheSizeFormat ?? "MB")
                 : sizeFormat;
+            if (string.IsNullOrWhiteSpace(individualFormat))
+                individualFormat = "MB";
             // Choose the format based on the size if format is set to "auto"
-            if (individualFormat == "Auto")
+            if (string.Equals(individualFormat, "Auto", StringComparison.OrdinalIgnoreCase))
             {
                 if (bytes < 1024 * 1024) // Less than 1 MB
                 {
@@ -728,7 +731,23 @@ namespace WinThumbsPreloader
             }
         }
 
+        private static readonly object _backupStatusCacheSync = new();
+        private static readonly Dictionary<(string NormalizedPath, bool IsRunningAsAdmin, bool DirectoryExists), BackupFolderStatusInfo> _backupFolderStatusCache = new();
+        private static (string BaseDirectory, bool IsRunningAsAdmin, string Path)? _cachedRecommendedBackupPath;
+
+        internal static void InvalidateBackupFolderStatusCache()
+        {
+            lock (_backupStatusCacheSync)
+            {
+                _backupFolderStatusCache.Clear();
+                _cachedRecommendedBackupPath = null;
+            }
+        }
+
         public static BackupFolderStatusInfo GetBackupFolderStatusInfo(string selectedPath)
+            => GetBackupFolderStatusInfo(selectedPath, bypassCache: false);
+
+        public static BackupFolderStatusInfo GetBackupFolderStatusInfo(string selectedPath, bool bypassCache)
         {
             bool runningAsAdmin = IsRunningAsAdministrator();
 
@@ -760,7 +779,7 @@ namespace WinThumbsPreloader
                 };
             }
 
-            if (IsSameOrUnder(normalizedPath, explorerPath))
+            if (IsSameOrUnder(normalizedPath, explorerPath) || IsSameOrUnder(normalizedPath, EffectiveExplorerPath))
             {
                 return new BackupFolderStatusInfo
                 {
@@ -783,93 +802,107 @@ namespace WinThumbsPreloader
                 };
             }
 
+            bool exists = Directory.Exists(normalizedPath);
+            var cacheKey = (NormalizedPath: normalizedPath.ToUpperInvariant(), IsRunningAsAdmin: runningAsAdmin, DirectoryExists: exists);
+            if (!bypassCache)
+            {
+                lock (_backupStatusCacheSync)
+                {
+                    if (_backupFolderStatusCache.TryGetValue(cacheKey, out BackupFolderStatusInfo cached))
+                        return cached;
+                }
+            }
+
             bool restricted = IsRestrictedPath(normalizedPath);
+            BackupFolderStatusInfo evaluated;
 
             try
             {
-                if (Directory.Exists(normalizedPath))
+                if (exists)
                 {
-                    if (CanWriteToExistingDirectory(normalizedPath, out string writeMessage))
+                    if (CanWriteToExistingDirectory(normalizedPath, out _))
                     {
-                        if (runningAsAdmin && restricted)
-                        {
-                            return new BackupFolderStatusInfo
+                        evaluated = runningAsAdmin && restricted
+                            ? new BackupFolderStatusInfo
                             {
                                 Status = BackupFolderStatus.WritableAdmin,
                                 Message = "Status: Writable (admin).",
                                 NormalizedPath = normalizedPath,
                                 IsRunningAsAdmin = runningAsAdmin
+                            }
+                            : new BackupFolderStatusInfo
+                            {
+                                Status = BackupFolderStatus.Writable,
+                                Message = "Status: Writable.",
+                                NormalizedPath = normalizedPath,
+                                IsRunningAsAdmin = runningAsAdmin
+                            };
+                    }
+                    else
+                    {
+                        evaluated = new BackupFolderStatusInfo
+                        {
+                            Status = BackupFolderStatus.NotWritable,
+                            Message = "Status: Not writable.",
+                            NormalizedPath = normalizedPath,
+                            IsRunningAsAdmin = runningAsAdmin
+                        };
+                    }
+                }
+                else
+                {
+                    string parent = FindExistingParentDirectory(normalizedPath);
+
+                    if (string.IsNullOrWhiteSpace(parent) ||
+                        PathSecurity.HasReparsePointOrJunctionInPath(parent, rejectAnyLeafOrParentReparsePoint: false) ||
+                        PathSecurity.IsReparsePoint(parent))
+                    {
+                        evaluated = new BackupFolderStatusInfo
+                        {
+                            Status = BackupFolderStatus.InvalidPath,
+                            Message = "Status: Invalid path.",
+                            NormalizedPath = normalizedPath,
+                            IsRunningAsAdmin = runningAsAdmin
+                        };
+                    }
+                    else
+                    {
+                        bool parentRestricted = IsRestrictedPath(parent);
+
+                        if (CanWriteToExistingDirectory(parent, out _))
+                        {
+                            evaluated = runningAsAdmin && (restricted || parentRestricted)
+                                ? new BackupFolderStatusInfo
+                                {
+                                    Status = BackupFolderStatus.WillBeCreatedAdmin,
+                                    Message = "Status: Folder will be created (admin).",
+                                    NormalizedPath = normalizedPath,
+                                    IsRunningAsAdmin = runningAsAdmin
+                                }
+                                : new BackupFolderStatusInfo
+                                {
+                                    Status = BackupFolderStatus.WillBeCreated,
+                                    Message = "Status: Folder will be created.",
+                                    NormalizedPath = normalizedPath,
+                                    IsRunningAsAdmin = runningAsAdmin
+                                };
+                        }
+                        else
+                        {
+                            evaluated = new BackupFolderStatusInfo
+                            {
+                                Status = BackupFolderStatus.NotWritable,
+                                Message = "Status: Not writable.",
+                                NormalizedPath = normalizedPath,
+                                IsRunningAsAdmin = runningAsAdmin
                             };
                         }
-
-                        return new BackupFolderStatusInfo
-                        {
-                            Status = BackupFolderStatus.Writable,
-                            Message = "Status: Writable.",
-                            NormalizedPath = normalizedPath,
-                            IsRunningAsAdmin = runningAsAdmin
-                        };
                     }
-
-                    return new BackupFolderStatusInfo
-                    {
-                        Status = BackupFolderStatus.NotWritable,
-                        Message = "Status: Not writable.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin
-                    };
                 }
-
-                string parent = FindExistingParentDirectory(normalizedPath);
-
-                if (string.IsNullOrWhiteSpace(parent) ||
-                    PathSecurity.HasReparsePointOrJunctionInPath(parent, rejectAnyLeafOrParentReparsePoint: false) ||
-                    PathSecurity.IsReparsePoint(parent))
-                {
-                    return new BackupFolderStatusInfo
-                    {
-                        Status = BackupFolderStatus.InvalidPath,
-                        Message = "Status: Invalid path.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin
-                    };
-                }
-
-                bool parentRestricted = IsRestrictedPath(parent);
-
-                if (CanWriteToExistingDirectory(parent, out string parentWriteMessage))
-                {
-                    if (runningAsAdmin && (restricted || parentRestricted))
-                    {
-                        return new BackupFolderStatusInfo
-                        {
-                            Status = BackupFolderStatus.WillBeCreatedAdmin,
-                            Message = "Status: Folder will be created (admin).",
-                            NormalizedPath = normalizedPath,
-                            IsRunningAsAdmin = runningAsAdmin
-                        };
-                    }
-
-                    return new BackupFolderStatusInfo
-                    {
-                        Status = BackupFolderStatus.WillBeCreated,
-                        Message = "Status: Folder will be created.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin
-                    };
-                }
-
-                return new BackupFolderStatusInfo
-                {
-                    Status = BackupFolderStatus.NotWritable,
-                    Message = "Status: Not writable.",
-                    NormalizedPath = normalizedPath,
-                    IsRunningAsAdmin = runningAsAdmin
-                };
             }
             catch
             {
-                return new BackupFolderStatusInfo
+                evaluated = new BackupFolderStatusInfo
                 {
                     Status = BackupFolderStatus.NotWritable,
                     Message = "Status: Not writable.",
@@ -877,6 +910,12 @@ namespace WinThumbsPreloader
                     IsRunningAsAdmin = runningAsAdmin
                 };
             }
+
+            lock (_backupStatusCacheSync)
+            {
+                _backupFolderStatusCache[cacheKey] = evaluated;
+            }
+            return evaluated;
         }
 
         private static string FindExistingParentDirectory(string path)
@@ -1062,16 +1101,29 @@ namespace WinThumbsPreloader
 
         public static string GetRecommendedDefaultBackupPath()
         {
-            string baseDirectory =
-                AppDomain.CurrentDomain.BaseDirectory;
+            string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+            bool isAdmin = IsRunningAsAdministrator();
 
-            if (!IsRestrictedPath(baseDirectory) &&
-                CanWriteToExistingDirectory(baseDirectory, out _))
+            lock (_backupStatusCacheSync)
             {
-                return PortableBackupPath;
+                if (_cachedRecommendedBackupPath is { } cached &&
+                    string.Equals(cached.BaseDirectory, baseDirectory, StringComparison.OrdinalIgnoreCase) &&
+                    cached.IsRunningAsAdmin == isAdmin)
+                {
+                    return cached.Path;
+                }
             }
 
-            return LocalAppDataBackupPath;
+            string resolved = (!IsRestrictedPath(baseDirectory) && CanWriteToExistingDirectory(baseDirectory, out _))
+                ? PortableBackupPath
+                : LocalAppDataBackupPath;
+
+            lock (_backupStatusCacheSync)
+            {
+                _cachedRecommendedBackupPath = (baseDirectory, isAdmin, resolved);
+            }
+
+            return resolved;
         }
 
         public static bool TrySetBackupFolderPath(string selectedPath, IWin32Window owner, out string message)
@@ -1124,7 +1176,7 @@ namespace WinThumbsPreloader
         {
             message = string.Empty;
             requiresAdminConfirmation = false;
-            statusInfo = GetBackupFolderStatusInfo(selectedPath);
+            statusInfo = GetBackupFolderStatusInfo(selectedPath, bypassCache: true);
 
             string normalizedPath;
 
@@ -1187,8 +1239,11 @@ namespace WinThumbsPreloader
                 return false;
             }
 
-            Settings.Default.BackupCacheFolderPath = statusInfo.NormalizedPath;
-            Settings.Default.Save();
+            lock (Services.CacheService.SettingsSync)
+            {
+                Settings.Default.BackupCacheFolderPath = statusInfo.NormalizedPath;
+                Settings.Default.Save();
+            }
 
             NotifyBackupPathChanged();
 
@@ -1512,7 +1567,52 @@ namespace WinThumbsPreloader
             return BackupCacheSizeNullable() ?? 0;
         }
 
-        private static bool resetLogged = false;
+        internal static Dictionary<string, long> GetExplorerBucketSizesSinglePass(out long totalBytes)
+        {
+            var sizesByStream = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            totalBytes = 0;
+
+            string targetDir = EffectiveExplorerPath;
+            if (string.IsNullOrWhiteSpace(targetDir) || !Directory.Exists(targetDir))
+                return sizesByStream;
+
+            try
+            {
+                var entries = new System.IO.Enumeration.FileSystemEnumerable<(string Name, long Length)>(
+                    targetDir,
+                    static (ref System.IO.Enumeration.FileSystemEntry entry) =>
+                        (entry.FileName.ToString(), entry.Length),
+                    DbSizeEnumerationOptions)
+                {
+                    ShouldIncludePredicate = static (ref System.IO.Enumeration.FileSystemEntry entry) =>
+                        !entry.IsDirectory &&
+                        (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                        IsThumbCacheDbFileName(entry.FileName)
+                };
+
+                foreach (var (name, len) in entries)
+                {
+                    totalBytes += len;
+                    const string prefix = "thumbcache_";
+                    const string suffix = ".db";
+                    if (name.Length > prefix.Length + suffix.Length &&
+                        name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                        name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string bucket = name.Substring(prefix.Length, name.Length - prefix.Length - suffix.Length);
+                        sizesByStream[bucket] = len;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLine("Failed to enumerate explorer cache buckets: " + ex.Message, LoggingFrequency.DebugLogging);
+            }
+
+            return sizesByStream;
+        }
+
+        private static volatile bool resetLogged = false;
 
         public static bool CompareThumbsCacheSize()
         {
@@ -2097,6 +2197,7 @@ namespace WinThumbsPreloader
                     }
                     catch (Exception ex)
                     {
+                        InvalidateBackupFolderStatusCache();
                         WriteLine("Backup exception: " + ex.Message, LoggingFrequency.GUILogging);
 
                         if (!swapCommitted &&
@@ -2964,236 +3065,20 @@ namespace WinThumbsPreloader
             });
         }
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+        private static bool IsExplorerRunningInSession(int sessionId) =>
+            WinThumbsPreloader.Services.ExplorerShellController.IsExplorerRunningInSession(sessionId);
 
-        private const string TempRestartExplorerTaskName = "WinThumbsPreloader_RestartExplorer_Temp";
+        private static Task CloseExplorerAsync() =>
+            WinThumbsPreloader.Services.ExplorerShellController.CloseExplorerAsync();
 
-        private static bool IsProcessInSession(Process process, int sessionId)
-        {
-            try
-            {
-                return process.SessionId == sessionId;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+        private static Task RestartExplorerAsync() =>
+            WinThumbsPreloader.Services.ExplorerShellController.RestartExplorerAsync();
 
-        private static bool IsExplorerRunningInSession(int sessionId)
-        {
-            Process[] existing = Process.GetProcessesByName("explorer");
-            try
-            {
-                foreach (Process p in existing)
-                {
-                    if (IsProcessInSession(p, sessionId))
-                        return true;
-                }
-                return false;
-            }
-            finally
-            {
-                foreach (Process p in existing)
-                    p.Dispose();
-            }
-        }
+        internal static Task CloseExplorerForMaintenanceAsync() =>
+            WinThumbsPreloader.Services.ExplorerShellController.CloseExplorerAsync();
 
-        private static async Task CloseExplorerAsync()
-        {
-            bool anyClosed = false;
-            int currentSessionId = Process.GetCurrentProcess().SessionId;
-
-            await Task.Run(() =>
-            {
-                var processes = Process.GetProcessesByName("explorer");
-                try
-                {
-                    var sessionExplorers = processes.Where(p => IsProcessInSession(p, currentSessionId)).ToArray();
-                    if (sessionExplorers.Length > 0)
-                    {
-                        WriteLine("Closing Explorer...", LoggingFrequency.GUILogging);
-                    }
-
-                    foreach (var process in sessionExplorers)
-                    {
-                        try
-                        {
-                            // Exit code 1 prevents winlogon.exe from treating the termination as an unexpected crash (Event ID 1002)
-                            // and immediately respawning explorer.exe mid-restore via userinit.exe.
-                            if (!TerminateProcess(process.Handle, 1))
-                            {
-                                process.Kill();
-                            }
-                            anyClosed = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            WriteLine("Failed to kill explorer: " + ex.Message, LoggingFrequency.GUILogging);
-                        }
-                    }
-
-                    foreach (var process in sessionExplorers)
-                    {
-                        try
-                        {
-                            process.WaitForExit(5000);
-                        }
-                        catch { }
-                    }
-                }
-                finally
-                {
-                    foreach (var process in processes)
-                    {
-                        process.Dispose();
-                    }
-                }
-
-                // Also stop any COM surrogate dllhost.exe instances in the current session hosting thumbcache.dll
-                var dllHosts = Process.GetProcessesByName("dllhost");
-                try
-                {
-                    foreach (var dllHost in dllHosts)
-                    {
-                        if (!IsProcessInSession(dllHost, currentSessionId))
-                            continue;
-
-                        try
-                        {
-                            bool hasThumbCache = false;
-                            foreach (ProcessModule module in dllHost.Modules)
-                            {
-                                if (string.Equals(module.ModuleName, "thumbcache.dll", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    hasThumbCache = true;
-                                    break;
-                                }
-                            }
-
-                            if (hasThumbCache)
-                            {
-                                dllHost.Kill();
-                                dllHost.WaitForExit(2000);
-                                anyClosed = true;
-                            }
-                        }
-                        catch { }
-                    }
-                }
-                finally
-                {
-                    foreach (var dllHost in dllHosts)
-                    {
-                        dllHost.Dispose();
-                    }
-                }
-            });
-
-            if (anyClosed)
-            {
-                // Allow OS to clean up COM shell components
-                await Task.Delay(300);
-            }
-        }
-
-        private static bool TryLaunchExplorerUnelevatedViaTaskScheduler(string explorerExe, int currentSessionId)
-        {
-            string tempTaskName = $"{TempRestartExplorerTaskName}_{Guid.NewGuid():N}";
-            try
-            {
-                using var ts = new Microsoft.Win32.TaskScheduler.TaskService();
-                try
-                {
-                    var td = ts.NewTask();
-                    td.RegistrationInfo.Description = "Temporary non-elevated Explorer restart helper";
-                    td.Principal.LogonType = Microsoft.Win32.TaskScheduler.TaskLogonType.InteractiveToken;
-                    td.Principal.RunLevel = Microsoft.Win32.TaskScheduler.TaskRunLevel.LUA;
-                    td.Settings.AllowDemandStart = true;
-                    td.Settings.DisallowStartIfOnBatteries = false;
-                    td.Settings.StopIfGoingOnBatteries = false;
-                    td.Settings.ExecutionTimeLimit = TimeSpan.FromMinutes(1);
-                    td.Actions.Add(new Microsoft.Win32.TaskScheduler.ExecAction(explorerExe, null, null));
-
-                    var registered = ts.RootFolder.RegisterTaskDefinition(tempTaskName, td);
-                    registered.Run();
-
-                    for (int i = 0; i < 20; i++)
-                    {
-                        if (IsExplorerRunningInSession(currentSessionId))
-                            return true;
-                        Thread.Sleep(100);
-                    }
-
-                    return IsExplorerRunningInSession(currentSessionId);
-                }
-                finally
-                {
-                    try { ts.RootFolder.DeleteTask(tempTaskName, exceptionOnNotExists: false); } catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteLine("Unelevated Explorer restart task failed: " + ex.Message, LoggingFrequency.DebugLogging);
-                return false;
-            }
-        }
-
-        private static async Task RestartExplorerAsync()
-        {
-            try
-            {
-                int currentSessionId = Process.GetCurrentProcess().SessionId;
-                bool explorerRunning = IsExplorerRunningInSession(currentSessionId);
-
-                if (!explorerRunning)
-                {
-                    string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                    string explorerExe = string.IsNullOrWhiteSpace(windowsDir)
-                        ? string.Empty
-                        : Path.Combine(windowsDir, "explorer.exe");
-
-                    if (string.IsNullOrWhiteSpace(explorerExe) ||
-                        !File.Exists(explorerExe) ||
-                        PathSecurity.HasReparsePointOrJunctionInPath(explorerExe))
-                    {
-                        WriteLine("Refusing Explorer restart: invalid or unsafe explorer.exe path.", LoggingFrequency.GUILogging);
-                        return;
-                    }
-
-                    WriteLine("Restarting Explorer...", LoggingFrequency.GUILogging);
-
-                    await Task.Run(() =>
-                    {
-                        if (Program.IsRunningAsAdministrator() &&
-                            TryLaunchExplorerUnelevatedViaTaskScheduler(explorerExe, currentSessionId))
-                        {
-                            return;
-                        }
-
-                        if (!IsExplorerRunningInSession(currentSessionId))
-                        {
-                            Process.Start(new ProcessStartInfo { FileName = explorerExe, UseShellExecute = true });
-                        }
-                    });
-                }
-                else
-                {
-                    WriteLine("Explorer already running, restarting cancelled.", LoggingFrequency.GUILogging);
-                }
-            }
-            catch (Exception e)
-            {
-                WriteLine("Failed to restart explorer: " + e.Message, LoggingFrequency.GUILogging);
-            }
-        }
-
-        internal static Task CloseExplorerForMaintenanceAsync() => CloseExplorerAsync();
-
-        internal static Task RestartExplorerAfterMaintenanceAsync() => RestartExplorerAsync();
+        internal static Task RestartExplorerAfterMaintenanceAsync() =>
+            WinThumbsPreloader.Services.ExplorerShellController.RestartExplorerAsync();
 
         private void AutoBackupCheckBox_CheckedChanged(object sender, EventArgs e)
         {

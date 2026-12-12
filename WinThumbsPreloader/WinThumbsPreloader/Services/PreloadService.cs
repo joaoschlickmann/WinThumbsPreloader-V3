@@ -311,7 +311,16 @@ namespace WinThumbsPreloader.Services
                 });
             }
 
-            SavePresetsToDisk(presets, presetsFilePathOverride);
+            if (!TrySavePresetsToDisk(presets, out string saveError, presetsFilePathOverride))
+            {
+                return new PreloadPresetsResult
+                {
+                    Ok = false,
+                    Message = saveError,
+                    SavedPresets = LoadPresetsFromDisk(presetsFilePathOverride)
+                };
+            }
+
             return new PreloadPresetsResult
             {
                 Ok = true,
@@ -323,6 +332,16 @@ namespace WinThumbsPreloader.Services
         public PreloadPresetsResult DeletePreset(string name, string? presetsFilePathOverride = null)
         {
             string targetName = (name ?? string.Empty).Trim();
+            if (!ValidatePresetsTargetPath(presetsFilePathOverride, out string _, out string pathError))
+            {
+                return new PreloadPresetsResult
+                {
+                    Ok = false,
+                    Message = pathError,
+                    SavedPresets = new List<BulkPreloaderForm.BulkPreset>()
+                };
+            }
+
             List<BulkPreloaderForm.BulkPreset> presets = LoadPresetsFromDisk(presetsFilePathOverride);
 
             if (string.IsNullOrWhiteSpace(targetName))
@@ -336,9 +355,14 @@ namespace WinThumbsPreloader.Services
             }
 
             int removed = presets.RemoveAll(p => string.Equals(p.Name, targetName, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
+            if (removed > 0 && !TrySavePresetsToDisk(presets, out string saveError, presetsFilePathOverride))
             {
-                SavePresetsToDisk(presets, presetsFilePathOverride);
+                return new PreloadPresetsResult
+                {
+                    Ok = false,
+                    Message = saveError,
+                    SavedPresets = LoadPresetsFromDisk(presetsFilePathOverride)
+                };
             }
 
             return new PreloadPresetsResult
@@ -497,30 +521,88 @@ namespace WinThumbsPreloader.Services
 
         public static void SavePresetsToDisk(List<BulkPreloaderForm.BulkPreset> presets, string? filePathOverride = null)
         {
+            TrySavePresetsToDisk(presets, out _, filePathOverride);
+        }
+
+        public static bool TrySavePresetsToDisk(
+            List<BulkPreloaderForm.BulkPreset> presets,
+            out string errorMessage,
+            string? filePathOverride = null)
+        {
+            errorMessage = string.Empty;
+            string? tempPath = null;
+
             try
             {
-                string filePath = string.IsNullOrWhiteSpace(filePathOverride) ? DefaultPresetsFilePath : filePathOverride;
+                if (!ValidatePresetsTargetPath(filePathOverride, out string filePath, out string pathError))
+                {
+                    errorMessage = pathError;
+                    WriteLine("Failed to save Bulk Preloader presets: " + pathError, LoggingFrequency.GUILogging);
+                    return false;
+                }
+
+                string json = JsonSerializer.Serialize(
+                    presets ?? new List<BulkPreloaderForm.BulkPreset>(),
+                    new JsonSerializerOptions { WriteIndented = true });
+
+                tempPath = filePath + ".tmp." + Guid.NewGuid().ToString("N");
+                PathSecurity.EnsureSafeFileForWrite(tempPath);
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, filePath, overwrite: true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = "Failed to save Bulk Preloader presets: " + ex.Message;
+                WriteLine(errorMessage, LoggingFrequency.GUILogging);
+                return false;
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tempPath))
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath) && !PathSecurity.IsReparsePoint(tempPath))
+                            File.Delete(tempPath);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static bool ValidatePresetsTargetPath(string? filePathOverride, out string filePath, out string errorMessage)
+        {
+            filePath = string.IsNullOrWhiteSpace(filePathOverride) ? DefaultPresetsFilePath : filePathOverride;
+            errorMessage = string.Empty;
+
+            try
+            {
                 string? dir = Path.GetDirectoryName(filePath);
                 if (!string.IsNullOrWhiteSpace(dir))
                 {
                     if (PathSecurity.HasReparsePointOrJunctionInPath(dir, rejectAnyLeafOrParentReparsePoint: false) ||
                         PathSecurity.IsReparsePoint(dir))
                     {
-                        throw new IOException("Presets directory cannot be or traverse a reparse point.");
+                        errorMessage = "Presets directory cannot be or traverse a reparse point.";
+                        return false;
                     }
 
                     DirectoryInfo dirInfo = Directory.CreateDirectory(dir);
                     if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                        throw new IOException("Presets directory cannot be a reparse point.");
+                    {
+                        errorMessage = "Presets directory cannot be a reparse point.";
+                        return false;
+                    }
                 }
 
                 PathSecurity.EnsureSafeFileForWrite(filePath);
-                string json = JsonSerializer.Serialize(presets ?? new List<BulkPreloaderForm.BulkPreset>(), new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(filePath, json);
+                return true;
             }
             catch (Exception ex)
             {
-                WriteLine("Failed to save Bulk Preloader presets: " + ex.Message, LoggingFrequency.GUILogging);
+                errorMessage = ex.Message;
+                return false;
             }
         }
     }

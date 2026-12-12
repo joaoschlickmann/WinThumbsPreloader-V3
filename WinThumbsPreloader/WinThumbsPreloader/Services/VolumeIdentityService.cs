@@ -1256,12 +1256,16 @@ namespace WinThumbsPreloader.Services
                     if (enumRc == ERROR_MORE_DATA && sizeNeeded > bufferSize && sizeNeeded <= 262144)
                     {
                         Marshal.FreeHGlobal(buffer);
+                        buffer = IntPtr.Zero;
                         bufferSize = sizeNeeded;
                         buffer = Marshal.AllocHGlobal((int)bufferSize);
                         continue;
                     }
 
                     if (enumRc != 0)
+                        break;
+
+                    if (!IsWNetEnumerationRangeSafe(count, structSize, bufferSize))
                         break;
 
                     for (uint i = 0; i < count; i++)
@@ -1284,11 +1288,22 @@ namespace WinThumbsPreloader.Services
             finally
             {
                 if (buffer != IntPtr.Zero)
+                {
                     Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                }
                 WNetCloseEnum(hEnum);
             }
 
             return results;
+        }
+
+        internal static bool IsWNetEnumerationRangeSafe(uint count, int structSize, uint bufferSize)
+        {
+            if (structSize <= 0 || bufferSize == 0)
+                return false;
+
+            return (ulong)count * (uint)structSize <= bufferSize;
         }
 
         private static int SafeIsNetDrive(char driveLetter)

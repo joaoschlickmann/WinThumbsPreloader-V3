@@ -640,5 +640,90 @@ namespace WinThumbsPreloader.Tests
             ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
             Assert.Contains(hUsbOrphan, after.ActiveEntries.Select(e => e.Hash));
         }
+
+        [Fact]
+        public async Task StartAnalyzeJobAndSetVolumePinned_PinAndUnpin_UpdatesLastAnalysisVolumesImmediately()
+        {
+            const ulong hAlive = 0x7001UL;
+            WriteSyntheticThumbCache(_cacheDir, (hAlive, 128, 1));
+
+            string volId = @"vol:\\?\VOLUME{70010001-1111-2222-3333-444444444444}\";
+            var usbVol = new VolumeDescriptor
+            {
+                VolumeId = volId,
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"H:\",
+                DriveLetter = "H:"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { usbVol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hAlive, VolumeId = volId, RelativePath = @"Pics\ok.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(usbVol);
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"H:\Pics\ok.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+
+            var analyzeDone = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.StatusChanged += status =>
+            {
+                if (status.State is "completed" or "failed" or "canceled")
+                    analyzeDone.TrySetResult(status);
+            };
+
+            Assert.True(svc.StartAnalyzeJob());
+            OrphanJobStatus completed = await analyzeDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("completed", completed.State);
+
+            Assert.True(svc.SetVolumePinned(volId, true));
+            OrphanJobStatus pinnedStatus = svc.GetCurrentStatus();
+            var pinnedVol = Assert.Single(pinnedStatus.LastAnalysis!.Volumes, v => v.VolumeId == volId);
+            Assert.True(pinnedVol.IsPinned);
+            Assert.Equal("Pinned (Always Protected)", pinnedVol.ProtectionReason);
+
+            Assert.True(svc.SetVolumePinned(volId, false));
+            OrphanJobStatus unpinnedStatus = svc.GetCurrentStatus();
+            var unpinnedVol = Assert.Single(unpinnedStatus.LastAnalysis!.Volumes, v => v.VolumeId == volId);
+            Assert.False(unpinnedVol.IsPinned);
+            Assert.Null(unpinnedVol.ProtectionReason);
+        }
+
+        [Fact]
+        public async Task StatusChanged_WhenSubscriberThrows_DoesNotWedgeActiveJobOrBlockNextRun()
+        {
+            WriteSyntheticThumbCache(_cacheDir, (0x7002UL, 128, 1));
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var svc = CreateService(store, new FakeVolumeProvider(), new FakeFileMetadataProbe());
+
+            var firstDone = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.StatusChanged += _ => throw new InvalidOperationException("Simulated subscriber crash");
+            svc.StatusChanged += status =>
+            {
+                if (status.State is "completed" or "failed")
+                    firstDone.TrySetResult(status);
+            };
+
+            Assert.True(svc.StartAnalyzeJob());
+            OrphanJobStatus status1 = await firstDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("completed", status1.State);
+
+            // Second job must start cleanly without _activeJobCts stuck
+            var secondDone = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.StatusChanged += status =>
+            {
+                if (status.State is "completed" or "failed")
+                    secondDone.TrySetResult(status);
+            };
+            Assert.True(svc.StartAnalyzeJob());
+            OrphanJobStatus status2 = await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("completed", status2.State);
+        }
     }
 }

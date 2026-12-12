@@ -191,7 +191,7 @@ namespace WinThumbsPreloader
 
                     StartMinimized();
                 }
-                else if (options.badOrNoArguments || options.paths == null || options.paths.Count == 0)
+                else if (options.openBulkPreloader || options.badOrNoArguments || options.paths == null || options.paths.Count == 0)
                 {
                     WriteLine("Starting GUI", LoggingFrequency.AllLogging);
 
@@ -319,6 +319,7 @@ namespace WinThumbsPreloader
                     SingleInstanceActivationKind.ReopenSettings => "settings",
                     SingleInstanceActivationKind.ReopenOptimizer => "optimizer",
                     SingleInstanceActivationKind.ReopenCodecs => "codecs",
+                    SingleInstanceActivationKind.OpenBulkPreloader => "preload",
                     _ => null
                 };
                 ShowMainShell(targetView);
@@ -391,6 +392,17 @@ namespace WinThumbsPreloader
                 if (!codecsAlreadyOpen && visibleDesktopForm != null && !visibleDesktopForm.IsDisposed)
                 {
                     visibleDesktopForm.OpenSecondaryFormCentered(new CodecsForm());
+                }
+            }
+            else if (kind == SingleInstanceActivationKind.OpenBulkPreloader)
+            {
+                bool bulkAlreadyOpen = Application.OpenForms
+                    .Cast<Form>()
+                    .Any(f => f is BulkPreloaderForm && !f.IsDisposed && f.Visible);
+
+                if (!bulkAlreadyOpen && visibleDesktopForm != null && !visibleDesktopForm.IsDisposed)
+                {
+                    visibleDesktopForm.OpenSecondaryFormCentered(new BulkPreloaderForm());
                 }
             }
         }
@@ -571,6 +583,11 @@ namespace WinThumbsPreloader
             {
                 AppOptions.reopenCodecs = false;
                 return "codecs";
+            }
+            if (AppOptions.openBulkPreloader)
+            {
+                AppOptions.openBulkPreloader = false;
+                return "preload";
             }
 
             return "preload";

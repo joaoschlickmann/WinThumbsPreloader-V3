@@ -389,5 +389,47 @@ namespace WinThumbsPreloader.Tests
         [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool FreeLibrary(IntPtr hModule);
+
+        [Fact]
+        public void ReadProcessCommandLineFromUnicodeStringBuffer_ValidatesPointerAndLengthBounds()
+        {
+            const int bufferSize = 128;
+            IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                int ptrFieldOffset = IntPtr.Size == 8 ? 8 : 4;
+                int strOffset = IntPtr.Size == 8 ? 16 : 8;
+                const string sample = "app.exe --test";
+                byte[] sampleBytes = Encoding.Unicode.GetBytes(sample);
+
+                // 1. Valid in-bounds string
+                Marshal.WriteInt16(buffer, 0, (short)sampleBytes.Length);
+                Marshal.WriteIntPtr(buffer, ptrFieldOffset, IntPtr.Add(buffer, strOffset));
+                Marshal.Copy(sampleBytes, 0, IntPtr.Add(buffer, strOffset), sampleBytes.Length);
+                Assert.Equal(sample, CodecManager.ReadProcessCommandLineFromUnicodeStringBuffer(buffer, bufferSize));
+
+                // 2. Pointer outside allocated buffer -> null
+                Marshal.WriteIntPtr(buffer, ptrFieldOffset, IntPtr.Add(buffer, bufferSize + 16));
+                Assert.Null(CodecManager.ReadProcessCommandLineFromUnicodeStringBuffer(buffer, bufferSize));
+
+                // 3. Pointer inside buffer, but declared length overflows past end -> null
+                Marshal.WriteInt16(buffer, 0, 64);
+                Marshal.WriteIntPtr(buffer, ptrFieldOffset, IntPtr.Add(buffer, bufferSize - 16));
+                Assert.Null(CodecManager.ReadProcessCommandLineFromUnicodeStringBuffer(buffer, bufferSize));
+
+                // 4. Odd lengthBytes -> null
+                Marshal.WriteInt16(buffer, 0, 5);
+                Marshal.WriteIntPtr(buffer, ptrFieldOffset, IntPtr.Add(buffer, strOffset));
+                Assert.Null(CodecManager.ReadProcessCommandLineFromUnicodeStringBuffer(buffer, bufferSize));
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                }
+            }
+        }
     }
 }

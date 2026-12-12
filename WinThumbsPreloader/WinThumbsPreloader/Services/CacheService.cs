@@ -138,31 +138,55 @@ namespace WinThumbsPreloader.Services
 
         public CacheSnapshot GetSnapshot()
         {
-            long explorerBytes = CacheForm.ExplorerCacheSize();
+            Dictionary<string, long> bucketSizes = CacheForm.GetExplorerBucketSizesSinglePass(out long explorerBytes);
             long? backupBytesNullable = CacheForm.BackupCacheSizeNullable();
+
             bool resetRecognized;
+            bool startWithWindows;
+            bool autoBackup;
+            bool autoRestore;
+            bool alertOnReset;
+            bool autoBackupAfterPreload;
+            string backupRestoreClearSafety;
+            string explorerCacheDeletionMethod;
+            string explorerCloseFrequency;
+            string sizeFormat;
+            int cacheUpdateIntervalMs;
+            int autoBackupIntervalMs;
+            int autoRestoreIntervalMs;
+            string backupPath;
+
             lock (SettingsSync)
             {
                 resetRecognized = Settings.Default.ResetRecognized;
+                startWithWindows = Settings.Default.StartWithWindows;
+                autoBackup = Settings.Default.AutoBackupThumbs;
+                autoRestore = Settings.Default.AutoRestoreThumbs;
+                alertOnReset = Settings.Default.ThumbsResetAlert;
+                autoBackupAfterPreload = Settings.Default.AutoBackupAfterPreload;
+                backupRestoreClearSafety = Settings.Default.BackupRestoreClearSafety ?? "Allow Partial Copy";
+                explorerCacheDeletionMethod = Settings.Default.ExplorerCacheDeletionMethod ?? "Manual Deletion";
+                explorerCloseFrequency = Settings.Default.ExplorerCloseFrequency ?? "On Every File";
+                sizeFormat = string.IsNullOrWhiteSpace(Settings.Default.CacheSizeFormat)
+                    ? "MB"
+                    : Settings.Default.CacheSizeFormat;
+                cacheUpdateIntervalMs = Settings.Default.CacheUpdateInterval > 0 ? Settings.Default.CacheUpdateInterval : 250;
+                autoBackupIntervalMs = Settings.Default.AutoBackupInterval > 0 ? Settings.Default.AutoBackupInterval : 5000;
+                autoRestoreIntervalMs = Settings.Default.AutoRestoreInterval > 0 ? Settings.Default.AutoRestoreInterval : 5000;
+                backupPath = CacheForm.TryGetBackupPath(out string configuredPath)
+                    ? configuredPath
+                    : string.Empty;
             }
-
-            string backupPath = CacheForm.TryGetBackupPath(out string configuredPath)
-                ? configuredPath
-                : string.Empty;
 
             var statusInfo = CacheForm.GetBackupFolderStatusInfo(backupPath);
             DateTimeOffset? lastBackup = string.IsNullOrWhiteSpace(backupPath)
                 ? null
                 : CacheForm.GetLastBackupDateTimeForFolder(backupPath);
 
-            string sizeFormat = string.IsNullOrWhiteSpace(Settings.Default.CacheSizeFormat)
-                ? "MB"
-                : Settings.Default.CacheSizeFormat;
-
             var buckets = new List<CacheBucketInfo>(CacheForm.ThumbCacheStreamNames.Length);
             foreach (string streamName in CacheForm.ThumbCacheStreamNames)
             {
-                long dbSize = CacheForm.GetExplorerDbFileSizeByName(streamName);
+                long dbSize = bucketSizes.GetValueOrDefault(streamName);
                 buckets.Add(new CacheBucketInfo
                 {
                     Size = streamName,
@@ -194,18 +218,18 @@ namespace WinThumbsPreloader.Services
                 ResetRecognized = resetRecognized,
                 BackupLargerThanExplorer = backupBytesNullable.HasValue && backupBytesNullable.Value > explorerBytes,
                 LockHeld = CacheMaintenanceLock.IsHeldByThisProcess,
-                StartWithWindows = Settings.Default.StartWithWindows,
-                AutoBackup = Settings.Default.AutoBackupThumbs,
-                AutoRestore = Settings.Default.AutoRestoreThumbs,
-                AlertOnReset = Settings.Default.ThumbsResetAlert,
-                AutoBackupAfterPreload = Settings.Default.AutoBackupAfterPreload,
-                BackupRestoreClearSafety = Settings.Default.BackupRestoreClearSafety ?? "Allow Partial Copy",
-                ExplorerCacheDeletionMethod = Settings.Default.ExplorerCacheDeletionMethod ?? "Manual Deletion",
-                ExplorerCloseFrequency = Settings.Default.ExplorerCloseFrequency ?? "On Every File",
+                StartWithWindows = startWithWindows,
+                AutoBackup = autoBackup,
+                AutoRestore = autoRestore,
+                AlertOnReset = alertOnReset,
+                AutoBackupAfterPreload = autoBackupAfterPreload,
+                BackupRestoreClearSafety = backupRestoreClearSafety,
+                ExplorerCacheDeletionMethod = explorerCacheDeletionMethod,
+                ExplorerCloseFrequency = explorerCloseFrequency,
                 CacheSizeFormat = sizeFormat,
-                CacheUpdateIntervalMs = Settings.Default.CacheUpdateInterval > 0 ? Settings.Default.CacheUpdateInterval : 250,
-                AutoBackupIntervalMs = Settings.Default.AutoBackupInterval > 0 ? Settings.Default.AutoBackupInterval : 5000,
-                AutoRestoreIntervalMs = Settings.Default.AutoRestoreInterval > 0 ? Settings.Default.AutoRestoreInterval : 5000,
+                CacheUpdateIntervalMs = cacheUpdateIntervalMs,
+                AutoBackupIntervalMs = autoBackupIntervalMs,
+                AutoRestoreIntervalMs = autoRestoreIntervalMs,
                 Buckets = buckets
             };
         }
@@ -325,8 +349,12 @@ namespace WinThumbsPreloader.Services
 
         public SetBackupFolderResult SetBackupFolder(string? path, bool confirmAdminWarning = false)
         {
-            string oldBackupPath = Settings.Default.BackupCacheFolderPath ?? string.Empty;
             string trimmed = path?.Trim() ?? string.Empty;
+            string oldBackupPath;
+            lock (SettingsSync)
+            {
+                oldBackupPath = Settings.Default.BackupCacheFolderPath ?? string.Empty;
+            }
 
             bool backupPathChanged = !string.Equals(
                 NormalizeForComparison(oldBackupPath),
@@ -335,16 +363,20 @@ namespace WinThumbsPreloader.Services
 
             if (string.IsNullOrWhiteSpace(trimmed))
             {
-                Settings.Default.BackupCacheFolderPath = string.Empty;
                 bool disabledAuto = false;
-                if (backupPathChanged && (Settings.Default.AutoBackupThumbs || Settings.Default.AutoRestoreThumbs))
+                lock (SettingsSync)
                 {
-                    Settings.Default.AutoBackupThumbs = false;
-                    Settings.Default.AutoRestoreThumbs = false;
-                    disabledAuto = true;
+                    Settings.Default.BackupCacheFolderPath = string.Empty;
+                    if (backupPathChanged && (Settings.Default.AutoBackupThumbs || Settings.Default.AutoRestoreThumbs))
+                    {
+                        Settings.Default.AutoBackupThumbs = false;
+                        Settings.Default.AutoRestoreThumbs = false;
+                        disabledAuto = true;
+                    }
+
+                    Settings.Default.Save();
                 }
 
-                Settings.Default.Save();
                 CacheForm.NotifyBackupPathChanged();
                 SettingsChanged?.Invoke(this, EventArgs.Empty);
 
@@ -378,14 +410,19 @@ namespace WinThumbsPreloader.Services
             }
 
             bool disabledAutoToggles = false;
-            if (backupPathChanged && (Settings.Default.AutoBackupThumbs || Settings.Default.AutoRestoreThumbs))
+            lock (SettingsSync)
             {
-                Settings.Default.AutoBackupThumbs = false;
-                Settings.Default.AutoRestoreThumbs = false;
-                Settings.Default.Save();
-                disabledAutoToggles = true;
-                message = "Saved. Auto backup/restore disabled.";
+                if (backupPathChanged && (Settings.Default.AutoBackupThumbs || Settings.Default.AutoRestoreThumbs))
+                {
+                    Settings.Default.AutoBackupThumbs = false;
+                    Settings.Default.AutoRestoreThumbs = false;
+                    Settings.Default.Save();
+                    disabledAutoToggles = true;
+                }
             }
+
+            if (disabledAutoToggles)
+                message = "Saved. Auto backup/restore disabled.";
 
             SettingsChanged?.Invoke(this, EventArgs.Empty);
 
@@ -404,47 +441,52 @@ namespace WinThumbsPreloader.Services
         {
             ArgumentNullException.ThrowIfNull(request);
 
-            if (request.AutoBackupAfterPreload.HasValue)
-                Settings.Default.AutoBackupAfterPreload = request.AutoBackupAfterPreload.Value;
-
-            if (!string.IsNullOrWhiteSpace(request.ExplorerCacheDeletionMethod) &&
-                (request.ExplorerCacheDeletionMethod == "Manual Deletion" || request.ExplorerCacheDeletionMethod == "Disk Cleanup"))
+            bool shouldConfigureDiskCleanup;
+            lock (SettingsSync)
             {
-                Settings.Default.ExplorerCacheDeletionMethod = request.ExplorerCacheDeletionMethod;
+                if (request.AutoBackupAfterPreload.HasValue)
+                    Settings.Default.AutoBackupAfterPreload = request.AutoBackupAfterPreload.Value;
+
+                if (!string.IsNullOrWhiteSpace(request.ExplorerCacheDeletionMethod) &&
+                    (request.ExplorerCacheDeletionMethod == "Manual Deletion" || request.ExplorerCacheDeletionMethod == "Disk Cleanup"))
+                {
+                    Settings.Default.ExplorerCacheDeletionMethod = request.ExplorerCacheDeletionMethod;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.ExplorerCloseFrequency) &&
+                    (request.ExplorerCloseFrequency == "On Every File" || request.ExplorerCloseFrequency == "On Deletion Start"))
+                {
+                    Settings.Default.ExplorerCloseFrequency = request.ExplorerCloseFrequency;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.BackupRestoreClearSafety) &&
+                    (request.BackupRestoreClearSafety == "Allow Partial Copy" || request.BackupRestoreClearSafety == "Require Full Copy"))
+                {
+                    Settings.Default.BackupRestoreClearSafety = request.BackupRestoreClearSafety;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.CacheSizeFormat) &&
+                    (request.CacheSizeFormat == "Auto" || request.CacheSizeFormat == "KB" ||
+                     request.CacheSizeFormat == "MB" || request.CacheSizeFormat == "GB"))
+                {
+                    Settings.Default.CacheSizeFormat = request.CacheSizeFormat;
+                }
+
+                if (request.CacheUpdateIntervalMs.HasValue)
+                    Settings.Default.CacheUpdateInterval = Math.Clamp(request.CacheUpdateIntervalMs.Value, 50, 60000);
+
+                if (request.AutoBackupIntervalMs.HasValue)
+                    Settings.Default.AutoBackupInterval = Math.Clamp(request.AutoBackupIntervalMs.Value, 1000, 3600000);
+
+                if (request.AutoRestoreIntervalMs.HasValue)
+                    Settings.Default.AutoRestoreInterval = Math.Clamp(request.AutoRestoreIntervalMs.Value, 1000, 3600000);
+
+                Settings.Default.Save();
+                shouldConfigureDiskCleanup = string.Equals(Settings.Default.ExplorerCacheDeletionMethod, "Disk Cleanup", StringComparison.OrdinalIgnoreCase);
             }
-
-            if (!string.IsNullOrWhiteSpace(request.ExplorerCloseFrequency) &&
-                (request.ExplorerCloseFrequency == "On Every File" || request.ExplorerCloseFrequency == "On Deletion Start"))
-            {
-                Settings.Default.ExplorerCloseFrequency = request.ExplorerCloseFrequency;
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.BackupRestoreClearSafety) &&
-                (request.BackupRestoreClearSafety == "Allow Partial Copy" || request.BackupRestoreClearSafety == "Require Full Copy"))
-            {
-                Settings.Default.BackupRestoreClearSafety = request.BackupRestoreClearSafety;
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.CacheSizeFormat) &&
-                (request.CacheSizeFormat == "Auto" || request.CacheSizeFormat == "KB" ||
-                 request.CacheSizeFormat == "MB" || request.CacheSizeFormat == "GB"))
-            {
-                Settings.Default.CacheSizeFormat = request.CacheSizeFormat;
-            }
-
-            if (request.CacheUpdateIntervalMs.HasValue)
-                Settings.Default.CacheUpdateInterval = Math.Clamp(request.CacheUpdateIntervalMs.Value, 50, 60000);
-
-            if (request.AutoBackupIntervalMs.HasValue)
-                Settings.Default.AutoBackupInterval = Math.Clamp(request.AutoBackupIntervalMs.Value, 1000, 3600000);
-
-            if (request.AutoRestoreIntervalMs.HasValue)
-                Settings.Default.AutoRestoreInterval = Math.Clamp(request.AutoRestoreIntervalMs.Value, 1000, 3600000);
-
-            Settings.Default.Save();
 
             string message = "Advanced cache settings saved.";
-            if (string.Equals(Settings.Default.ExplorerCacheDeletionMethod, "Disk Cleanup", StringComparison.OrdinalIgnoreCase))
+            if (shouldConfigureDiskCleanup)
             {
                 if (!CacheForm.TryConfigureDiskCleanupSageset(out string diskCleanupErr))
                 {
@@ -465,15 +507,18 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary ResetAdvancedCacheDefaults(string scope = "all")
         {
+            string normalizedScope = (scope ?? "all").Trim().ToLowerInvariant();
+            bool shouldNotifySettings = false;
+
             lock (SettingsSync)
             {
-                string normalizedScope = (scope ?? "all").Trim().ToLowerInvariant();
                 if (normalizedScope is "all" or "general")
                 {
                     Settings.Default.CacheUpdateInterval = 250;
                     Settings.Default.AutoBackupInterval = 5000;
                     Settings.Default.AutoRestoreInterval = 5000;
                     Settings.Default.CacheSizeFormat = "MB";
+                    shouldNotifySettings = true;
                 }
 
                 if (normalizedScope is "all" or "cache")
@@ -482,25 +527,29 @@ namespace WinThumbsPreloader.Services
                     Settings.Default.BackupRestoreClearSafety = "Allow Partial Copy";
                     Settings.Default.ExplorerCacheDeletionMethod = "Manual Deletion";
                     Settings.Default.ExplorerCloseFrequency = "On Every File";
+                    shouldNotifySettings = true;
                 }
 
-                Settings.Default.Save();
+                if (shouldNotifySettings)
+                    Settings.Default.Save();
+            }
+
+            if (shouldNotifySettings)
                 SettingsChanged?.Invoke(this, EventArgs.Empty);
 
-                if (normalizedScope is "all" or "backup")
+            if (normalizedScope is "all" or "backup")
+            {
+                string defaultPath = CacheForm.GetRecommendedDefaultBackupPath();
+                SetBackupFolderResult pathResult = SetBackupFolder(defaultPath, confirmAdminWarning: true);
+                if (!pathResult.Ok)
                 {
-                    string defaultPath = CacheForm.GetRecommendedDefaultBackupPath();
-                    SetBackupFolderResult pathResult = SetBackupFolder(defaultPath, confirmAdminWarning: true);
-                    if (!pathResult.Ok)
+                    return new CacheOperationSummary
                     {
-                        return new CacheOperationSummary
-                        {
-                            Ok = false,
-                            Status = "PartialReset",
-                            Message = $"Advanced defaults partially restored; backup folder reset failed: {pathResult.Message}",
-                            Snapshot = GetSnapshot()
-                        };
-                    }
+                        Ok = false,
+                        Status = "PartialReset",
+                        Message = $"Advanced defaults partially restored; backup folder reset failed: {pathResult.Message}",
+                        Snapshot = GetSnapshot()
+                    };
                 }
             }
 
@@ -518,8 +567,11 @@ namespace WinThumbsPreloader.Services
             bool ok = CacheForm.SetStartup(enabled);
             if (ok)
             {
-                Settings.Default.StartWithWindows = enabled;
-                Settings.Default.Save();
+                lock (SettingsSync)
+                {
+                    Settings.Default.StartWithWindows = enabled;
+                    Settings.Default.Save();
+                }
                 SettingsChanged?.Invoke(this, EventArgs.Empty);
             }
 
@@ -550,16 +602,20 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            if (autoBackup.HasValue)
-                Settings.Default.AutoBackupThumbs = autoBackup.Value;
+            lock (SettingsSync)
+            {
+                if (autoBackup.HasValue)
+                    Settings.Default.AutoBackupThumbs = autoBackup.Value;
 
-            if (autoRestore.HasValue)
-                Settings.Default.AutoRestoreThumbs = autoRestore.Value;
+                if (autoRestore.HasValue)
+                    Settings.Default.AutoRestoreThumbs = autoRestore.Value;
 
-            if (alertOnReset.HasValue)
-                Settings.Default.ThumbsResetAlert = alertOnReset.Value;
+                if (alertOnReset.HasValue)
+                    Settings.Default.ThumbsResetAlert = alertOnReset.Value;
 
-            Settings.Default.Save();
+                Settings.Default.Save();
+            }
+
             SettingsChanged?.Invoke(this, EventArgs.Empty);
 
             return new CacheOperationSummary
@@ -624,7 +680,7 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            var statusInfo = CacheForm.GetBackupFolderStatusInfo(dialog.SelectedPath);
+            var statusInfo = CacheForm.GetBackupFolderStatusInfo(dialog.SelectedPath, bypassCache: true);
             return new CacheFolderPickResult
             {
                 Cancelled = false,
@@ -707,8 +763,11 @@ namespace WinThumbsPreloader.Services
         internal static string FormatByteSizeInvariant(long bytes, string? sizeFormat = null)
         {
             string format = string.IsNullOrWhiteSpace(sizeFormat)
-                ? Properties.Settings.Default.CacheSizeFormat
+                ? (Properties.Settings.Default.CacheSizeFormat ?? "MB")
                 : sizeFormat;
+
+            if (string.IsNullOrWhiteSpace(format))
+                format = "MB";
 
             if (string.Equals(format, "Auto", StringComparison.OrdinalIgnoreCase))
             {

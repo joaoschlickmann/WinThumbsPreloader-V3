@@ -272,15 +272,17 @@ namespace WinThumbsPreloader.Services
             _updateTimer.Stop();
             try
             {
-                CacheSnapshot snapshot = await Task.Run(() =>
+                var snapshotHandlers = SnapshotUpdated;
+                CacheSnapshot? snapshot = await Task.Run(() =>
                 {
                     _cacheService.ReconcileCacheGrowthIfNeeded();
-                    return _cacheService.GetSnapshot();
+                    return snapshotHandlers != null ? _cacheService.GetSnapshot() : null;
                 });
                 if (_disposed)
                     return;
 
-                SnapshotUpdated?.Invoke(this, snapshot);
+                if (snapshot != null)
+                    snapshotHandlers?.Invoke(this, snapshot);
 
                 if (Settings.Default.ThumbsResetAlert &&
                     !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&

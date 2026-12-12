@@ -75,6 +75,11 @@ namespace WinThumbsPreloader
                 Program.AppOptions.reopenCodecs = false;
                 this.OpenSecondaryFormCentered(new CodecsForm());
             }
+            else if (Program.AppOptions.openBulkPreloader)
+            {
+                Program.AppOptions.openBulkPreloader = false;
+                this.OpenSecondaryFormCentered(new BulkPreloaderForm());
+            }
         }
 
         private bool invalidLaunchPathMessageShown;
@@ -417,8 +422,8 @@ namespace WinThumbsPreloader
             }
         }
 
-        private static bool recognizedLogged = false;
-        private static bool cacheResetLogged = false;
+        private static volatile bool recognizedLogged = false;
+        private static volatile bool cacheResetLogged = false;
         private static int _cacheResetCheckInProgress = 0;
 
         public static bool IsCacheResetCheckInProgress =>

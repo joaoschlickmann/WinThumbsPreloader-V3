@@ -218,5 +218,14 @@ namespace WinThumbsPreloader.Tests
                 label: "MyPassport USB",
                 volumeSerialNumber: 0xAABBCCDDu));
         }
+
+        [Fact]
+        public void IsWNetEnumerationRangeSafe_RejectsOverflowOrOutOfBoundsCounts()
+        {
+            Assert.True(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(10u, 48, 16384u));
+            Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(0xFFFFFFFFu, 48, 16384u));
+            Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(400u, 48, 16384u));
+            Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(1u, 0, 16384u));
+        }
     }
 }

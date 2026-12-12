@@ -193,7 +193,7 @@ namespace WinThumbsPreloader.Services
         public long DefaultReclaimableBytes => ConfirmedOrphanBytes + SlackBytes;
     }
 
-    public sealed class OrphanVolumeSummary
+    public sealed record OrphanVolumeSummary
     {
         public string VolumeId { get; init; } = string.Empty;
         public string DisplayName { get; init; } = string.Empty;
@@ -209,7 +209,7 @@ namespace WinThumbsPreloader.Services
         public string? ProtectionReason { get; init; }
     }
 
-    public sealed class OrphanAnalysisReport
+    public sealed record OrphanAnalysisReport
     {
         public bool Valid { get; init; }
         public string FailureReason { get; init; } = string.Empty;
@@ -256,7 +256,7 @@ namespace WinThumbsPreloader.Services
         public IReadOnlyList<LockingProcessInfo> LockingProcessesObserved { get; init; } = Array.Empty<LockingProcessInfo>();
     }
 
-    public sealed class OrphanJobStatus
+    public sealed record OrphanJobStatus
     {
         public string State { get; init; } = "idle"; // idle | analyzing | cleaning | indexing | completed | failed | canceled
         public string? JobKind { get; init; } // analyze | clean | catalog
@@ -400,10 +400,9 @@ namespace WinThumbsPreloader.Services
                 using var probe = new FileStream(
                     lockPath,
                     FileMode.Open,
-                    FileAccess.ReadWrite,
-                    FileShare.None,
-                    bufferSize: 4096,
-                    FileOptions.DeleteOnClose);
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 4096);
                 return false;
             }
             catch (IOException ex) when (IsSharingOrLockViolation(ex))
@@ -594,8 +593,8 @@ namespace WinThumbsPreloader.Services
                 ? GetDefaultStagingParentDirectory()
                 : stagingParentDirectory.Trim();
             _backupFolderOverride = backupFolderOverride;
-            _closeExplorerAsync = closeExplorerAsync ?? CacheForm.CloseExplorerForMaintenanceAsync;
-            _restartExplorerAsync = restartExplorerAsync ?? CacheForm.RestartExplorerAfterMaintenanceAsync;
+            _closeExplorerAsync = closeExplorerAsync ?? ExplorerShellController.CloseExplorerAsync;
+            _restartExplorerAsync = restartExplorerAsync ?? ExplorerShellController.RestartExplorerAsync;
             _syncBackupAsync = syncBackupAsync;
             _markMaintenanceCompletedAction = markMaintenanceCompletedAction ?? CacheService.MarkMaintenanceCompletedStatic;
             _swapFileHookForTesting = swapFileHookForTesting;
@@ -616,21 +615,10 @@ namespace WinThumbsPreloader.Services
 
         public OrphanJobStatus GetCurrentStatus()
         {
+            CatalogStatsSnapshot stats = SafeReadCatalogStats();
             lock (_jobSync)
             {
-                return new OrphanJobStatus
-                {
-                    State = _currentStatus.State,
-                    JobKind = _currentStatus.JobKind,
-                    Percent = _currentStatus.Percent,
-                    Phase = _currentStatus.Phase,
-                    Message = _currentStatus.Message,
-                    Canceling = _currentStatus.Canceling,
-                    CatalogStats = SafeReadCatalogStats(),
-                    LastAnalysis = _currentStatus.LastAnalysis,
-                    LastCleanResult = _currentStatus.LastCleanResult,
-                    LastCatalogResult = _currentStatus.LastCatalogResult
-                };
+                return _currentStatus with { CatalogStats = stats };
             }
         }
 
@@ -651,21 +639,53 @@ namespace WinThumbsPreloader.Services
 
             if (changed)
             {
-                EmitStatusUpdate(s => new OrphanJobStatus
+                CatalogStatsSnapshot stats = SafeReadCatalogStats();
+                EmitStatusUpdate(s => s with
                 {
-                    State = s.State,
-                    JobKind = s.JobKind,
-                    Percent = s.Percent,
-                    Phase = s.Phase,
-                    Message = s.Message,
-                    CatalogStats = SafeReadCatalogStats(),
-                    LastAnalysis = s.LastAnalysis,
-                    LastCleanResult = s.LastCleanResult,
-                    LastCatalogResult = s.LastCatalogResult
+                    CatalogStats = stats,
+                    LastAnalysis = UpdateAnalysisVolumePinState(s.LastAnalysis, volumeId, pinned)
                 });
             }
 
             return changed;
+        }
+
+        private static OrphanAnalysisReport? UpdateAnalysisVolumePinState(
+            OrphanAnalysisReport? analysis,
+            string volumeId,
+            bool pinned)
+        {
+            if (analysis == null || analysis.Volumes.Count == 0)
+                return analysis;
+
+            bool matched = false;
+            var updatedVolumes = new List<OrphanVolumeSummary>(analysis.Volumes.Count);
+            foreach (OrphanVolumeSummary vol in analysis.Volumes)
+            {
+                if (string.Equals(vol.VolumeId, volumeId, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = true;
+                    string? nextReason = pinned
+                        ? "Pinned (Always Protected)"
+                        : (vol.Status == VolumeProbeStatus.Online && !vol.PromotedFailClosed
+                            ? null
+                            : (string.Equals(vol.ProtectionReason, "Pinned (Always Protected)", StringComparison.OrdinalIgnoreCase)
+                                ? "Disconnected / Offline"
+                                : vol.ProtectionReason));
+
+                    updatedVolumes.Add(vol with
+                    {
+                        IsPinned = pinned,
+                        ProtectionReason = nextReason
+                    });
+                }
+                else
+                {
+                    updatedVolumes.Add(vol);
+                }
+            }
+
+            return matched ? analysis with { Volumes = updatedVolumes } : analysis;
         }
 
         public void CancelActiveJob()
@@ -677,25 +697,17 @@ namespace WinThumbsPreloader.Services
                     return;
 
                 _activeJobCts.Cancel();
-                _currentStatus = new OrphanJobStatus
+                _currentStatus = _currentStatus with
                 {
-                    State = _currentStatus.State,
-                    JobKind = _currentStatus.JobKind,
-                    Percent = _currentStatus.Percent,
                     Phase = "Canceling active operation...",
-                    Message = _currentStatus.Message,
-                    Canceling = true,
-                    CatalogStats = _currentStatus.CatalogStats,
-                    LastAnalysis = _currentStatus.LastAnalysis,
-                    LastCleanResult = _currentStatus.LastCleanResult,
-                    LastCatalogResult = _currentStatus.LastCatalogResult
+                    Canceling = true
                 };
                 cancelingSnapshot = _currentStatus;
             }
 
             if (cancelingSnapshot != null)
             {
-                StatusChanged?.Invoke(cancelingSnapshot);
+                SafeEmitStatus(cancelingSnapshot);
             }
         }
 
@@ -713,7 +725,8 @@ namespace WinThumbsPreloader.Services
                         UpdateActiveJobProgress(cts, "analyzing", "analyze", p.Pct, p.Phase));
 
                     OrphanAnalysisReport report = await AnalyzeAsync(progress, cts.Token).ConfigureAwait(false);
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot stats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = report.Valid ? "completed" : "failed",
                         JobKind = "analyze",
@@ -722,40 +735,37 @@ namespace WinThumbsPreloader.Services
                         Message = report.Valid
                             ? $"Found {report.ConfirmedOrphanCount} confirmed orphans and {report.ProtectedOfflineCount} protected offline entries."
                             : report.FailureReason,
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = report,
-                        LastCleanResult = s.LastCleanResult,
-                        LastCatalogResult = s.LastCatalogResult
+                        Canceling = false,
+                        CatalogStats = stats,
+                        LastAnalysis = report
                     });
                 }
                 catch (OperationCanceledException)
                 {
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot stats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = "canceled",
                         JobKind = "analyze",
                         Percent = 0,
                         Phase = "Canceled",
                         Message = "Orphan analysis was canceled.",
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = s.LastAnalysis,
-                        LastCleanResult = s.LastCleanResult,
-                        LastCatalogResult = s.LastCatalogResult
+                        Canceling = false,
+                        CatalogStats = stats
                     });
                 }
                 catch (Exception ex)
                 {
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot stats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = "failed",
                         JobKind = "analyze",
                         Percent = 0,
                         Phase = "Failed",
                         Message = ex.Message,
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = s.LastAnalysis,
-                        LastCleanResult = s.LastCleanResult,
-                        LastCatalogResult = s.LastCatalogResult
+                        Canceling = false,
+                        CatalogStats = stats
                     });
                 }
             });
@@ -788,52 +798,52 @@ namespace WinThumbsPreloader.Services
                         catch { }
                     }
 
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot cleanStats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = cleanResult.Canceled ? "canceled" : (cleanResult.Ok ? "completed" : "failed"),
                         JobKind = "clean",
                         Percent = cleanResult.Ok ? 100 : 0,
                         Phase = cleanResult.Canceled ? "Canceled" : (cleanResult.Ok ? "Cleanup complete" : "Cleanup failed"),
                         Message = cleanResult.Ok ? cleanResult.Message : (cleanResult.FailureReason ?? cleanResult.Message),
-                        CatalogStats = SafeReadCatalogStats(),
+                        Canceling = false,
+                        CatalogStats = cleanStats,
                         LastAnalysis = updatedReport ?? s.LastAnalysis,
-                        LastCleanResult = cleanResult,
-                        LastCatalogResult = s.LastCatalogResult
+                        LastCleanResult = cleanResult
                     });
                 }
                 catch (OperationCanceledException)
                 {
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot cleanStats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = "canceled",
                         JobKind = "clean",
                         Percent = 0,
                         Phase = "Canceled",
                         Message = "Orphan cleanup was canceled.",
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = s.LastAnalysis,
-                        LastCleanResult = s.LastCleanResult,
-                        LastCatalogResult = s.LastCatalogResult
+                        Canceling = false,
+                        CatalogStats = cleanStats
                     });
                 }
                 catch (Exception ex)
                 {
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot cleanStats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = "failed",
                         JobKind = "clean",
                         Percent = 0,
                         Phase = "Failed",
                         Message = ex.Message,
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = s.LastAnalysis,
+                        Canceling = false,
+                        CatalogStats = cleanStats,
                         LastCleanResult = new OrphanCleanResult
                         {
                             Ok = false,
                             FailureReason = ex.Message,
                             Mode = options.Mode
-                        },
-                        LastCatalogResult = s.LastCatalogResult
+                        }
                     });
                 }
             });
@@ -892,7 +902,8 @@ namespace WinThumbsPreloader.Services
                         ? $" ({idxRes.SkippedVirtualDrivesCount} virtual/cloud drive(s) skipped)"
                         : string.Empty;
 
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot catalogStats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = idxRes.Canceled ? "canceled" : (idxRes.Ok ? "completed" : "failed"),
                         JobKind = "catalog",
@@ -902,24 +913,23 @@ namespace WinThumbsPreloader.Services
                             ? $"Cataloged {idxRes.ItemsCataloged:N0} items ({idxRes.ItemsSkippedUnchanged:N0} unchanged) across {idxRes.VolumesUpdated} local volume(s) in {idxRes.ElapsedMs / 1000.0:F1}s{skippedNote}."
                             : idxRes.FailureReason,
                         Canceling = false,
-                        CatalogStats = SafeReadCatalogStats(),
+                        CatalogStats = catalogStats,
                         LastAnalysis = report ?? s.LastAnalysis,
-                        LastCleanResult = s.LastCleanResult,
                         LastCatalogResult = idxRes
                     });
                 }
                 catch (Exception ex)
                 {
-                    CompleteJobSlot(cts, s => new OrphanJobStatus
+                    CatalogStatsSnapshot catalogStats = SafeReadCatalogStats();
+                    CompleteJobSlot(cts, s => s with
                     {
                         State = "failed",
                         JobKind = "catalog",
                         Percent = 0,
                         Phase = "Catalog failed",
                         Message = ex.Message,
-                        CatalogStats = SafeReadCatalogStats(),
-                        LastAnalysis = s.LastAnalysis,
-                        LastCleanResult = s.LastCleanResult,
+                        Canceling = false,
+                        CatalogStats = catalogStats,
                         LastCatalogResult = new CatalogIndexResult { Ok = false, FailureReason = ex.Message }
                     });
                 }
@@ -2047,6 +2057,7 @@ namespace WinThumbsPreloader.Services
 
         private CancellationTokenSource? TryStartJobSlot(string state, string jobKind, string phase)
         {
+            CatalogStatsSnapshot stats = SafeReadCatalogStats();
             CancellationTokenSource cts;
             OrphanJobStatus snapshot;
             lock (_jobSync)
@@ -2056,21 +2067,19 @@ namespace WinThumbsPreloader.Services
 
                 cts = new CancellationTokenSource();
                 _activeJobCts = cts;
-                _currentStatus = new OrphanJobStatus
+                _currentStatus = _currentStatus with
                 {
                     State = state,
                     JobKind = jobKind,
                     Percent = 5,
                     Phase = phase,
-                    CatalogStats = SafeReadCatalogStats(),
-                    LastAnalysis = _currentStatus.LastAnalysis,
-                    LastCleanResult = _currentStatus.LastCleanResult,
-                    LastCatalogResult = _currentStatus.LastCatalogResult
+                    Canceling = false,
+                    CatalogStats = stats
                 };
                 snapshot = _currentStatus;
             }
 
-            StatusChanged?.Invoke(snapshot);
+            SafeEmitStatus(snapshot);
             return cts;
         }
 
@@ -2088,22 +2097,19 @@ namespace WinThumbsPreloader.Services
                 if (!ReferenceEquals(_activeJobCts, cts) || cts.IsCancellationRequested)
                     return;
 
-                _currentStatus = new OrphanJobStatus
+                _currentStatus = _currentStatus with
                 {
                     State = state,
                     JobKind = jobKind,
                     Percent = Math.Clamp(pct, 0, 99),
                     Phase = phase,
                     Canceling = false,
-                    CatalogStats = refreshedStats ?? _currentStatus.CatalogStats,
-                    LastAnalysis = _currentStatus.LastAnalysis,
-                    LastCleanResult = _currentStatus.LastCleanResult,
-                    LastCatalogResult = _currentStatus.LastCatalogResult
+                    CatalogStats = refreshedStats ?? _currentStatus.CatalogStats
                 };
                 snapshot = _currentStatus;
             }
 
-            StatusChanged?.Invoke(snapshot);
+            SafeEmitStatus(snapshot);
         }
 
         private void CompleteJobSlot(CancellationTokenSource cts, Func<OrphanJobStatus, OrphanJobStatus> updater)
@@ -2120,7 +2126,7 @@ namespace WinThumbsPreloader.Services
             }
 
             cts.Dispose();
-            StatusChanged?.Invoke(snapshot);
+            SafeEmitStatus(snapshot);
         }
 
         private void EmitStatusUpdate(Func<OrphanJobStatus, OrphanJobStatus> updater)
@@ -2131,7 +2137,26 @@ namespace WinThumbsPreloader.Services
                 _currentStatus = updater(_currentStatus);
                 snapshot = _currentStatus;
             }
-            StatusChanged?.Invoke(snapshot);
+            SafeEmitStatus(snapshot);
+        }
+
+        private void SafeEmitStatus(OrphanJobStatus snapshot)
+        {
+            Delegate[]? handlers = StatusChanged?.GetInvocationList();
+            if (handlers == null)
+                return;
+
+            foreach (Delegate del in handlers)
+            {
+                try
+                {
+                    ((Action<OrphanJobStatus>)del)(snapshot);
+                }
+                catch (Exception ex)
+                {
+                    WriteLine("OrphanThumbnailService StatusChanged subscriber exception: " + ex.Message, LoggingFrequency.DebugLogging);
+                }
+            }
         }
 
         private static void TryDeleteDirectorySafe(string? path)

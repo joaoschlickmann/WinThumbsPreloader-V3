@@ -265,5 +265,21 @@ namespace WinThumbsPreloader.Tests
             Assert.False(cleanCompact.logicalOnlyOrphans);
             Assert.False(cleanCompact.IsGuiLaunch);
         }
+
+        [Fact]
+        public void Constructor_WithBulkPreloaderFlag_SetsOpenBulkPreloaderAndGuiLaunch()
+        {
+            var options = new Options(["-b"]);
+            Assert.True(options.openBulkPreloader);
+            Assert.False(options.badOrNoArguments);
+            Assert.False(options.unknownFlagProvided);
+            Assert.True(options.IsGuiLaunch);
+            Assert.Empty(options.paths);
+
+            var upperOptions = new Options(["-B"]);
+            Assert.True(upperOptions.openBulkPreloader);
+            Assert.False(upperOptions.badOrNoArguments);
+            Assert.True(upperOptions.IsGuiLaunch);
+        }
     }
 }

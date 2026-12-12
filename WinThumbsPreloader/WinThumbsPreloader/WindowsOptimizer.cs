@@ -766,41 +766,7 @@ namespace WinThumbsPreloader
         /// </summary>
         public static bool RestartExplorerCleanly()
         {
-            try
-            {
-                foreach (Process proc in Process.GetProcessesByName("explorer"))
-                {
-                    try
-                    {
-                        using (proc)
-                        {
-                            if (!TerminateProcess(proc.Handle, 1))
-                                proc.Kill();
-                            proc.WaitForExit(3000);
-                        }
-                    }
-                    catch { }
-                }
-
-                string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                if (string.IsNullOrWhiteSpace(windowsDir))
-                    return false;
-
-                string explorerExe = Path.Combine(windowsDir, "explorer.exe");
-                if (!File.Exists(explorerExe))
-                    return false;
-
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = explorerExe,
-                    UseShellExecute = true
-                });
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            return WinThumbsPreloader.Services.ExplorerShellController.RestartExplorerCleanly();
         }
 
         /// <summary>
@@ -1356,10 +1322,6 @@ namespace WinThumbsPreloader
 
         [DllImport("shell32.dll")]
         private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessageTimeout(

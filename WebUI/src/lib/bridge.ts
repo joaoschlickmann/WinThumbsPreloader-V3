@@ -141,10 +141,14 @@ function createCorrelationId(): string {
   return `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+export interface InvokeOptions {
+  timeoutMs?: number | null;
+}
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 const pending = new Map<string, PendingRequest>();
@@ -191,7 +195,9 @@ function handleWebViewMessage(event: MessageEvent): void {
     const req = pending.get(record.id);
     if (!req) return;
     pending.delete(record.id);
-    clearTimeout(req.timer);
+    if (req.timer !== null) {
+      clearTimeout(req.timer);
+    }
 
     if (record.ok === true) {
       req.resolve(record.data);
@@ -219,21 +225,24 @@ export function isWebView2Host(): boolean {
   return typeof window !== 'undefined' && Boolean(window.chrome?.webview);
 }
 
-export async function invoke<T = unknown>(
+function sendCorrelatedRequest<T>(
   cmd: string,
-  payload: Record<string, unknown> | object | null = null
+  dispatch: (id: string) => void,
+  timeoutLabel: string,
+  options?: InvokeOptions
 ): Promise<T> {
-  const webview = ensureWebViewListener();
-  if (!webview) {
-    return handleMockCommand<T>(cmd, payload);
-  }
-
   const id = createCorrelationId();
+  const timeoutMs =
+    options?.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : options.timeoutMs;
+
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`IPC timeout after ${REQUEST_TIMEOUT_MS}ms for '${cmd}'.`));
-    }, REQUEST_TIMEOUT_MS);
+    const timer =
+      timeoutMs !== null && timeoutMs > 0
+        ? setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`${timeoutLabel} after ${timeoutMs}ms for '${cmd}'.`));
+          }, timeoutMs)
+        : null;
 
     pending.set(id, {
       resolve: (data) => resolve(data as T),
@@ -242,19 +251,40 @@ export async function invoke<T = unknown>(
     });
 
     try {
-      webview.postMessage({ id, cmd, payload });
+      dispatch(id);
     } catch (err) {
       pending.delete(id);
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
       reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
 
+export async function invoke<T = unknown>(
+  cmd: string,
+  payload: Record<string, unknown> | object | null = null,
+  options?: InvokeOptions
+): Promise<T> {
+  const webview = ensureWebViewListener();
+  if (!webview) {
+    return handleMockCommand<T>(cmd, payload);
+  }
+
+  return sendCorrelatedRequest<T>(
+    cmd,
+    (id) => webview.postMessage({ id, cmd, payload }),
+    'IPC timeout',
+    options
+  );
+}
+
 export async function invokeWithFiles<T = unknown>(
   cmd: string,
   payload: Record<string, unknown> | object | null,
-  files: File[]
+  files: File[],
+  options?: InvokeOptions
 ): Promise<T> {
   const webview = ensureWebViewListener();
   if (!webview) {
@@ -274,30 +304,15 @@ export async function invokeWithFiles<T = unknown>(
 
   const postFiles = webview.postMessageWithAdditionalObjects;
   if (typeof postFiles !== 'function') {
-    return invoke<T>(cmd, payload);
+    return invoke<T>(cmd, payload, options);
   }
 
-  const id = createCorrelationId();
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`IPC file timeout after ${REQUEST_TIMEOUT_MS}ms for '${cmd}'.`));
-    }, REQUEST_TIMEOUT_MS);
-
-    pending.set(id, {
-      resolve: (data) => resolve(data as T),
-      reject,
-      timer,
-    });
-
-    try {
-      postFiles.call(webview, { id, cmd, payload }, files);
-    } catch (err) {
-      pending.delete(id);
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  return sendCorrelatedRequest<T>(
+    cmd,
+    (id) => postFiles.call(webview, { id, cmd, payload }, files),
+    'IPC file timeout',
+    options
+  );
 }
 
 export function subscribe<T = unknown>(
@@ -343,17 +358,25 @@ export const bridge = {
   openExternalUrl: (url: string) => invoke<OpenUrlResult>('app.openExternalUrl', { url }),
   checkForUpdates: () => invoke<UpdateStatusDto>('app.checkForUpdates'),
   downloadAndInstallUpdate: (restartMinimized = false) =>
-    invoke<UpdateInstallResult>('app.downloadAndInstallUpdate', { restartMinimized }),
+    invoke<UpdateInstallResult>(
+      'app.downloadAndInstallUpdate',
+      { restartMinimized },
+      { timeoutMs: null }
+    ),
 
-  resolveDrop: (paths: string[], files: File[] = []) =>
+  resolveDrop: (paths: string[], files: File[] = [], options?: InvokeOptions) =>
     files.length > 0
-      ? invokeWithFiles<DragDropResolveResult>('dragDrop.resolve', { paths }, files)
-      : invoke<DragDropResolveResult>('dragDrop.resolve', { paths }),
+      ? invokeWithFiles<DragDropResolveResult>('dragDrop.resolve', { paths }, files, options)
+      : invoke<DragDropResolveResult>('dragDrop.resolve', { paths }, options),
 
   preload: {
     getState: () => invoke<PreloadInitialState>('preload.getState'),
     pickFolder: (multiSelect = true) =>
-      invoke<PreloadFolderPickResult>('preload.pickFolder', { multiSelect }),
+      invoke<PreloadFolderPickResult>(
+        'preload.pickFolder',
+        { multiSelect },
+        { timeoutMs: null }
+      ),
     validatePaths: (paths: string[]) =>
       invoke<PreloadValidateResult>('preload.validatePaths', { paths }),
     start: (req: PreloadRunRequest) =>
@@ -363,22 +386,31 @@ export const bridge = {
     deletePreset: (name: string) =>
       invoke<PreloadPresetsResult>('preload.deletePreset', { name }),
     exportPaths: (paths: string[]) =>
-      invoke<PreloadExportResult>('preload.exportPaths', { paths }),
-    exportPresets: () => invoke<PreloadExportResult>('preload.exportPresets'),
+      invoke<PreloadExportResult>('preload.exportPaths', { paths }, { timeoutMs: null }),
+    exportPresets: () =>
+      invoke<PreloadExportResult>('preload.exportPresets', null, { timeoutMs: null }),
   },
 
   cache: {
     getState: () => invoke<CacheSnapshot>('cache.getState'),
-    backup: () => invoke<CacheOperationSummary>('cache.backup'),
-    restore: (force = false) => invoke<CacheOperationSummary>('cache.restore', { force }),
-    clearBackup: () => invoke<CacheOperationSummary>('cache.clearBackup'),
-    clearCache: () => invoke<CacheOperationSummary>('cache.clearCache'),
-    pickBackupFolder: () => invoke<CacheFolderPickResult>('cache.pickBackupFolder'),
+    backup: () => invoke<CacheOperationSummary>('cache.backup', null, { timeoutMs: null }),
+    restore: (force = false) =>
+      invoke<CacheOperationSummary>('cache.restore', { force }, { timeoutMs: null }),
+    clearBackup: () =>
+      invoke<CacheOperationSummary>('cache.clearBackup', null, { timeoutMs: null }),
+    clearCache: () =>
+      invoke<CacheOperationSummary>('cache.clearCache', null, { timeoutMs: null }),
+    pickBackupFolder: () =>
+      invoke<CacheFolderPickResult>('cache.pickBackupFolder', null, { timeoutMs: null }),
     setBackupFolder: (path: string | null, confirmAdminWarning = false) =>
-      invoke<SetBackupFolderResult>('cache.setBackupFolder', {
-        path,
-        confirmAdminWarning,
-      }),
+      invoke<SetBackupFolderResult>(
+        'cache.setBackupFolder',
+        {
+          path,
+          confirmAdminWarning,
+        },
+        confirmAdminWarning ? { timeoutMs: null } : undefined
+      ),
     openCacheFolder: () => invoke<CacheOperationSummary>('cache.openCacheFolder'),
     openBackupFolder: () => invoke<CacheOperationSummary>('cache.openBackupFolder'),
     setStartWithWindows: (enabled: boolean) =>
@@ -444,32 +476,41 @@ export const bridge = {
   codecs: {
     getState: () => invoke<CodecsStateDto>('codecs.getState'),
     apply: (mask: number, elevateViaUac: boolean, syncExtensions: boolean) =>
-      invoke<CodecsActionResult>('codecs.apply', {
-        mask,
-        elevateViaUac,
-        syncExtensions,
-      }),
-    uninstallAll: () => invoke<CodecsActionResult>('codecs.uninstallAll'),
+      invoke<CodecsActionResult>(
+        'codecs.apply',
+        {
+          mask,
+          elevateViaUac,
+          syncExtensions,
+        },
+        { timeoutMs: null }
+      ),
+    uninstallAll: () =>
+      invoke<CodecsActionResult>('codecs.uninstallAll', null, { timeoutMs: null }),
   },
 
   optimizer: {
     getState: () => invoke<OptimizerStateDto>('optimizer.getState'),
     getRecommended: () => invoke<OptimizerProfileDto>('optimizer.getRecommended'),
     apply: (profile: OptimizerProfileDto, elevateViaUac: boolean) =>
-      invoke<OptimizerActionResult>('optimizer.apply', {
-        profile,
-        elevateViaUac,
-      }),
+      invoke<OptimizerActionResult>(
+        'optimizer.apply',
+        {
+          profile,
+          elevateViaUac,
+        },
+        { timeoutMs: null }
+      ),
     restoreDefaults: () =>
-      invoke<OptimizerActionResult>('optimizer.restoreDefaults'),
+      invoke<OptimizerActionResult>('optimizer.restoreDefaults', null, { timeoutMs: null }),
     registerContextMenu: () =>
-      invoke<OptimizerActionResult>('optimizer.registerContextMenu'),
+      invoke<OptimizerActionResult>('optimizer.registerContextMenu', null, { timeoutMs: null }),
     unregisterContextMenu: () =>
-      invoke<OptimizerActionResult>('optimizer.unregisterContextMenu'),
+      invoke<OptimizerActionResult>('optimizer.unregisterContextMenu', null, { timeoutMs: null }),
     rebuildIconCache: () =>
-      invoke<OptimizerActionResult>('optimizer.rebuildIconCache'),
+      invoke<OptimizerActionResult>('optimizer.rebuildIconCache', null, { timeoutMs: null }),
     restartExplorer: () =>
-      invoke<OptimizerActionResult>('optimizer.restartExplorer'),
+      invoke<OptimizerActionResult>('optimizer.restartExplorer', null, { timeoutMs: null }),
   },
 
   settings: {
@@ -479,7 +520,7 @@ export const bridge = {
     resetGeneral: () =>
       invoke<SettingsActionResult>('settings.resetGeneral'),
     requestAdminElevation: () =>
-      invoke<SettingsActionResult>('settings.requestAdminElevation'),
+      invoke<SettingsActionResult>('settings.requestAdminElevation', null, { timeoutMs: null }),
     organizeExtensions: (text: string, method: string) =>
       invoke<{ text: string }>('settings.organizeExtensions', { text, method }),
     saveExtensions: (req: ExtensionsSaveRequest) =>
@@ -487,7 +528,7 @@ export const bridge = {
     restoreDefaultExtensions: () =>
       invoke<SettingsActionResult>('settings.restoreDefaultExtensions'),
     importExtensions: () =>
-      invoke<ExtensionsImportResult>('settings.importExtensions'),
+      invoke<ExtensionsImportResult>('settings.importExtensions', null, { timeoutMs: null }),
     importDroppedExtensions: (files: File[]) =>
       invokeWithFiles<ExtensionsImportResult>(
         'settings.importDroppedExtensions',
@@ -495,13 +536,13 @@ export const bridge = {
         files
       ),
     exportExtensions: (text: string) =>
-      invoke<PreloadExportResult>('settings.exportExtensions', { text }),
+      invoke<PreloadExportResult>('settings.exportExtensions', { text }, { timeoutMs: null }),
     saveLogging: (req: LoggingSaveRequest) =>
       invoke<SettingsActionResult>('settings.saveLogging', req),
     resetLogging: () =>
       invoke<SettingsActionResult>('settings.resetLogging'),
     pickLoggerFolder: () =>
-      invoke<LoggerFolderPickResult>('settings.pickLoggerFolder'),
+      invoke<LoggerFolderPickResult>('settings.pickLoggerFolder', null, { timeoutMs: null }),
     getLogFolderStatus: (path: string) =>
       invoke<LogFolderStatusDto>('settings.getLogFolderStatus', { path }),
     openLogsFolder: () =>

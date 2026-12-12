@@ -239,5 +239,61 @@ namespace WinThumbsPreloader.Tests
             Assert.True(File.Exists(thumbCache1));
             Assert.True(File.Exists(thumbCache2));
         }
+
+        [Fact]
+        public void RestartExplorerCleanly_DelegatesToExplorerShellController()
+        {
+            bool invoked = false;
+            WinThumbsPreloader.Services.ExplorerShellController.RestartCleanlyOverrideForTesting = () =>
+            {
+                invoked = true;
+                return false;
+            };
+            try
+            {
+                bool result = WindowsOptimizer.RestartExplorerCleanly();
+                Assert.True(invoked);
+                Assert.False(result);
+            }
+            finally
+            {
+                WinThumbsPreloader.Services.ExplorerShellController.RestartCleanlyOverrideForTesting = null;
+            }
+        }
+
+        [Fact]
+        public void ExplorerShellController_TryResolveSafeExplorerExecutable_RejectsUnsafeOrMissingPaths()
+        {
+            string safeWinDir = Path.Combine(_tempDir, "SafeWin");
+            Directory.CreateDirectory(safeWinDir);
+            string safeExplorer = Path.Combine(safeWinDir, "explorer.exe");
+            File.WriteAllBytes(safeExplorer, [1, 2, 3]);
+
+            Assert.True(WinThumbsPreloader.Services.ExplorerShellController.TryResolveSafeExplorerExecutable(safeWinDir, out string resolved));
+            Assert.Equal(safeExplorer, resolved);
+
+            string missingDir = Path.Combine(_tempDir, "MissingWin");
+            Assert.False(WinThumbsPreloader.Services.ExplorerShellController.TryResolveSafeExplorerExecutable(missingDir, out _));
+
+            string junctionWinDir = Path.Combine(_tempDir, "JunctionWin");
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{junctionWinDir}\" \"{safeWinDir}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var proc = System.Diagnostics.Process.Start(psi))
+            {
+                proc?.WaitForExit(5000);
+            }
+
+            if (Directory.Exists(junctionWinDir))
+            {
+                Assert.False(WinThumbsPreloader.Services.ExplorerShellController.TryResolveSafeExplorerExecutable(junctionWinDir, out _));
+            }
+        }
     }
 }

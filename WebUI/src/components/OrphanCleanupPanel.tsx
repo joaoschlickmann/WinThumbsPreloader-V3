@@ -299,7 +299,18 @@ export function OrphanCleanupPanel({
     setPinningId(volumeId);
     try {
       const res = await bridge.cache.setVolumePinned(volumeId, pinned);
-      updateStatus(res.status);
+      if (res.status) {
+        updateStatus(res.status);
+      }
+      if (!res.ok) {
+        onNotify(
+          'error',
+          pinned
+            ? 'Failed to pin volume as always protected.'
+            : 'Failed to unpin volume.'
+        );
+        return;
+      }
       onNotify(
         'info',
         pinned ? 'Volume pinned as always protected.' : 'Volume unpinned.'

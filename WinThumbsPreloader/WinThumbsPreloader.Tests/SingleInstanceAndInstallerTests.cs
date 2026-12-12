@@ -58,6 +58,7 @@ namespace WinThumbsPreloader.Tests
                 Assert.True(new Options(["-reopensettings"]).IsGuiLaunch);
                 Assert.True(new Options(["-reopenoptimizer"]).IsGuiLaunch);
                 Assert.True(new Options(["-reopencodecs"]).IsGuiLaunch);
+                Assert.True(new Options(["-b"]).IsGuiLaunch);
 
                 Assert.False(new Options(["-apply-optimizations"]).IsGuiLaunch);
                 Assert.False(new Options(["-restore-defaults"]).IsGuiLaunch);
@@ -129,6 +130,36 @@ namespace WinThumbsPreloader.Tests
             Assert.False(canContinue);
             Assert.Null(secondaryCoordinator);
             Assert.False(activatedSignal.Wait(TimeSpan.FromMilliseconds(250)));
+        }
+
+        [Fact]
+        public void SingleInstanceCoordinator_SecondBulkPreloaderLaunch_SignalsOpenBulkPreloader()
+        {
+            string scopeId = "WTP_SingleInstanceBulkTest_" + Guid.NewGuid().ToString("N");
+            using var activatedSignal = new ManualResetEventSlim(false);
+            SingleInstanceActivationKind receivedKind = SingleInstanceActivationKind.None;
+
+            using var primary = SingleInstanceCoordinator.TryAcquire(
+                scopeId,
+                kind =>
+                {
+                    receivedKind = kind;
+                    activatedSignal.Set();
+                });
+
+            Assert.NotNull(primary);
+
+            var bulkOptions = new Options(["-b"]);
+            bool canContinue = SingleInstanceCoordinator.TryAcquireOrNotifyExisting(
+                bulkOptions,
+                out var secondaryCoordinator,
+                onActivate: null,
+                scopeId: scopeId);
+
+            Assert.False(canContinue);
+            Assert.Null(secondaryCoordinator);
+            Assert.True(activatedSignal.Wait(TimeSpan.FromSeconds(5)));
+            Assert.Equal(SingleInstanceActivationKind.OpenBulkPreloader, receivedKind);
         }
 
         [Fact]
