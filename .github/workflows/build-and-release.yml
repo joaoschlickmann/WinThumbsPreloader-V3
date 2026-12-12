@@ -160,6 +160,28 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Audit Rust dependencies (cargo-audit)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
+            cargo install cargo-audit --locked --version 0.23.0
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to install cargo-audit."
+              exit $LASTEXITCODE
+            }
+          }
+          Push-Location "WinThumbsCodecs"
+          try {
+            cargo audit --file Cargo.lock
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Vulnerable Rust crates detected!"
+              exit $LASTEXITCODE
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
       - name: Fetch PDFium & build/test WinThumbsCodecs (Release)
         shell: pwsh
         run: .\scripts\build-codecs.ps1 -Configuration Release -RunTests -CopyToOutput
@@ -169,7 +191,7 @@ jobs:
         run: |
           Push-Location "WebUI"
           try {
-            npm ci
+            npm ci --ignore-scripts
             if ($LASTEXITCODE -ne 0) {
               Write-Error "WebUI npm ci failed with exit code $LASTEXITCODE"
               exit $LASTEXITCODE
@@ -211,7 +233,7 @@ jobs:
 
       - name: Stage WinThumbsCodecs & PDFium into Release output
         shell: pwsh
-        run: .\scripts\build-codecs.ps1 -Configuration Release -SkipPdfiumDownload -CopyToOutput
+        run: .\scripts\build-codecs.ps1 -Configuration Release -StageOnly -SkipPdfiumDownload -CopyToOutput
 
       - name: Compile Inno Setup installer & generate SHA-256 digest
         id: innosetup
@@ -219,22 +241,60 @@ jobs:
         env:
           FULL_VERSION: ${{ steps.version.outputs.full_version }}
         run: |
+          $minInnoVersion = [version]"6.7.3"
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $cmd = Get-Command iscc -ErrorAction SilentlyContinue
             if ($cmd) {
               $iscc = $cmd.Source
             }
-            else {
-              Write-Host "Installing Inno Setup via Chocolatey..."
-              choco install innosetup --version=6.3.3 -y --no-progress
-              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          function Get-InnoVersionFromPath([string]$IsccPath) {
+            if (-not $IsccPath -or -not (Test-Path $IsccPath)) { return $null }
+            $unins = Join-Path (Split-Path -Parent $IsccPath) "unins000.exe"
+            if (Test-Path $unins) {
+              $pv = (Get-Item $unins).VersionInfo.ProductVersion
+              if ($pv -match '(\d+\.\d+\.\d+)') {
+                return [version]$Matches[1]
+              }
             }
+            foreach ($regPath in @(
+              "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+              "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+              "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1"
+            )) {
+              if (Test-Path $regPath) {
+                $dv = (Get-ItemProperty -LiteralPath $regPath -Name DisplayVersion -ErrorAction SilentlyContinue).DisplayVersion
+                if ($dv -match '(\d+\.\d+\.\d+)') {
+                  return [version]$Matches[1]
+                }
+              }
+            }
+            return $null
+          }
+
+          $detectedVersion = Get-InnoVersionFromPath $iscc
+          if (-not (Test-Path $iscc) -or -not $detectedVersion -or $detectedVersion -lt $minInnoVersion) {
+            Write-Host "Installing/upgrading Inno Setup (>= $minInnoVersion) via Chocolatey..."
+            choco upgrade innosetup --version=6.7.3 -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Chocolatey innosetup upgrade failed with exit code $LASTEXITCODE"
+              exit $LASTEXITCODE
+            }
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            $detectedVersion = Get-InnoVersionFromPath $iscc
+          }
+
+          if (-not (Test-Path $iscc) -or -not $detectedVersion -or $detectedVersion -lt $minInnoVersion) {
+            Write-Error "Inno Setup version >= $minInnoVersion is required, found '$detectedVersion' at '$iscc'."
+            exit 1
           }
 
           $isccSig = Get-AuthenticodeSignature -FilePath $iscc
-          if ($isccSig.Status -ne 'Valid') {
-            Write-Error "Authenticode signature verification failed for ISCC.exe at '$iscc' (Status: $($isccSig.Status))."
+          $signerSubject = if ($isccSig.SignerCertificate) { $isccSig.SignerCertificate.Subject } else { "" }
+          if ($isccSig.Status -ne 'Valid' -or ($signerSubject -notmatch 'Pyrsys B\.V\.|Martijn Laan|Jordan Russell|jrsoftware\.org')) {
+            Write-Error "Authenticode signature or publisher verification failed for ISCC.exe at '$iscc' (Status: $($isccSig.Status), Subject: '$signerSubject')."
             exit 1
           }
 
@@ -291,6 +351,32 @@ jobs:
         with:
           name: WinThumbsPreloader-${{ needs.build-installer.outputs.full_version }}-Installer
           path: dist
+
+      - name: Verify downloaded installer SHA-256
+        shell: pwsh
+        env:
+          INSTALLER_NAME: ${{ needs.build-installer.outputs.installer_name }}
+          EXPECTED_SHA256: ${{ needs.build-installer.outputs.installer_sha256 }}
+        run: |
+          $exePath = Join-Path "dist" $env:INSTALLER_NAME
+          $shaPath = "$exePath.sha256"
+          if (-not (Test-Path -LiteralPath $exePath) -or -not (Test-Path -LiteralPath $shaPath)) {
+            Write-Error "Missing downloaded installer or .sha256 artifact in dist/."
+            exit 1
+          }
+          $actualHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = $env:EXPECTED_SHA256.Trim().ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            Write-Error "Downloaded installer SHA-256 mismatch! Expected '$expectedHash', got '$actualHash'."
+            exit 1
+          }
+          $shaFileContent = (Get-Content -LiteralPath $shaPath -Raw -Encoding utf8).Trim()
+          $expectedShaLine = "$expectedHash  $($env:INSTALLER_NAME)"
+          if ($shaFileContent -ne $expectedShaLine) {
+            Write-Error "Checksum sidecar content mismatch! Expected '$expectedShaLine', got '$shaFileContent'."
+            exit 1
+          }
+          Write-Host "Verified downloaded installer SHA-256: $actualHash"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1

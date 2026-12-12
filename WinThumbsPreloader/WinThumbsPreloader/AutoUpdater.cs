@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -50,8 +51,9 @@ namespace WinThumbsPreloader
         public const int MaxApiResponseBytes = 2 * 1024 * 1024; // 2 MB
         public const long MaxInstallerSizeBytes = 200L * 1024 * 1024; // 200 MB
 
-        private static readonly Regex SafeFileNameRegex = new(@"^[A-Za-z0-9._-]+$", RegexOptions.Compiled);
-        private static readonly Regex Sha256HexRegex = new(@"^[a-fA-F0-9]{64}$", RegexOptions.Compiled);
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+        private static readonly Regex SafeFileNameRegex = new(@"^[A-Za-z0-9._-]+$", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex Sha256HexRegex = new(@"^[a-fA-F0-9]{64}$", RegexOptions.Compiled, RegexTimeout);
 
         private static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
@@ -59,8 +61,7 @@ namespace WinThumbsPreloader
         {
             var handler = new SocketsHttpHandler
             {
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 5,
+                AllowAutoRedirect = false,
                 ConnectTimeout = TimeSpan.FromSeconds(10),
                 SslOptions = new System.Net.Security.SslClientAuthenticationOptions
                 {
@@ -78,21 +79,72 @@ namespace WinThumbsPreloader
             return client;
         }
 
+        internal static bool IsTrustedGitHubApiUri(Uri uri)
+        {
+            return uri != null &&
+                TryParseSecureHttpsUri(uri.AbsoluteUri, out Uri verifiedApiUri) &&
+                verifiedApiUri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) &&
+                verifiedApiUri.AbsolutePath.StartsWith($"/repos/{RepositoryOwner}/{RepositoryName}/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static async Task<HttpResponseMessage> SendWithValidatedRedirectsAsync(
+            HttpClient client,
+            Uri initialUri,
+            Func<Uri, bool> isAllowedRedirectUri,
+            int maxRedirects = 5,
+            CancellationToken cancellationToken = default)
+        {
+            if (client == null)
+                throw new ArgumentNullException(nameof(client));
+            if (initialUri == null)
+                throw new ArgumentNullException(nameof(initialUri));
+            if (isAllowedRedirectUri == null)
+                throw new ArgumentNullException(nameof(isAllowedRedirectUri));
+
+            Uri currentUri = initialUri;
+            for (int hop = 0; hop <= maxRedirects; hop++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                HttpResponseMessage response = await client.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken).ConfigureAwait(false);
+
+                int code = (int)response.StatusCode;
+                bool isRedirect = code is 301 or 302 or 303 or 307 or 308;
+                if (!isRedirect)
+                    return response;
+
+                Uri location = response.Headers.Location;
+                response.Dispose();
+
+                if (location == null)
+                    throw new InvalidOperationException("HTTP redirect response did not provide a Location header.");
+
+                Uri nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                if (!TryParseSecureHttpsUri(nextUri.AbsoluteUri, out Uri verifiedNextUri) || !isAllowedRedirectUri(verifiedNextUri))
+                    throw new InvalidOperationException("Redirected URL is not a trusted HTTPS endpoint.");
+
+                currentUri = verifiedNextUri;
+            }
+
+            throw new InvalidOperationException($"Exceeded maximum allowed HTTP redirects ({maxRedirects}).");
+        }
+
         public static async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
         {
             WriteLine("Checking for updates via GitHub Releases API", LoggingFrequency.DebugLogging);
             try
             {
-                using var response = await SharedHttpClient.GetAsync(
-                    ReleasesApiUrl,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken).ConfigureAwait(false);
+                using var response = await SendWithValidatedRedirectsAsync(
+                    SharedHttpClient,
+                    new Uri(ReleasesApiUrl),
+                    IsTrustedGitHubApiUri,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
                 Uri finalApiUri = response.RequestMessage?.RequestUri;
-                if (finalApiUri != null && (!TryParseSecureHttpsUri(finalApiUri.AbsoluteUri, out Uri verifiedApiUri) ||
-                    !verifiedApiUri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) ||
-                    !verifiedApiUri.AbsolutePath.StartsWith($"/repos/{RepositoryOwner}/{RepositoryName}/", StringComparison.OrdinalIgnoreCase)))
+                if (finalApiUri != null && !IsTrustedGitHubApiUri(finalApiUri))
                 {
                     throw new InvalidOperationException("Redirected API URL is not a trusted GitHub API endpoint.");
                 }
@@ -197,29 +249,43 @@ namespace WinThumbsPreloader
             if (string.IsNullOrWhiteSpace(tagName))
                 return null;
 
-            var tagMatch = Regex.Match(tagName.Trim(), @"^v?(\d+\.\d+\.\d+(-beta\d+)?)$", RegexOptions.IgnoreCase);
+            var tagMatch = Regex.Match(tagName.Trim(), @"^v?(\d+\.\d+\.\d+(-beta\d+)?)$", RegexOptions.IgnoreCase, RegexTimeout);
             if (!tagMatch.Success)
                 return null;
 
             string latestVersionString = tagMatch.Groups[1].Value;
             string currentVersionString = NormalizeVersionDisplay(currentProductVersion);
 
-            var currentNumMatch = Regex.Match(currentVersionString, @"(\d+\.\d+\.\d+)");
-            var latestNumMatch = Regex.Match(latestVersionString, @"(\d+\.\d+\.\d+)");
+            var currentNumMatch = Regex.Match(currentVersionString, @"(\d+\.\d+\.\d+)", RegexOptions.None, RegexTimeout);
+            var latestNumMatch = Regex.Match(latestVersionString, @"(\d+\.\d+\.\d+)", RegexOptions.None, RegexTimeout);
             if (!currentNumMatch.Success || !latestNumMatch.Success)
                 return null;
 
-            Version currentNumericVersion = new Version(currentNumMatch.Value);
-            Version latestNumericVersion = new Version(latestNumMatch.Value);
+            if (!Version.TryParse(currentNumMatch.Value, out Version currentNumericVersion) ||
+                !Version.TryParse(latestNumMatch.Value, out Version latestNumericVersion))
+            {
+                return null;
+            }
 
-            var currentBetaMatch = Regex.Match(currentVersionString, @"-beta(\d+)", RegexOptions.IgnoreCase);
-            var latestBetaMatch = Regex.Match(latestVersionString, @"-beta(\d+)", RegexOptions.IgnoreCase);
+            var currentBetaMatch = Regex.Match(currentVersionString, @"-beta(\d+)", RegexOptions.IgnoreCase, RegexTimeout);
+            var latestBetaMatch = Regex.Match(latestVersionString, @"-beta(\d+)", RegexOptions.IgnoreCase, RegexTimeout);
 
             bool isCurrentBeta = currentBetaMatch.Success;
             bool isLatestBeta = latestBetaMatch.Success || TryGetBoolean(release, "prerelease");
 
-            int currentBetaNumber = currentBetaMatch.Success ? int.Parse(currentBetaMatch.Groups[1].Value) : 0;
-            int latestBetaNumber = latestBetaMatch.Success ? int.Parse(latestBetaMatch.Groups[1].Value) : 0;
+            int currentBetaNumber = 0;
+            if (currentBetaMatch.Success &&
+                !int.TryParse(currentBetaMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out currentBetaNumber))
+            {
+                return null;
+            }
+
+            int latestBetaNumber = 0;
+            if (latestBetaMatch.Success &&
+                !int.TryParse(latestBetaMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out latestBetaNumber))
+            {
+                return null;
+            }
 
             UpdateState state;
             if (!isLatestBeta)
@@ -356,12 +422,12 @@ namespace WinThumbsPreloader
                 if (!string.IsNullOrWhiteSpace(assetFileName))
                 {
                     string escapedFile = Regex.Escape(assetFileName);
-                    var fileLineMatch = Regex.Match(releaseBody, $@"\b([a-fA-F0-9]{{64}})\s+\*?{escapedFile}\b");
+                    var fileLineMatch = Regex.Match(releaseBody, $@"\b([a-fA-F0-9]{{64}})\s+\*?{escapedFile}\b", RegexOptions.None, RegexTimeout);
                     if (fileLineMatch.Success)
                         return fileLineMatch.Groups[1].Value.ToLowerInvariant();
                 }
 
-                var labeledMatch = Regex.Match(releaseBody, @"SHA-?256:\s*`?([a-fA-F0-9]{64})`?", RegexOptions.IgnoreCase);
+                var labeledMatch = Regex.Match(releaseBody, @"SHA-?256:\s*`?([a-fA-F0-9]{64})`?", RegexOptions.IgnoreCase, RegexTimeout);
                 if (labeledMatch.Success)
                     return labeledMatch.Groups[1].Value.ToLowerInvariant();
             }
@@ -460,7 +526,7 @@ namespace WinThumbsPreloader
             string safeFileName = SanitizeInstallerFileName(updateResult.InstallerFileName);
             if (string.IsNullOrWhiteSpace(safeFileName))
             {
-                string safeVersion = Regex.Replace(updateResult.LatestVersion ?? "3.0.0", @"[^0-9A-Za-z._-]", "");
+                string safeVersion = Regex.Replace(updateResult.LatestVersion ?? "3.0.0", @"[^0-9A-Za-z._-]", "", RegexOptions.None, RegexTimeout);
                 safeFileName = $"WinThumbsPreloader-{safeVersion}-setup.exe";
             }
 
@@ -469,14 +535,7 @@ namespace WinThumbsPreloader
                 baseLocalAppData = Path.GetTempPath();
 
             string updatesDir = Path.Combine(baseLocalAppData, "WinThumbsPreloader", "Updates");
-            if (PathSecurity.HasReparsePointOrJunctionInPath(updatesDir, rejectAnyLeafOrParentReparsePoint: false) ||
-                PathSecurity.IsReparsePoint(updatesDir))
-            {
-                throw new InvalidOperationException("Update directory cannot traverse or be a symbolic link or junction.");
-            }
-            DirectoryInfo dirInfo = Directory.CreateDirectory(updatesDir);
-            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("Update directory cannot be a symbolic link or junction.");
+            PathSecurity.EnsureSafeDirectoryExists(updatesDir, rejectAnyLeafOrParentReparsePoint: false);
 
             string destinationPath = Path.GetFullPath(Path.Combine(updatesDir, safeFileName));
             if (!destinationPath.StartsWith(Path.GetFullPath(updatesDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
@@ -488,10 +547,11 @@ namespace WinThumbsPreloader
 
             try
             {
-                using var response = await SharedHttpClient.GetAsync(
-                    updateResult.InstallerDownloadUrl,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken).ConfigureAwait(false);
+                using var response = await SendWithValidatedRedirectsAsync(
+                    SharedHttpClient,
+                    new Uri(updateResult.InstallerDownloadUrl),
+                    uri => IsTrustedGitHubDownloadUrl(uri.AbsoluteUri, allowCdnRedirectHost: true),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 response.EnsureSuccessStatusCode();
 
@@ -565,8 +625,14 @@ namespace WinThumbsPreloader
             }
         }
 
-        public static void ValidateDownloadedExecutable(string filePath, long expectedSize = 0, string expectedSha256 = null, bool requireSha256 = false)
+        public static void ValidateDownloadedExecutable(string filePath, long expectedSize = 0, string expectedSha256 = null, bool requireSha256 = true)
         {
+            if (string.IsNullOrWhiteSpace(filePath) ||
+                PathSecurity.HasReparsePointOrJunctionInPath(filePath, rejectAnyLeafOrParentReparsePoint: true))
+            {
+                throw new IOException("Downloaded update file cannot traverse or be a reparse point.");
+            }
+
             var fileInfo = new FileInfo(filePath);
             if (!fileInfo.Exists || fileInfo.Length < 1024)
                 throw new InvalidDataException("Downloaded update file is incomplete or empty.");
@@ -587,18 +653,16 @@ namespace WinThumbsPreloader
                 throw new InvalidDataException("Downloaded file is not a valid Windows executable (missing MZ header).");
 
             int peOffset = BinaryPrimitives.ReadInt32LittleEndian(dosHeader.Slice(0x3C, 4));
-            if (peOffset > 0 && peOffset <= fileInfo.Length - 4)
-            {
-                fs.Position = peOffset;
-                Span<byte> peSig = stackalloc byte[4];
-                if (fs.Read(peSig) < 4 || peSig[0] != (byte)'P' || peSig[1] != (byte)'E' || peSig[2] != 0 || peSig[3] != 0)
-                {
-                    throw new InvalidDataException("Downloaded file does not have a valid PE signature.");
-                }
-            }
-            else if (peOffset != 0)
+            if (peOffset < 64 || peOffset > fileInfo.Length - 4)
             {
                 throw new InvalidDataException("Downloaded file has an invalid PE header offset.");
+            }
+
+            fs.Position = peOffset;
+            Span<byte> peSig = stackalloc byte[4];
+            if (fs.Read(peSig) < 4 || peSig[0] != (byte)'P' || peSig[1] != (byte)'E' || peSig[2] != 0 || peSig[3] != 0)
+            {
+                throw new InvalidDataException("Downloaded file does not have a valid PE signature.");
             }
 
             if (requireSha256 && string.IsNullOrWhiteSpace(expectedSha256))
@@ -630,7 +694,7 @@ namespace WinThumbsPreloader
             out bool cancelledByUser,
             long expectedSize = 0,
             string expectedSha256 = null,
-            bool requireSha256 = false)
+            bool requireSha256 = true)
         {
             cancelledByUser = false;
 
@@ -655,7 +719,7 @@ namespace WinThumbsPreloader
             try
             {
                 WriteLine($"Launching update installer: {psi.FileName}", LoggingFrequency.GUILogging);
-                Process.Start(psi);
+                using var proc = Process.Start(psi);
                 return true;
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
@@ -874,7 +938,7 @@ namespace WinThumbsPreloader
             string target = IsTrustedGitHubReleasePageUrl(url) ? url : ReleasesWebUrl;
             try
             {
-                Process.Start(new ProcessStartInfo
+                using var proc = Process.Start(new ProcessStartInfo
                 {
                     FileName = target,
                     UseShellExecute = true
@@ -893,7 +957,7 @@ namespace WinThumbsPreloader
             if (string.IsNullOrWhiteSpace(version))
                 return "0.0.0";
 
-            var match = Regex.Match(version.Trim(), @"(\d+\.\d+\.\d+(-beta\d+)?)", RegexOptions.IgnoreCase);
+            var match = Regex.Match(version.Trim(), @"(\d+\.\d+\.\d+(-beta\d+)?)", RegexOptions.IgnoreCase, RegexTimeout);
             return match.Success ? match.Groups[1].Value : version.Trim();
         }
 

@@ -72,6 +72,7 @@ namespace WinThumbsPreloader.Services
         private readonly Action? _onMinimizeToTray;
         private readonly Action? _onQuit;
         private readonly Func<string>? _getInitialView;
+        private readonly Action? _onBootstrapRequested;
         private bool _launchWarningConsumed;
 
         public WebBridge(
@@ -90,7 +91,8 @@ namespace WinThumbsPreloader.Services
             Action? onQuit = null,
             Func<string>? getInitialView = null,
             OrphanThumbnailService? orphanService = null,
-            OrphanScheduleService? orphanScheduleService = null)
+            OrphanScheduleService? orphanScheduleService = null,
+            Action? onBootstrapRequested = null)
         {
             _cacheService = cacheService ?? throw new ArgumentNullException(nameof(cacheService));
             _preloadService = preloadService ?? throw new ArgumentNullException(nameof(preloadService));
@@ -109,6 +111,7 @@ namespace WinThumbsPreloader.Services
             _onMinimizeToTray = onMinimizeToTray;
             _onQuit = onQuit;
             _getInitialView = getInitialView;
+            _onBootstrapRequested = onBootstrapRequested;
         }
 
         public static bool IsTrustedWebOrigin(string? sourceUri)
@@ -267,6 +270,8 @@ namespace WinThumbsPreloader.Services
                     {
                         _launchWarningConsumed = true;
                     }
+
+                    _onBootstrapRequested?.Invoke();
 
                     return new
                     {

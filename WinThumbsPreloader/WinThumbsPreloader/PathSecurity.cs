@@ -18,9 +18,35 @@ namespace WinThumbsPreloader
     internal static class PathSecurity
     {
         private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFFu;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x0010u;
         private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400u;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
         private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000u;
+        private const uint GENERIC_READ = 0x80000000u;
         private const uint VOLUME_NAME_DOS = 0x0u;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -45,18 +71,45 @@ namespace WinThumbsPreloader
             uint cchFilePath,
             uint dwFlags);
 
+        internal static bool ShouldFailClosedOnGetFileAttributesError(int win32Error) =>
+            win32Error != ERROR_FILE_NOT_FOUND && win32Error != ERROR_PATH_NOT_FOUND;
+
+        internal static string TrimTrailingDirectorySeparatorsUnlessRoot(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return string.Empty;
+
+            string trimmed = path.Trim();
+            string? root = Path.GetPathRoot(trimmed);
+            if (!string.IsNullOrEmpty(root) &&
+                root.Length == 3 &&
+                root[1] == ':' &&
+                (root[2] == Path.DirectorySeparatorChar || root[2] == Path.AltDirectorySeparatorChar) &&
+                string.Equals(
+                    trimmed.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return root;
+            }
+
+            string result = trimmed.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return result.Length > 0 ? result : trimmed;
+        }
+
         /// <summary>
         /// Fast single-syscall check for <see cref="FileAttributes.ReparsePoint"/> on an existing path.
-        /// Returns <c>false</c> if the path is null, empty, or does not exist.
+        /// Fails closed on Win32 errors other than file/path not found (2 / 3).
         /// </summary>
         public static bool IsReparsePoint(string? path)
         {
             if (string.IsNullOrWhiteSpace(path))
                 return false;
 
-            uint attrs = GetFileAttributesW(path);
+            string normalized = TrimTrailingDirectorySeparatorsUnlessRoot(path);
+            uint attrs = GetFileAttributesW(normalized);
             if (attrs == INVALID_FILE_ATTRIBUTES)
-                return false;
+                return ShouldFailClosedOnGetFileAttributesError(Marshal.GetLastWin32Error());
 
             return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         }
@@ -110,7 +163,7 @@ namespace WinThumbsPreloader
             string fullPath;
             try
             {
-                fullPath = Path.GetFullPath(fileOrDirectoryPath);
+                fullPath = TrimTrailingDirectorySeparatorsUnlessRoot(Path.GetFullPath(fileOrDirectoryPath));
             }
             catch
             {
@@ -163,6 +216,130 @@ namespace WinThumbsPreloader
             if (HasReparsePointOrJunctionInPath(filePath, rejectAnyLeafOrParentReparsePoint: true))
             {
                 throw new IOException($"Refusing to read through a reparse point or symbolic link: '{filePath}'.");
+            }
+        }
+
+        public static DirectoryInfo EnsureSafeDirectoryExists(
+            string directoryPath,
+            bool rejectAnyLeafOrParentReparsePoint = false)
+        {
+            if (string.IsNullOrWhiteSpace(directoryPath))
+                throw new ArgumentException("Directory path cannot be empty.", nameof(directoryPath));
+
+            string fullPath = TrimTrailingDirectorySeparatorsUnlessRoot(Path.GetFullPath(directoryPath));
+            if (HasReparsePointOrJunctionInPath(fullPath, rejectAnyLeafOrParentReparsePoint) ||
+                IsReparsePoint(fullPath))
+            {
+                throw new IOException($"Refusing to create or use directory through a reparse point or symbolic link: '{fullPath}'.");
+            }
+
+            DirectoryInfo dirInfo = Directory.CreateDirectory(fullPath);
+            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                HasReparsePointOrJunctionInPath(fullPath, rejectAnyLeafOrParentReparsePoint) ||
+                IsReparsePoint(fullPath))
+            {
+                throw new IOException($"Directory resolved to an unsafe reparse point: '{fullPath}'.");
+            }
+
+            return dirInfo;
+        }
+
+        public static FileStream OpenSafeRegularFileForRead(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
+
+            string fullPath = TrimTrailingDirectorySeparatorsUnlessRoot(Path.GetFullPath(filePath));
+            if (HasReparsePointOrJunctionInPath(fullPath, rejectAnyLeafOrParentReparsePoint: true))
+            {
+                throw new IOException($"Refusing to open file through a reparse point or symbolic link: '{fullPath}'.");
+            }
+
+            SafeFileHandle handle = CreateFileW(
+                fullPath,
+                GENERIC_READ,
+                FileShare.Read | FileShare.Delete,
+                IntPtr.Zero,
+                FileMode.Open,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                if (err == ERROR_FILE_NOT_FOUND)
+                    throw new FileNotFoundException($"File not found: '{fullPath}'.", fullPath);
+                if (err == ERROR_PATH_NOT_FOUND)
+                    throw new DirectoryNotFoundException($"Directory not found for '{fullPath}'.");
+
+                throw new IOException($"Unable to safely open '{fullPath}' (Win32 error {err}).", err);
+            }
+
+            try
+            {
+                if (!GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+                    throw new IOException($"Failed verifying attributes of opened file '{fullPath}'.");
+
+                if ((fileInfo.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+                    throw new IOException($"Refusing to read directory or reparse point '{fullPath}'.");
+
+                var sb = new StringBuilder(512);
+                uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                if (len >= sb.Capacity)
+                {
+                    sb.EnsureCapacity((int)len + 1);
+                    len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                }
+
+                if (len == 0 || len >= sb.Capacity)
+                    throw new IOException($"Failed resolving canonical path for '{fullPath}'.");
+
+                string finalKey = NormalizePathKey(sb.ToString(0, (int)len));
+                string expectedKey = NormalizePathKey(fullPath);
+                if (!string.Equals(finalKey, expectedKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? parentDir = Path.GetDirectoryName(fullPath);
+                    string fileName = Path.GetFileName(fullPath);
+                    if (string.IsNullOrEmpty(parentDir) ||
+                        !TryGetCanonicalPathKey(parentDir, out string? canonicalParent) ||
+                        string.IsNullOrEmpty(canonicalParent) ||
+                        !string.Equals(finalKey, NormalizePathKey(Path.Combine(canonicalParent, fileName)), StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new IOException($"Canonical handle path '{finalKey}' does not match '{expectedKey}'.");
+                    }
+                }
+
+                return new OwnedSafeFileStream(handle, FileAccess.Read);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        private sealed class OwnedSafeFileStream : FileStream
+        {
+            private readonly SafeFileHandle _ownedHandle;
+
+            public OwnedSafeFileStream(SafeFileHandle handle, FileAccess access)
+                : base(handle, access)
+            {
+                _ownedHandle = handle;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                try
+                {
+                    base.Dispose(disposing);
+                }
+                finally
+                {
+                    if (disposing)
+                        _ownedHandle.Dispose();
+                }
             }
         }
 

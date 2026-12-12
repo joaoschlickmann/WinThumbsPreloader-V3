@@ -25,6 +25,9 @@ namespace WinThumbsPreloader.Forms
         public const string VirtualHostName = WebBridge.TrustedHost;
         public const string EntryUrl = "https://app.winthumbspreloader.local/index.html";
 
+        private const int MaxPendingEvents = 32;
+        private static volatile bool _webViewShellFallbackSticky;
+
         private readonly TrayHostController _trayHost;
         private readonly WebView2 _webView;
         private readonly PreloadService _preloadService;
@@ -36,16 +39,27 @@ namespace WinThumbsPreloader.Forms
         private readonly OrphanScheduleService _orphanScheduleService;
         private readonly WebBridge _bridge;
         private readonly string? _explicitUserDataFolderOverride;
+        private readonly CancellationTokenSource _lifetimeCts = new();
+        private readonly CancellationToken _lifetimeToken;
+        private readonly Queue<string> _pendingEvents = new();
 
         private readonly TaskCompletionSource<bool> _readyTcs =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private string _initialView;
         private string _currentThemeMode;
+        private string _wwwrootDir = string.Empty;
         private bool _initializationStarted;
         private bool _coreInitialized;
+        private bool _uiReady;
         private bool _allowExplicitClose;
         private bool _fallbackTriggered;
+        private int _resourcesCleanedUp;
+
+        internal static bool IsWebViewShellFallbackSticky => _webViewShellFallbackSticky;
+        internal static void ResetWebViewShellFallbackForTests() => _webViewShellFallbackSticky = false;
+        internal bool IsCleanedUp => Volatile.Read(ref _resourcesCleanedUp) != 0;
+        internal CancellationToken LifetimeToken => _lifetimeToken;
 
         public event EventHandler? WebViewFallbackRequested;
 
@@ -59,6 +73,7 @@ namespace WinThumbsPreloader.Forms
             string? initialView,
             string? explicitUserDataFolderOverride)
         {
+            _lifetimeToken = _lifetimeCts.Token;
             _trayHost = trayHost ?? throw new ArgumentNullException(nameof(trayHost));
             _initialView = NormalizeViewName(initialView);
             _explicitUserDataFolderOverride = explicitUserDataFolderOverride;
@@ -88,7 +103,8 @@ namespace WinThumbsPreloader.Forms
                 onQuit: () => BeginInvoke(new Action(RequestExit)),
                 getInitialView: () => _initialView,
                 orphanService: _orphanService,
-                orphanScheduleService: _orphanScheduleService);
+                orphanScheduleService: _orphanScheduleService,
+                onBootstrapRequested: MarkUiReadyAndFlushPendingEvents);
 
             SuspendLayout();
             Name = nameof(MainShellForm);
@@ -143,7 +159,12 @@ namespace WinThumbsPreloader.Forms
 
         public static bool CanUseWebViewShell()
         {
-            return TryResolveWwwRootDir(out _) && IsWebView2RuntimeAvailable();
+            return !_webViewShellFallbackSticky && TryResolveWwwRootDir(out _) && IsWebView2RuntimeAvailable();
+        }
+
+        internal static bool IsAllowedWebResourceRequestUri(string? requestUri)
+        {
+            return WebBridge.IsTrustedWebOrigin(requestUri);
         }
 
         public static string GetWebView2UserDataFolder()
@@ -176,18 +197,7 @@ namespace WinThumbsPreloader.Forms
             }
 
             string fullPath = Path.GetFullPath(candidate);
-            if (PathSecurity.HasReparsePointOrJunctionInPath(fullPath, rejectAnyLeafOrParentReparsePoint: false) ||
-                PathSecurity.IsReparsePoint(fullPath))
-            {
-                throw new IOException($"WebView2 UserDataFolder cannot traverse or be a reparse point: '{fullPath}'.");
-            }
-
-            DirectoryInfo dirInfo = Directory.CreateDirectory(fullPath);
-            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                throw new IOException($"WebView2 UserDataFolder cannot be a reparse point: '{fullPath}'.");
-            }
-
+            PathSecurity.EnsureSafeDirectoryExists(fullPath, rejectAnyLeafOrParentReparsePoint: false);
             return fullPath;
         }
 
@@ -281,14 +291,18 @@ namespace WinThumbsPreloader.Forms
                     return;
 
                 CoreWebView2 core = _webView.CoreWebView2;
+                _wwwrootDir = wwwrootDir;
                 ConfigureCoreWebView2Security(core, wwwrootDir);
 
                 core.NavigationStarting += Core_NavigationStarting;
+                core.FrameNavigationStarting += Core_FrameNavigationStarting;
+                core.WebResourceRequested += Core_WebResourceRequested;
                 core.NewWindowRequested += Core_NewWindowRequested;
                 core.PermissionRequested += Core_PermissionRequested;
                 core.DownloadStarting += Core_DownloadStarting;
                 core.WebMessageReceived += Core_WebMessageReceived;
                 core.NavigationCompleted += Core_NavigationCompleted;
+                core.ProcessFailed += Core_ProcessFailed;
 
                 _coreInitialized = true;
                 core.Navigate(EntryUrl);
@@ -316,6 +330,9 @@ namespace WinThumbsPreloader.Forms
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.Settings.IsScriptEnabled = true;
             core.Settings.IsWebMessageEnabled = true;
+            core.Settings.IsZoomControlEnabled = false;
+            core.Settings.IsPinchZoomEnabled = false;
+            core.Settings.IsReputationCheckingRequired = false;
 
 #if !DEBUG
             core.Settings.AreDevToolsEnabled = false;
@@ -323,10 +340,88 @@ namespace WinThumbsPreloader.Forms
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
 #endif
 
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             core.SetVirtualHostNameToFolderMapping(
                 VirtualHostName,
                 wwwrootDir,
                 CoreWebView2HostResourceAccessKind.DenyCors);
+        }
+
+        private void Core_FrameNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            WriteLine($"Blocked subframe WebView2 navigation to '{e.Uri}'.", LoggingFrequency.GUILogging);
+            e.Cancel = true;
+        }
+
+        private void Core_WebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+        {
+            if (!IsAllowedWebResourceRequestUri(e.Request.Uri))
+            {
+                WriteLine($"Blocked untrusted WebView2 resource request to '{e.Request.Uri}'.", LoggingFrequency.GUILogging);
+                CoreWebView2? core = _webView.CoreWebView2;
+                if (core?.Environment != null)
+                {
+                    e.Response = core.Environment.CreateWebResourceResponse(
+                        Stream.Null,
+                        403,
+                        "Forbidden",
+                        "Content-Type: text/plain");
+                }
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(_wwwrootDir) &&
+                Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out Uri? uri) &&
+                (string.Equals(uri.AbsolutePath, "/", StringComparison.Ordinal) ||
+                 string.Equals(uri.AbsolutePath, "/index.html", StringComparison.OrdinalIgnoreCase)))
+            {
+                string indexPath = Path.Combine(_wwwrootDir, "index.html");
+                if (PathSecurity.IsSafeRegularFileWithinLimit(indexPath, 2L * 1024 * 1024, out _))
+                {
+                    try
+                    {
+                        using FileStream fs = PathSecurity.OpenSafeRegularFileForRead(indexPath);
+                        byte[] htmlBytes = new byte[fs.Length];
+                        int offset = 0;
+                        while (offset < htmlBytes.Length)
+                        {
+                            int read = fs.Read(htmlBytes, offset, htmlBytes.Length - offset);
+                            if (read == 0)
+                                break;
+                            offset += read;
+                        }
+
+                        if (offset == htmlBytes.Length && _webView.CoreWebView2?.Environment != null)
+                        {
+                            var contentStream = new MemoryStream(htmlBytes, writable: false);
+                            const string cspHeaders =
+                                "Content-Type: text/html; charset=utf-8\r\n" +
+                                "X-Content-Type-Options: nosniff\r\n" +
+                                "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; frame-src 'none'; frame-ancestors 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+                            e.Response = _webView.CoreWebView2.Environment.CreateWebResourceResponse(
+                                contentStream,
+                                200,
+                                "OK",
+                                cspHeaders);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteLine("Failed serving hardened index.html response: " + ex.Message, LoggingFrequency.DebugLogging);
+                    }
+                }
+            }
+        }
+
+        private void Core_ProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+        {
+            WriteLine($"WebView2 process failed: Kind={e.ProcessFailedKind}, Reason={e.Reason}", LoggingFrequency.GUILogging);
+            if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
+                or CoreWebView2ProcessFailedKind.RenderProcessExited
+                or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            {
+                TriggerFallback();
+            }
         }
 
         private void Core_NavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
@@ -368,6 +463,10 @@ namespace WinThumbsPreloader.Forms
             {
                 WriteLine($"WebView2 navigation completed with status: {e.WebErrorStatus}", LoggingFrequency.GUILogging);
                 _readyTcs.TrySetResult(false);
+                if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                {
+                    TriggerFallback();
+                }
             }
         }
 
@@ -375,6 +474,12 @@ namespace WinThumbsPreloader.Forms
         {
             try
             {
+                if (!WebBridge.IsTrustedWebOrigin(e.Source))
+                {
+                    WriteLine($"Ignored WebView2 WebMessage from untrusted source '{e.Source}'.", LoggingFrequency.GUILogging);
+                    return;
+                }
+
                 List<string>? droppedPaths = null;
                 try
                 {
@@ -398,9 +503,10 @@ namespace WinThumbsPreloader.Forms
                 string responseJson = await _bridge.HandleMessageJsonAsync(
                     e.WebMessageAsJson,
                     e.Source,
-                    droppedPaths);
+                    droppedPaths,
+                    _lifetimeToken);
 
-                if (IsDisposed || Disposing || _webView.CoreWebView2 == null)
+                if (IsDisposed || Disposing || _lifetimeToken.IsCancellationRequested || _webView.CoreWebView2 == null)
                     return;
 
                 try
@@ -411,6 +517,10 @@ namespace WinThumbsPreloader.Forms
                 {
                     WriteLine("Failed posting WebMessage response: " + ex.Message, LoggingFrequency.DebugLogging);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Window closing/disposed during IPC dispatch
             }
             catch (Exception ex)
             {
@@ -423,7 +533,7 @@ namespace WinThumbsPreloader.Forms
             string normalized = NormalizeViewName(view);
             _initialView = normalized;
 
-            if (_coreInitialized && !IsDisposed && _webView.CoreWebView2 != null)
+            if (!IsDisposed && !Disposing && (_coreInitialized || _uiReady))
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("shell:navigate", new { view = normalized }));
             }
@@ -465,7 +575,7 @@ namespace WinThumbsPreloader.Forms
                 throw new InvalidOperationException("WebView2 initial page navigation failed.");
         }
 
-        public async Task<bool> CaptureWebViewPreviewAsync(string outputPngPath)
+        internal async Task<bool> CaptureWebViewPreviewAsync(string outputPngPath)
         {
             if (string.IsNullOrWhiteSpace(outputPngPath) || IsDisposed || Disposing)
                 return false;
@@ -486,15 +596,14 @@ namespace WinThumbsPreloader.Forms
             string? dir = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrWhiteSpace(dir))
             {
-                if (PathSecurity.HasReparsePointOrJunctionInPath(dir, rejectAnyLeafOrParentReparsePoint: false) ||
-                    PathSecurity.IsReparsePoint(dir))
+                try
+                {
+                    PathSecurity.EnsureSafeDirectoryExists(dir, rejectAnyLeafOrParentReparsePoint: false);
+                }
+                catch
                 {
                     return false;
                 }
-
-                DirectoryInfo dirInfo = Directory.CreateDirectory(dir);
-                if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                    return false;
             }
 
             PathSecurity.EnsureSafeFileForWrite(fullPath);
@@ -508,7 +617,7 @@ namespace WinThumbsPreloader.Forms
             return File.Exists(fullPath);
         }
 
-        public async Task<bool> ScrollHeadingIntoViewAsync(string headingText)
+        internal async Task<bool> ScrollHeadingIntoViewAsync(string headingText)
         {
             if (string.IsNullOrWhiteSpace(headingText) || headingText.Length > 200 || IsDisposed || Disposing)
                 return false;
@@ -569,6 +678,24 @@ namespace WinThumbsPreloader.Forms
 
         private void MainShellForm_FormClosed(object? sender, FormClosedEventArgs e)
         {
+            CleanupSubscriptionsAndResources();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CleanupSubscriptionsAndResources();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private void CleanupSubscriptionsAndResources()
+        {
+            if (Interlocked.Exchange(ref _resourcesCleanedUp, 1) != 0)
+                return;
+
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
             _trayHost.SnapshotUpdated -= TrayHost_SnapshotUpdated;
             _trayHost.ProgressUpdated -= TrayHost_ProgressUpdated;
@@ -576,6 +703,14 @@ namespace WinThumbsPreloader.Forms
             _trayHost.UpdateAvailableDetected -= TrayHost_UpdateAvailableDetected;
             _trayHost.PreloadStatusUpdated -= TrayHost_PreloadStatusUpdated;
             _orphanService.StatusChanged -= OrphanService_StatusChanged;
+
+            try { _lifetimeCts.Cancel(); } catch { }
+            try { _lifetimeCts.Dispose(); } catch { }
+
+            lock (_pendingEvents)
+            {
+                _pendingEvents.Clear();
+            }
 
             _readyTcs.TrySetCanceled();
             DisposeWebViewSafe();
@@ -588,11 +723,14 @@ namespace WinThumbsPreloader.Forms
                 if (_webView.CoreWebView2 != null)
                 {
                     _webView.CoreWebView2.NavigationStarting -= Core_NavigationStarting;
+                    _webView.CoreWebView2.FrameNavigationStarting -= Core_FrameNavigationStarting;
+                    _webView.CoreWebView2.WebResourceRequested -= Core_WebResourceRequested;
                     _webView.CoreWebView2.NewWindowRequested -= Core_NewWindowRequested;
                     _webView.CoreWebView2.PermissionRequested -= Core_PermissionRequested;
                     _webView.CoreWebView2.DownloadStarting -= Core_DownloadStarting;
                     _webView.CoreWebView2.WebMessageReceived -= Core_WebMessageReceived;
                     _webView.CoreWebView2.NavigationCompleted -= Core_NavigationCompleted;
+                    _webView.CoreWebView2.ProcessFailed -= Core_ProcessFailed;
                 }
             }
             catch { }
@@ -605,22 +743,36 @@ namespace WinThumbsPreloader.Forms
             catch { }
         }
 
+        internal void TriggerFallbackForTests() => TriggerFallback();
+
         private void TriggerFallback()
         {
             if (_fallbackTriggered)
                 return;
 
             _fallbackTriggered = true;
+            _webViewShellFallbackSticky = true;
             _readyTcs.TrySetResult(false);
 
-            if (WebViewFallbackRequested != null)
+            void DispatchFallback()
             {
-                WebViewFallbackRequested.Invoke(this, EventArgs.Empty);
+                if (IsDisposed)
+                    return;
+
+                if (WebViewFallbackRequested != null)
+                {
+                    WebViewFallbackRequested.Invoke(this, EventArgs.Empty);
+                }
+                else
+                {
+                    Program.FallbackToLegacyAboutForm(this);
+                }
             }
+
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(new Action(DispatchFallback));
             else
-            {
-                Program.FallbackToLegacyAboutForm(this);
-            }
+                DispatchFallback();
         }
 
         private void SystemEvents_UserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
@@ -679,15 +831,74 @@ namespace WinThumbsPreloader.Forms
             return tcs.Task;
         }
 
+        private void MarkUiReadyAndFlushPendingEvents()
+        {
+            void FlushOnUi()
+            {
+                if (IsDisposed || Disposing)
+                    return;
+
+                _uiReady = true;
+                if (!_coreInitialized || _webView.CoreWebView2 == null)
+                    return;
+
+                string[] queued;
+                lock (_pendingEvents)
+                {
+                    if (_pendingEvents.Count == 0)
+                        return;
+
+                    queued = _pendingEvents.ToArray();
+                    _pendingEvents.Clear();
+                }
+
+                foreach (string evJson in queued)
+                {
+                    try
+                    {
+                        _webView.CoreWebView2.PostWebMessageAsJson(evJson);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (IsDisposed || Disposing)
+                return;
+
+            if (IsHandleCreated && InvokeRequired)
+                BeginInvoke(new Action(FlushOnUi));
+            else
+                FlushOnUi();
+        }
+
         private Task PostEventJsonAsync(string eventJson)
         {
-            if (IsDisposed || Disposing || !_coreInitialized)
+            if (IsDisposed || Disposing)
                 return Task.CompletedTask;
+
+            void EnqueuePending()
+            {
+                lock (_pendingEvents)
+                {
+                    while (_pendingEvents.Count >= MaxPendingEvents)
+                        _pendingEvents.Dequeue();
+                    _pendingEvents.Enqueue(eventJson);
+                }
+            }
 
             void Send()
             {
-                if (IsDisposed || Disposing || _webView.CoreWebView2 == null)
+                if (IsDisposed || Disposing)
                     return;
+
+                if (!_uiReady || !_coreInitialized || _webView.CoreWebView2 == null)
+                {
+                    EnqueuePending();
+                    return;
+                }
 
                 try
                 {
@@ -699,17 +910,24 @@ namespace WinThumbsPreloader.Forms
                 }
             }
 
-            if (InvokeRequired)
-                BeginInvoke(new Action(Send));
+            if (IsHandleCreated)
+            {
+                if (InvokeRequired)
+                    BeginInvoke(new Action(Send));
+                else
+                    Send();
+            }
             else
-                Send();
+            {
+                EnqueuePending();
+            }
 
             return Task.CompletedTask;
         }
 
         private void TrayHost_SnapshotUpdated(object? sender, CacheSnapshot snapshot)
         {
-            if (Visible && _coreInitialized && !IsDisposed)
+            if (Visible && _uiReady && _coreInitialized && !IsDisposed)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:telemetry", snapshot));
             }
@@ -717,7 +935,7 @@ namespace WinThumbsPreloader.Forms
 
         private void TrayHost_ProgressUpdated(object? sender, TrayProgressEventArgs e)
         {
-            if (Visible && _coreInitialized && !IsDisposed)
+            if (Visible && _uiReady && _coreInitialized && !IsDisposed)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:progress", new { operation = e.Operation, percent = e.Percent }));
             }
@@ -725,7 +943,7 @@ namespace WinThumbsPreloader.Forms
 
         private void TrayHost_CacheResetDetected(object? sender, CacheResetEventArgs e)
         {
-            if (_coreInitialized && !IsDisposed)
+            if (!IsDisposed && !Disposing)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:resetDetected", e));
             }
@@ -733,7 +951,7 @@ namespace WinThumbsPreloader.Forms
 
         private void TrayHost_UpdateAvailableDetected(object? sender, UpdateStatusDto status)
         {
-            if (_coreInitialized && !IsDisposed)
+            if (!IsDisposed && !Disposing)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("update:available", status));
             }
@@ -741,7 +959,7 @@ namespace WinThumbsPreloader.Forms
 
         private void TrayHost_PreloadStatusUpdated(object? sender, ScheduleExecutionStatus status)
         {
-            if (Visible && _coreInitialized && !IsDisposed)
+            if (Visible && _uiReady && _coreInitialized && !IsDisposed)
             {
                 _ = PostEventJsonAsync(WebBridge.SerializeEvent("schedule:progress", status));
             }
@@ -749,13 +967,23 @@ namespace WinThumbsPreloader.Forms
 
         private void OrphanService_StatusChanged(OrphanJobStatus status)
         {
-            if (_coreInitialized && !IsDisposed)
+            if (IsDisposed || Disposing)
+                return;
+
+            _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:orphanProgress", WebBridge.MapOrphanStatusDto(status)));
+            if (status.JobKind == "clean" && status.State == "completed")
             {
-                _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:orphanProgress", WebBridge.MapOrphanStatusDto(status)));
-                if (status.JobKind == "clean" && status.State == "completed")
+                _ = Task.Run(() =>
                 {
-                    _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:telemetry", _trayHost.CacheService.GetSnapshot()));
-                }
+                    if (IsDisposed || Disposing || _lifetimeToken.IsCancellationRequested)
+                        return;
+
+                    CacheSnapshot snapshot = _trayHost.CacheService.GetSnapshot();
+                    if (!IsDisposed && !Disposing)
+                    {
+                        _ = PostEventJsonAsync(WebBridge.SerializeEvent("cache:telemetry", snapshot));
+                    }
+                });
             }
         }
 

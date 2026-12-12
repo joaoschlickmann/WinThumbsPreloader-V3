@@ -1,7 +1,13 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -9,6 +15,7 @@ namespace WinThumbsPreloader.Tests
     public sealed class AutoUpdaterTests : IDisposable
     {
         private readonly string _tempDir;
+        private readonly List<string> _createdJunctions = new();
 
         public AutoUpdaterTests()
         {
@@ -18,6 +25,16 @@ namespace WinThumbsPreloader.Tests
 
         public void Dispose()
         {
+            for (int i = _createdJunctions.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    if (Directory.Exists(_createdJunctions[i]))
+                        Directory.Delete(_createdJunctions[i], recursive: false);
+                }
+                catch { }
+            }
+
             try
             {
                 if (Directory.Exists(_tempDir))
@@ -26,6 +43,24 @@ namespace WinThumbsPreloader.Tests
             catch
             {
             }
+        }
+
+        private void CreateNtfsJunction(string junctionPath, string targetPath)
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetPath}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+
+            Assert.NotNull(proc);
+            proc!.WaitForExit(5000);
+            Assert.Equal(0, proc.ExitCode);
+            _createdJunctions.Add(junctionPath);
         }
 
         private static byte[] CreateValidMockPePayload(int size = 2048)
@@ -245,22 +280,154 @@ namespace WinThumbsPreloader.Tests
             AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 2048, expectedSha256: actualSha256, requireSha256: true);
 
             Assert.Throws<InvalidDataException>(() =>
-                AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 2048, expectedSha256: null, requireSha256: true));
+                AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 2048, expectedSha256: null));
 
             Assert.Throws<InvalidDataException>(() =>
                 AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 2048, expectedSha256: wrongSha256));
 
             Assert.Throws<InvalidDataException>(() =>
-                AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 9999));
+                AutoUpdater.ValidateDownloadedExecutable(validExe, expectedSize: 9999, expectedSha256: actualSha256));
 
             string htmlErrorFile = Path.Combine(_tempDir, "error-setup.exe");
             byte[] htmlBytes = new byte[2048];
             htmlBytes[0] = (byte)'<';
             htmlBytes[1] = (byte)'!';
             File.WriteAllBytes(htmlErrorFile, htmlBytes);
+            string htmlSha256 = Convert.ToHexString(SHA256.HashData(htmlBytes)).ToLowerInvariant();
 
             Assert.Throws<InvalidDataException>(() =>
-                AutoUpdater.ValidateDownloadedExecutable(htmlErrorFile));
+                AutoUpdater.ValidateDownloadedExecutable(htmlErrorFile, expectedSha256: htmlSha256));
+        }
+
+        [Fact]
+        public void ValidateDownloadedExecutable_RejectsZeroAndOutOfBoundsPeOffsets_AndJunctionPaths()
+        {
+            foreach (int badOffset in new[] { 0, 32, -4, 2046 })
+            {
+                string badPePath = Path.Combine(_tempDir, $"bad_pe_{badOffset}.exe");
+                byte[] badPayload = new byte[2048];
+                badPayload[0] = (byte)'M';
+                badPayload[1] = (byte)'Z';
+                BinaryPrimitives.WriteInt32LittleEndian(badPayload.AsSpan(0x3C, 4), badOffset);
+                File.WriteAllBytes(badPePath, badPayload);
+                string sha = Convert.ToHexString(SHA256.HashData(badPayload)).ToLowerInvariant();
+
+                Assert.Throws<InvalidDataException>(() =>
+                    AutoUpdater.ValidateDownloadedExecutable(badPePath, expectedSize: 2048, expectedSha256: sha));
+            }
+
+            string victimDir = Path.Combine(_tempDir, "VictimExeDir");
+            Directory.CreateDirectory(victimDir);
+            byte[] validBytes = CreateValidMockPePayload(2048);
+            File.WriteAllBytes(Path.Combine(victimDir, "setup.exe"), validBytes);
+            string validSha = Convert.ToHexString(SHA256.HashData(validBytes)).ToLowerInvariant();
+
+            string junctionDir = Path.Combine(_tempDir, "JunctionExeDir");
+            CreateNtfsJunction(junctionDir, victimDir);
+
+            Assert.ThrowsAny<IOException>(() =>
+                AutoUpdater.ValidateDownloadedExecutable(
+                    Path.Combine(junctionDir, "setup.exe"),
+                    expectedSize: 2048,
+                    expectedSha256: validSha));
+        }
+
+        [Fact]
+        public void ParseReleasesJson_OversizedBetaNumber_DoesNotThrowOverflowException()
+        {
+            string json = """
+            [
+              {
+                "tag_name": "v9.0.0-beta99999999999999999999",
+                "draft": false,
+                "prerelease": true
+              }
+            ]
+            """;
+
+            var result = AutoUpdater.ParseReleasesJson(json, "3.0.0-beta1");
+            Assert.NotNull(result);
+        }
+
+        private sealed class StubRedirectHandler : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, int, HttpResponseMessage> _responder;
+            public List<Uri> RequestedUris { get; } = new();
+
+            public StubRedirectHandler(Func<HttpRequestMessage, int, HttpResponseMessage> responder)
+            {
+                _responder = responder;
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                RequestedUris.Add(request.RequestUri!);
+                return Task.FromResult(_responder(request, RequestedUris.Count));
+            }
+        }
+
+        [Fact]
+        public async Task SendWithValidatedRedirectsAsync_BlocksUntrustedOrHttpRedirectBeforeConnecting_AndFollowsTrustedCdn()
+        {
+            var initialUri = new Uri("https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/download/v3.1.0/WinThumbsPreloader-3.1.0-setup.exe");
+
+            // 1. Untrusted external host redirect must be blocked before connecting to second hop
+            var evilHandler = new StubRedirectHandler((_, _) =>
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.Redirect);
+                r.Headers.Location = new Uri("https://evil.example.com/payload.exe");
+                return r;
+            });
+            using (var client = new HttpClient(evilHandler))
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    AutoUpdater.SendWithValidatedRedirectsAsync(
+                        client,
+                        initialUri,
+                        uri => AutoUpdater.IsTrustedGitHubDownloadUrl(uri.AbsoluteUri, allowCdnRedirectHost: true)));
+                Assert.Single(evilHandler.RequestedUris);
+            }
+
+            // 2. Downgrade to plain http:// must be blocked before connecting
+            var httpDowngradeHandler = new StubRedirectHandler((_, _) =>
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.MovedPermanently);
+                r.Headers.Location = new Uri("http://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/download/v3.1.0/WinThumbsPreloader-3.1.0-setup.exe");
+                return r;
+            });
+            using (var client = new HttpClient(httpDowngradeHandler))
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    AutoUpdater.SendWithValidatedRedirectsAsync(
+                        client,
+                        initialUri,
+                        uri => AutoUpdater.IsTrustedGitHubDownloadUrl(uri.AbsoluteUri, allowCdnRedirectHost: true)));
+                Assert.Single(httpDowngradeHandler.RequestedUris);
+            }
+
+            // 3. Trusted GitHub CDN redirect succeeds
+            var trustedHandler = new StubRedirectHandler((_, hop) =>
+            {
+                if (hop == 1)
+                {
+                    var r = new HttpResponseMessage(HttpStatusCode.Redirect);
+                    r.Headers.Location = new Uri("https://objects.githubusercontent.com/github-production-release-asset-123/setup.exe");
+                    return r;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([1, 2, 3, 4])
+                };
+            });
+            using (var client = new HttpClient(trustedHandler))
+            {
+                using var response = await AutoUpdater.SendWithValidatedRedirectsAsync(
+                    client,
+                    initialUri,
+                    uri => AutoUpdater.IsTrustedGitHubDownloadUrl(uri.AbsoluteUri, allowCdnRedirectHost: true));
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(2, trustedHandler.RequestedUris.Count);
+            }
         }
 
         [Fact]

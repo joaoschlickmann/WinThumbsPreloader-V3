@@ -262,10 +262,17 @@ namespace WinThumbsPreloader.Tests
             Assert.Contains("PrivilegesRequired=admin", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("DisableDirPage=yes", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("UsePreviousAppDir=no", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(@"AppMutex=Local\{#MyAppName}_SingleInstance_v3_{#MyAppId}_Mutex", issContent, StringComparison.Ordinal);
             Assert.Contains("SignalRunningInstanceShutdown", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("InitializeUninstall", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("CurUninstallStepChanged", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("usPostUninstall", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("Exec(AppExe, '-shutdown'", issContent, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("{localappdata}\\Programs\\{#MyAppName}", issContent, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("{userprograms}\\{#MyAppName}.lnk", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("{localappdata}", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("{userprograms}", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("{userdesktop}", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("AssetsDir) + '*'", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("HasLUAShield", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("WinThumbsCodecs.dll", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("pdfium.dll", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("PDFIUM-LICENSE.txt", issContent, StringComparison.OrdinalIgnoreCase);
@@ -273,6 +280,8 @@ namespace WinThumbsPreloader.Tests
             Assert.Contains("restartreplace uninsrestartdelete", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("[UninstallRun]", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("-uninstall-codecs", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("WinThumbsPreloaderTask", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("WinThumbsPreloaderOrphanCleanup", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("[InstallDelete]", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(@"{app}\wwwroot", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Microsoft.Web.WebView2.Core.dll", issContent, StringComparison.OrdinalIgnoreCase);

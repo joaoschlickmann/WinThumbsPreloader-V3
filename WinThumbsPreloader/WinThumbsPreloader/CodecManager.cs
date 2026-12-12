@@ -87,6 +87,12 @@ namespace WinThumbsPreloader
         private const string WindowsPhotoThumbnailClsid = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}";
         private const int MaxBackupFileBytes = 1_048_576;
 
+        private static readonly JsonSerializerOptions BackupJsonOptions = new()
+        {
+            WriteIndented = true,
+            MaxDepth = 16
+        };
+
         public static readonly IReadOnlyList<CodecFamilyInfo> Families =
         [
             new CodecFamilyInfo
@@ -850,11 +856,31 @@ namespace WinThumbsPreloader
             };
         }
 
+        internal static string? SanitizeProgId(string? rawProgId)
+        {
+            if (string.IsNullOrWhiteSpace(rawProgId))
+                return null;
+
+            string trimmed = rawProgId.Trim();
+            if (trimmed.Length == 0 || trimmed.Length > 256)
+                return null;
+
+            if (trimmed.Contains("..", StringComparison.Ordinal))
+                return null;
+
+            foreach (char c in trimmed)
+            {
+                if (c == '\\' || c == '/' || c == '\0' || char.IsControl(c))
+                    return null;
+            }
+
+            return trimmed;
+        }
+
         private static string? ReadUserChoiceProgId(string ext, WindowsOptimizer.RegistryHiveScope scope)
         {
             using var key = scope.OpenUserKey($@"{FileExtsBaseKey}\{ext}\UserChoice", writable: false);
-            string? progId = key?.GetValue("ProgId")?.ToString()?.Trim();
-            return string.IsNullOrWhiteSpace(progId) ? null : progId;
+            return SanitizeProgId(key?.GetValue("ProgId")?.ToString());
         }
 
         private static string? ResolveThumbnailClsidFromScope(
@@ -878,7 +904,7 @@ namespace WinThumbsPreloader
                 return direct;
 
             // 3) Default ProgId of .ext -> <ProgId>\ShellEx
-            string? defaultProgId = ReadMergedClassDefault($@"Software\Classes\{ext}", scope);
+            string? defaultProgId = SanitizeProgId(ReadMergedClassDefault($@"Software\Classes\{ext}", scope));
             if (!string.IsNullOrWhiteSpace(defaultProgId))
             {
                 string? progVal = ReadMergedClassDefault($@"Software\Classes\{defaultProgId}\ShellEx\{ThumbnailProviderIid}", scope);
@@ -1026,7 +1052,7 @@ namespace WinThumbsPreloader
                 }
 
                 string json = File.ReadAllText(backupPath, Encoding.UTF8);
-                var parsed = JsonSerializer.Deserialize<CodecBackupManifest>(json);
+                var parsed = JsonSerializer.Deserialize<CodecBackupManifest>(json, BackupJsonOptions);
                 if (parsed?.Entries != null)
                 {
                     return new CodecBackupManifest
@@ -1062,7 +1088,7 @@ namespace WinThumbsPreloader
             string? dir = Path.GetDirectoryName(backupPath);
             if (!string.IsNullOrWhiteSpace(dir))
             {
-                Directory.CreateDirectory(dir);
+                PathSecurity.EnsureSafeDirectoryExists(dir, rejectAnyLeafOrParentReparsePoint: true);
             }
 
             if (PathSecurity.HasReparsePointOrJunctionInPath(backupPath, rejectAnyLeafOrParentReparsePoint: true))
@@ -1070,7 +1096,7 @@ namespace WinThumbsPreloader
                 throw new InvalidOperationException($"Refusing to write codec backup to unsafe path: {backupPath}");
             }
 
-            string json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
+            string json = JsonSerializer.Serialize(manifest, BackupJsonOptions);
             string tempPath = backupPath + ".tmp." + Guid.NewGuid().ToString("N");
             try
             {
@@ -1092,10 +1118,14 @@ namespace WinThumbsPreloader
         {
             try
             {
+                int currentSessionId = Process.GetCurrentProcess().SessionId;
                 foreach (Process proc in Process.GetProcessesByName("dllhost"))
                 {
                     try
                     {
+                        if (proc.SessionId != currentSessionId)
+                            continue;
+
                         string? cmdLine = TryGetProcessCommandLine(proc);
                         if (!string.IsNullOrWhiteSpace(cmdLine) &&
                             cmdLine.Contains(SurrogateAppId, StringComparison.OrdinalIgnoreCase))

@@ -16,7 +16,8 @@ param(
     [switch]$CopyToOutput,
     [switch]$NoCopyToOutput,
     [switch]$SkipPdfiumDownload,
-    [switch]$FetchPdfiumOnly
+    [switch]$FetchPdfiumOnly,
+    [switch]$StageOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +27,7 @@ Set-Location $repoRoot
 $pdfiumTag = "chromium/8165"
 $pdfiumUrl = "https://github.com/bblanchon/pdfium-binaries/releases/download/$pdfiumTag/pdfium-win-x64.tgz"
 $pdfiumExpectedSha256 = "ca7338ae7779b8b1b82f4580305c4d762d214f8df1d54b47647fe3cc75989ded"
+$pdfiumDllExpectedSha256 = "31d249b8535dd5f351ae7f4b714dc4bb1d76b6069b321a309bc99271dd65f566"
 
 $cacheDir = Join-Path $repoRoot "artifacts\cache"
 $archivePath = Join-Path $cacheDir "pdfium-win-x64-chromium-8165.tgz"
@@ -52,6 +54,18 @@ function Assert-Sha256 {
 function Ensure-PdfiumPrebuilt {
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
     New-Item -ItemType Directory -Path $prebuiltDir -Force | Out-Null
+
+    if ((Test-Path -LiteralPath $pdfiumDllPath) -and (Test-Path -LiteralPath $pdfiumLicensePath)) {
+        try {
+            Assert-Sha256 -FilePath $pdfiumDllPath -ExpectedHash $pdfiumDllExpectedSha256
+            Write-Host "PDFium ready (verified SHA-256): $pdfiumDllPath ($([Math]::Round((Get-Item -LiteralPath $pdfiumDllPath).Length / 1MB, 2)) MB)" -ForegroundColor Green
+            return
+        }
+        catch {
+            Write-Warning "Cached pdfium.dll failed SHA-256 verification; removing and re-extracting."
+            Remove-Item -LiteralPath $pdfiumDllPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $needsDownload = $true
     if (Test-Path -LiteralPath $archivePath) {
@@ -111,7 +125,8 @@ function Ensure-PdfiumPrebuilt {
         }
     }
 
-    Write-Host "PDFium ready: $pdfiumDllPath ($([Math]::Round((Get-Item -LiteralPath $pdfiumDllPath).Length / 1MB, 2)) MB)" -ForegroundColor Green
+    Assert-Sha256 -FilePath $pdfiumDllPath -ExpectedHash $pdfiumDllExpectedSha256
+    Write-Host "PDFium ready (verified SHA-256): $pdfiumDllPath ($([Math]::Round((Get-Item -LiteralPath $pdfiumDllPath).Length / 1MB, 2)) MB)" -ForegroundColor Green
 }
 
 function Resolve-CargoExe {
@@ -135,47 +150,51 @@ if ($FetchPdfiumOnly) {
     exit 0
 }
 
-$manifestPath = Join-Path $repoRoot "WinThumbsCodecs\Cargo.toml"
-$lockPath = Join-Path $repoRoot "WinThumbsCodecs\Cargo.lock"
-if (-not (Test-Path -LiteralPath $manifestPath)) {
-    throw "Rust manifest not found at '$manifestPath'."
-}
+$targetSubDir = if ($Configuration -eq "Release") { "release" } else { "debug" }
+$builtDllPath = Join-Path $repoRoot "WinThumbsCodecs\target\$targetSubDir\WinThumbsCodecs.dll"
 
-$cargoExe = Resolve-CargoExe
-$cargoArgsBase = @("--manifest-path", $manifestPath)
-if (Test-Path -LiteralPath $lockPath) {
-    $cargoArgsBase += "--locked"
-}
+if (-not $StageOnly) {
+    $manifestPath = Join-Path $repoRoot "WinThumbsCodecs\Cargo.toml"
+    $lockPath = Join-Path $repoRoot "WinThumbsCodecs\Cargo.lock"
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        throw "Rust manifest not found at '$manifestPath'."
+    }
 
-if ($RunTests) {
-    Write-Host "Running WinThumbsCodecs Rust tests..." -ForegroundColor Yellow
-    $testArgs = @("test") + $cargoArgsBase
-    & $cargoExe @testArgs
+    $cargoExe = Resolve-CargoExe
+    $cargoArgsBase = @("--manifest-path", $manifestPath)
+    if (Test-Path -LiteralPath $lockPath) {
+        $cargoArgsBase += "--locked"
+    }
+
+    if ($RunTests) {
+        Write-Host "Running WinThumbsCodecs Rust tests..." -ForegroundColor Yellow
+        $testArgs = @("test") + $cargoArgsBase
+        & $cargoExe @testArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo test failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    Write-Host "Building WinThumbsCodecs ($Configuration)..." -ForegroundColor Cyan
+    $buildArgs = @("build") + $cargoArgsBase
+    if ($Configuration -eq "Release") {
+        $buildArgs += "--release"
+    }
+    & $cargoExe @buildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo test failed with exit code $LASTEXITCODE"
+        throw "cargo build failed with exit code $LASTEXITCODE"
     }
 }
 
-Write-Host "Building WinThumbsCodecs ($Configuration)..." -ForegroundColor Cyan
-$buildArgs = @("build") + $cargoArgsBase
-if ($Configuration -eq "Release") {
-    $buildArgs += "--release"
-}
-& $cargoExe @buildArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed with exit code $LASTEXITCODE"
-}
-
-$targetSubDir = if ($Configuration -eq "Release") { "release" } else { "debug" }
-$builtDllPath = Join-Path $repoRoot "WinThumbsCodecs\target\$targetSubDir\WinThumbsCodecs.dll"
 if (-not (Test-Path -LiteralPath $builtDllPath)) {
     throw "Expected compiled codec DLL not found at '$builtDllPath'."
 }
 
-Write-Host "Built DLL: $builtDllPath ($([Math]::Round((Get-Item -LiteralPath $builtDllPath).Length / 1MB, 2)) MB)" -ForegroundColor Green
+Write-Host "Codec DLL: $builtDllPath ($([Math]::Round((Get-Item -LiteralPath $builtDllPath).Length / 1MB, 2)) MB)" -ForegroundColor Green
 
-$shouldCopy = ($CopyToOutput -or -not $NoCopyToOutput) -and -not $NoCopyToOutput
+$shouldCopy = $StageOnly -or (-not $NoCopyToOutput)
 if ($shouldCopy) {
+    Assert-Sha256 -FilePath $pdfiumDllPath -ExpectedHash $pdfiumDllExpectedSha256
     $outCodecsDir = Join-Path $repoRoot "WinThumbsPreloader\WinThumbsPreloader\bin\$Configuration\net10.0-windows7.0\win-x64\Codecs"
     New-Item -ItemType Directory -Path $outCodecsDir -Force | Out-Null
 

@@ -4,12 +4,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using WinThumbsPreloader.Forms;
 using Xunit;
 
@@ -104,6 +107,41 @@ namespace WinThumbsPreloader.Tests
             // Must inspect FILE_ATTRIBUTE_REPARSE_POINT ($0400) via GetFileAttributesW before cleaning legacy per-user directory
             Assert.Contains("GetFileAttributesW", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("$0400", issContent, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void InnoSetupInstaller_AppMutexAndSecurityRules_EnforceSafeShutdownAndNoElevatedUserAreaDeletion()
+        {
+            string issPath = Path.Combine(FindRepoRoot(), "InnoSetup", "installer.iss");
+            string issContent = File.ReadAllText(issPath);
+
+            Match appNameMatch = Regex.Match(issContent, @"#define\s+MyAppName\s+""([^""]+)""");
+            Match appIdMatch = Regex.Match(issContent, @"#define\s+MyAppId\s+""([^""]+)""");
+            Assert.True(appNameMatch.Success);
+            Assert.True(appIdMatch.Success);
+
+            string appName = appNameMatch.Groups[1].Value;
+            string appId = appIdMatch.Groups[1].Value.Replace("{{", "{");
+
+            Match appMutexMatch = Regex.Match(issContent, @"^AppMutex\s*=\s*(.+)$", RegexOptions.Multiline);
+            Assert.True(appMutexMatch.Success, "Could not find AppMutex directive in installer.iss");
+            string resolvedAppMutex = appMutexMatch.Groups[1].Value.Trim()
+                .Replace("{#MyAppName}", appName)
+                .Replace("{#MyAppId}", appId);
+            Assert.Equal($"Local\\{SingleInstanceCoordinator.DefaultScopeId}_Mutex", resolvedAppMutex);
+
+            // Never suppress Inno Setup user-area warnings or touch HKCU while elevated
+            Assert.DoesNotContain("UsedUserAreasWarning", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotMatch(new Regex(@"^\s*Root:\s*""HKCU""", RegexOptions.Multiline | RegexOptions.IgnoreCase), issContent);
+
+            // Graceful shutdown wait polls CheckForMutexes rather than blindly sleeping 600ms
+            Assert.Contains("CheckForMutexes(", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Sleep(600);", issContent, StringComparison.OrdinalIgnoreCase);
+
+            // Elevated alternate directory cleanup is strictly confined to machine-owned Program Files paths and avoids wildcard *
+            Assert.Contains("IsUnderMachineProgramFiles", issContent, StringComparison.Ordinal);
+            Assert.DoesNotContain("CleanupLegacyUserStartMenuFolder", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("AssetsDir) + '*'", issContent, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]
@@ -527,6 +565,298 @@ namespace WinThumbsPreloader.Tests
 
             // Shell COM registration must stay out-of-process in dllhost.exe (never write DisableProcessIsolation)
             Assert.DoesNotMatch(new Regex(@"SetValue\s*\(\s*""DisableProcessIsolation""", RegexOptions.IgnoreCase), codecManagerCs);
+
+            // Dependabot monitors cargo crates in /WinThumbsCodecs
+            string dependabotYml = File.ReadAllText(Path.Combine(repoRoot, ".github", "dependabot.yml"));
+            Assert.Contains("package-ecosystem: \"cargo\"", dependabotYml, StringComparison.Ordinal);
+            Assert.Contains("directory: \"/WinThumbsCodecs\"", dependabotYml, StringComparison.Ordinal);
+
+            // CI pipeline enforces cargo audit, npm ci --ignore-scripts, single Rust build (-StageOnly),
+            // Inno Setup >= 6.7.3 signer validation, and release SHA-256 verification before upload
+            Assert.Contains("cargo audit", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("npm ci --ignore-scripts", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("-StageOnly", workflowContent, StringComparison.Ordinal);
+            Assert.DoesNotContain("innosetup --version=6.3.3", workflowContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("6.7.3", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("Pyrsys", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("Verify downloaded installer SHA-256", workflowContent, StringComparison.Ordinal);
+
+            // Codec build script pins and unconditionally checks pdfium.dll SHA-256 and supports -StageOnly
+            Assert.Matches(@"\$pdfiumDllExpectedSha256\s*=\s*""[0-9a-f]{64}""", buildCodecsScript);
+            Assert.Contains("-ExpectedHash $pdfiumDllExpectedSha256", buildCodecsScript, StringComparison.Ordinal);
+            Assert.Contains("[switch]$StageOnly", buildCodecsScript, StringComparison.Ordinal);
+            Assert.DoesNotContain("($CopyToOutput -or -not $NoCopyToOutput) -and -not $NoCopyToOutput", buildCodecsScript, StringComparison.Ordinal);
+
+            // Rust audit config documents only unreachable zip 2.6.1 advisories
+            string auditTomlPath = Path.Combine(repoRoot, "WinThumbsCodecs", ".cargo", "audit.toml");
+            Assert.True(File.Exists(auditTomlPath), "Expected WinThumbsCodecs/.cargo/audit.toml to exist.");
+            string auditToml = File.ReadAllText(auditTomlPath);
+            foreach (string id in new[]
+            {
+                "RUSTSEC-2026-0367",
+                "RUSTSEC-2026-0368",
+                "RUSTSEC-2026-0369",
+                "RUSTSEC-2026-0545",
+                "RUSTSEC-2026-0547",
+                "RUSTSEC-2026-0548"
+            })
+            {
+                Assert.Contains(id, auditToml, StringComparison.Ordinal);
+            }
+        }
+
+        [Fact]
+        public void Assembly_EnforcesDefaultDllImportSearchPathsSystem32()
+        {
+            DefaultDllImportSearchPathsAttribute? attr =
+                typeof(Program).Assembly.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>();
+            Assert.NotNull(attr);
+            Assert.Equal(DllImportSearchPath.System32, attr!.Paths);
+
+            MethodInfo? findWindowExMethod = typeof(ProgressDialog).GetMethod(
+                "FindWindowEx",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(findWindowExMethod);
+
+            DllImportAttribute? dllImport = findWindowExMethod!.GetCustomAttribute<DllImportAttribute>();
+            Assert.NotNull(dllImport);
+            Assert.Equal(CharSet.Unicode, dllImport!.CharSet);
+        }
+
+        [Fact]
+        public void PathSecurity_TrailingSlash_StillInspectsImmediateParent_AndFailsClosedOnNonNotFoundErrors()
+        {
+            string victimDir = Path.Combine(_tempDir, "PathSecVictim");
+            string childInVictim = Path.Combine(victimDir, "Child");
+            Directory.CreateDirectory(childInVictim);
+            string regularFile = Path.Combine(victimDir, "sample.txt");
+            File.WriteAllText(regularFile, "safe-content", Encoding.UTF8);
+
+            string junctionParent = Path.Combine(_tempDir, "PathSecJunctionParent");
+            CreateNtfsJunction(junctionParent, victimDir);
+
+            // Trailing slash must be stripped before GetDirectoryName so the immediate parent junction is caught
+            string childWithTrailingSlash = Path.Combine(junctionParent, "NonExistentChild") + Path.DirectorySeparatorChar;
+            Assert.True(PathSecurity.HasReparsePointOrJunctionInPath(childWithTrailingSlash, rejectAnyLeafOrParentReparsePoint: true));
+
+            string leafJunctionWithTrailingSlash = junctionParent + Path.DirectorySeparatorChar;
+            Assert.True(PathSecurity.HasReparsePointOrJunctionInPath(leafJunctionWithTrailingSlash, rejectAnyLeafOrParentReparsePoint: true));
+
+            // Fail-closed Win32 error policy: only missing file/path (2, 3) are non-reparse missing targets
+            Assert.False(PathSecurity.ShouldFailClosedOnGetFileAttributesError(2));
+            Assert.False(PathSecurity.ShouldFailClosedOnGetFileAttributesError(3));
+            Assert.True(PathSecurity.ShouldFailClosedOnGetFileAttributesError(5));
+            Assert.True(PathSecurity.ShouldFailClosedOnGetFileAttributesError(1921));
+            Assert.True(PathSecurity.ShouldFailClosedOnGetFileAttributesError(4392));
+
+            // EnsureSafeDirectoryExists creates clean subdirs and refuses junctions
+            string cleanSubdir = Path.Combine(victimDir, "CleanNested", "Sub");
+            DirectoryInfo created = PathSecurity.EnsureSafeDirectoryExists(cleanSubdir, rejectAnyLeafOrParentReparsePoint: true);
+            Assert.True(created.Exists);
+            Assert.Throws<IOException>(() =>
+                PathSecurity.EnsureSafeDirectoryExists(Path.Combine(junctionParent, "ForbiddenDir"), rejectAnyLeafOrParentReparsePoint: false));
+            Assert.False(Directory.Exists(Path.Combine(victimDir, "ForbiddenDir")));
+
+            // OpenSafeRegularFileForRead succeeds on regular file and refuses junction traversal
+            using (FileStream fs = PathSecurity.OpenSafeRegularFileForRead(regularFile))
+            using (var reader = new StreamReader(fs, Encoding.UTF8))
+            {
+                Assert.Equal("safe-content", reader.ReadToEnd());
+            }
+
+            Assert.Throws<IOException>(() =>
+                PathSecurity.OpenSafeRegularFileForRead(Path.Combine(junctionParent, "sample.txt")));
+        }
+
+        [Fact]
+        public void CodecManager_SanitizeProgId_RejectsSlashesControlCharsAndTraversal_AndRefusesJunctionBackupDirectory()
+        {
+            Assert.Equal("Photoshop.Image.25", CodecManager.SanitizeProgId(" Photoshop.Image.25 "));
+            Assert.Null(CodecManager.SanitizeProgId(null));
+            Assert.Null(CodecManager.SanitizeProgId("   "));
+            Assert.Null(CodecManager.SanitizeProgId(@"Bad\Key"));
+            Assert.Null(CodecManager.SanitizeProgId("Bad/Key"));
+            Assert.Null(CodecManager.SanitizeProgId("Bad\0Key"));
+            Assert.Null(CodecManager.SanitizeProgId("Bad\r\nKey"));
+            Assert.Null(CodecManager.SanitizeProgId(".."));
+            Assert.Null(CodecManager.SanitizeProgId("Foo..Bar"));
+            Assert.Null(CodecManager.SanitizeProgId(new string('A', 257)));
+
+            string victimDir = Path.Combine(_tempDir, "CodecBackupVictim");
+            Directory.CreateDirectory(victimDir);
+            string junctionDir = Path.Combine(_tempDir, "CodecBackupJunction");
+            CreateNtfsJunction(junctionDir, victimDir);
+
+            string fakeDll = Path.Combine(_tempDir, "FakeWinThumbsCodecs.dll");
+            File.WriteAllBytes(fakeDll, [0x4D, 0x5A, 0x90, 0x00]);
+
+            string nestedSubDir = Path.Combine(junctionDir, "NewSubDir");
+            string unsafeBackupPath = Path.Combine(nestedSubDir, "codecs-backup.json");
+            string scopeKeyPath = @"Software\WinThumbsPreloader_SecTests\" + Guid.NewGuid().ToString("N");
+
+            try
+            {
+                var scope = WindowsOptimizer.RegistryHiveScope.CreateIsolatedForTesting(
+                    Registry.CurrentUser,
+                    scopeKeyPath,
+                    simulateMachineWritable: false);
+
+                Assert.ThrowsAny<Exception>(() => CodecManager.ApplyCodecSelection(
+                    mask: 1,
+                    scope: scope,
+                    backupPathOverride: unsafeBackupPath,
+                    dllPathOverride: fakeDll,
+                    broadcastShellChange: false));
+
+                Assert.False(Directory.Exists(Path.Combine(victimDir, "NewSubDir")),
+                    "CodecManager must not create subdirectories inside a junction before failing path security.");
+            }
+            finally
+            {
+                Registry.CurrentUser.DeleteSubKeyTree(scopeKeyPath, throwOnMissingSubKey: false);
+            }
+        }
+
+        private static Task RunOnStaThreadAsync(Action action)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    System.Windows.Forms.Application.EnableVisualStyles();
+                    action();
+                    tcs.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            })
+            {
+                IsBackground = true
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return tcs.Task;
+        }
+
+        [Fact]
+        public async Task MainShellForm_DirectDispose_CleansUpSubscriptionsAndCancelsLifetimeToken()
+        {
+            string udfDir = Path.Combine(_tempDir, "MainShellDisposeUdf");
+            await RunOnStaThreadAsync(() =>
+            {
+                using var trayHost = new Services.TrayHostController(
+                    new Services.CacheService(),
+                    new Services.UpdateService(),
+                    _ => { });
+                var shellForm = new MainShellForm(trayHost, "overview", udfDir);
+                try
+                {
+                    Assert.False(shellForm.IsCleanedUp);
+                    Assert.False(shellForm.LifetimeToken.IsCancellationRequested);
+
+                    shellForm.Dispose();
+
+                    Assert.True(shellForm.IsCleanedUp);
+                    Assert.True(shellForm.LifetimeToken.IsCancellationRequested);
+
+                    // Idempotent second Dispose must not throw
+                    shellForm.Dispose();
+                }
+                finally
+                {
+                    trayHost.SetVisible(false);
+                }
+            });
+        }
+
+        [Fact]
+        public async Task MainShellForm_FallbackTrigger_SetsStickyFlagAndDisablesCanUseWebViewShell()
+        {
+            try
+            {
+                MainShellForm.ResetWebViewShellFallbackForTests();
+                string udfDir = Path.Combine(_tempDir, "MainShellFallbackUdf");
+
+                await RunOnStaThreadAsync(() =>
+                {
+                    using var trayHost = new Services.TrayHostController(
+                        new Services.CacheService(),
+                        new Services.UpdateService(),
+                        _ => { });
+                    using var shellForm = new MainShellForm(trayHost, "overview", udfDir);
+                    try
+                    {
+                        _ = shellForm.Handle;
+                        bool fallbackInvoked = false;
+                        shellForm.WebViewFallbackRequested += (_, _) => fallbackInvoked = true;
+
+                        shellForm.TriggerFallbackForTests();
+                        System.Windows.Forms.Application.DoEvents();
+
+                        Assert.True(fallbackInvoked);
+                        Assert.True(MainShellForm.IsWebViewShellFallbackSticky);
+                        Assert.False(MainShellForm.CanUseWebViewShell());
+                    }
+                    finally
+                    {
+                        trayHost.SetVisible(false);
+                    }
+                });
+            }
+            finally
+            {
+                MainShellForm.ResetWebViewShellFallbackForTests();
+            }
+        }
+
+        [Fact]
+        public void MainShellForm_EnforcesWebView2HardeningInternalPreviewMethodsAndPerMonitorV2Dpi()
+        {
+            MethodInfo? captureMethod = typeof(MainShellForm).GetMethod(
+                "CaptureWebViewPreviewAsync",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(captureMethod);
+            Assert.False(captureMethod!.IsPublic);
+            Assert.True(captureMethod.IsAssembly);
+
+            MethodInfo? scrollMethod = typeof(MainShellForm).GetMethod(
+                "ScrollHeadingIntoViewAsync",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(scrollMethod);
+            Assert.False(scrollMethod!.IsPublic);
+            Assert.True(scrollMethod.IsAssembly);
+
+            Assert.True(MainShellForm.IsAllowedWebResourceRequestUri("https://app.winthumbspreloader.local/index.html"));
+            Assert.False(MainShellForm.IsAllowedWebResourceRequestUri("https://evil.example/payload.js"));
+            Assert.False(MainShellForm.IsAllowedWebResourceRequestUri("http://app.winthumbspreloader.local/index.html"));
+            Assert.False(MainShellForm.IsAllowedWebResourceRequestUri("file:///C:/Windows/win.ini"));
+
+            string repoRoot = FindRepoRoot();
+            string mainShellCs = File.ReadAllText(Path.Combine(repoRoot, "WinThumbsPreloader", "WinThumbsPreloader", "Forms", "MainShellForm.cs"));
+            string programCs = File.ReadAllText(Path.Combine(repoRoot, "WinThumbsPreloader", "WinThumbsPreloader", "Program.cs"));
+            string manifestXml = File.ReadAllText(Path.Combine(repoRoot, "WinThumbsPreloader", "WinThumbsPreloader", "app.manifest"));
+
+            Assert.Contains("ProcessFailed", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("FrameNavigationStarting", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("WebResourceRequested", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("AddWebResourceRequestedFilter", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("IsZoomControlEnabled = false", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("IsPinchZoomEnabled = false", mainShellCs, StringComparison.Ordinal);
+            Assert.Contains("IsReputationCheckingRequired = false", mainShellCs, StringComparison.Ordinal);
+
+            int untrustedGuardIdx = mainShellCs.IndexOf("IsTrustedWebOrigin(e.Source)", StringComparison.Ordinal);
+            int additionalObjectsIdx = mainShellCs.IndexOf("e.AdditionalObjects", StringComparison.Ordinal);
+            Assert.True(untrustedGuardIdx >= 0 && additionalObjectsIdx > untrustedGuardIdx,
+                "Core_WebMessageReceived must reject untrusted e.Source before inspecting e.AdditionalObjects.");
+
+            Assert.Contains("HighDpiMode.PerMonitorV2", programCs, StringComparison.Ordinal);
+            Assert.DoesNotContain("HighDpiMode.SystemAware", programCs, StringComparison.Ordinal);
+            Assert.DoesNotContain("<dpiAwareness", manifestXml, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("<dpiAware", manifestXml, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("<longPathAware", manifestXml, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

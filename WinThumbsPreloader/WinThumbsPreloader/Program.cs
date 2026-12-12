@@ -231,7 +231,7 @@ namespace WinThumbsPreloader
 
             lock (_pendingActivationLock)
             {
-                if (!_uiStartupReady && GetUiInvokeTargetForm() == null && TrayHost == null)
+                if (!_uiStartupReady)
                 {
                     _pendingExternalActivation = kind;
                     WriteLine($"Deferring external activation signal ({kind}) until UI host startup completes.", LoggingFrequency.GUILogging);
@@ -614,7 +614,7 @@ namespace WinThumbsPreloader
         {
             formOpen = true;
             Application.EnableVisualStyles();
-            Application.SetHighDpiMode(HighDpiMode.SystemAware);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.SetCompatibleTextRenderingDefault(false);
 
             if (AppOptions != null)
@@ -647,7 +647,7 @@ namespace WinThumbsPreloader
         {
             formOpen = true;
             Application.EnableVisualStyles();
-            Application.SetHighDpiMode(HighDpiMode.SystemAware);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.SetCompatibleTextRenderingDefault(false);
 
             if (MainShellForm.CanUseWebViewShell())
@@ -793,7 +793,7 @@ namespace WinThumbsPreloader
 
         private static void RunPreloaderMode(Options options)
         {
-            Application.SetHighDpiMode(HighDpiMode.SystemAware);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 

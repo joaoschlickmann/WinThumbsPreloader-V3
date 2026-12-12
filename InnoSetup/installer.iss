@@ -16,7 +16,7 @@
 [Setup]
 AppCopyright=Copyright (c) 2018 {#MyAppPublisher1}, Copyright (c) 2026 {#MyAppPublisher2}, {#MyAppPublisher3}
 AppId={#MyAppId}
-AppMutex={#MyAppId}
+AppMutex=Local\{#MyAppName}_SingleInstance_v3_{#MyAppId}_Mutex
 AppName={#MyAppName}
 AppPublisher={#MyAppPublisher1}, {#MyAppPublisher2}, {#MyAppPublisher3}
 AppPublisherURL=https://github.com/joaoschlickmann/WinThumbsPreloader-V3
@@ -30,7 +30,6 @@ ChangesEnvironment=yes
 DefaultDirName={commonpf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
-UsedUserAreasWarning=no
 DisableDirPage=yes
 UsePreviousAppDir=no
 DirExistsWarning=no
@@ -100,14 +99,10 @@ Filename: "{app}\{#MyAppFilename}"; Parameters: "-startminimized"; Flags: nowait
 
 [UninstallRun]
 Filename: "{app}\{#MyAppFilename}"; Parameters: "-uninstall-codecs"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallCodecs"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""WinThumbsPreloaderTask"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemovePreloadTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""WinThumbsPreloaderOrphanCleanup"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveOrphanCleanupTask"
 
 [Registry]
-; ---- Remove any stale per-user HKCU context menu overrides so canonical HKCR/HKLM entries take precedence ----
-Root: "HKCU"; Subkey: "Software\Classes\Directory\shell\{#MyAppName}"; Flags: dontcreatekey deletekey
-Root: "HKCU"; Subkey: "Software\Classes\Directory\Background\shell\{#MyAppName}"; Flags: dontcreatekey deletekey
-Root: "HKCU"; Subkey: "Software\Classes\Directory\Background\ContextMenus\Menu{#MyAppName}"; Flags: dontcreatekey deletekey
-Root: "HKCU"; Subkey: "Software\Classes\Drive\shell\{#MyAppName}"; Flags: dontcreatekey deletekey
-
 ; ---- Directory context menu ----
 Root: "HKCR"; Subkey: "Directory\shell\{#MyAppName}"; Flags: uninsdeletekey
 Root: "HKCR"; Subkey: "Directory\shell\{#MyAppName}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{#MyAppName}"
@@ -136,7 +131,6 @@ Root: "HKCR"; Subkey: "Directory\Background\ContextMenus\Menu{#MyAppName}\shell\
 
 Root: "HKCR"; Subkey: "Directory\Background\ContextMenus\Menu{#MyAppName}\shell\PreloadRecursively"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{cm:PreloadThumbnailsRecursively}"
 Root: "HKCR"; Subkey: "Directory\Background\ContextMenus\Menu{#MyAppName}\shell\PreloadRecursively"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppFilename}"",0"
-Root: "HKCR"; Subkey: "Directory\Background\ContextMenus\Menu{#MyAppName}\shell\PreloadRecursively"; ValueType: string; ValueName: "HasLUAShield"; ValueData: ""
 Root: "HKCR"; Subkey: "Directory\Background\ContextMenus\Menu{#MyAppName}\shell\PreloadRecursively\command"; ValueType: string; ValueData: """{app}\{#MyAppFilename}"" -m -r ""%V"""
 
 ; ---- Drive context menu ----
@@ -158,11 +152,9 @@ Root: "HKLM"; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environm
 ; ---- Prevent Windows Automatic Maintenance (SilentCleanup) from wiping the thumbnail cache ----
 Root: "HKLM"; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache"; ValueType: dword; ValueName: "Autorun"; ValueData: "0"
 Root: "HKLM"; Subkey: "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache"; ValueType: dword; ValueName: "Autorun"; ValueData: "0"
-Root: "HKCU"; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache"; ValueType: dword; ValueName: "Autorun"; ValueData: "0"
 
-; ---- Start with Windows by default (minimized to system tray) ----
+; ---- Clean up any legacy HKLM Run entry (app manages per-user HKCU startup cleanly under the interactive user profile) ----
 Root: "HKLM"; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "{#MyAppName}"; Flags: dontcreatekey deletevalue
-Root: "HKCU"; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppFilename}"" -startminimized"; Flags: uninsdeletevalue
 
 [Code]
 const
@@ -183,13 +175,19 @@ function GetFileAttributesW(lpFileName: string): Cardinal;
 procedure SignalRunningInstanceShutdown();
 var
   EventHandle: THandle;
+  Retries: Integer;
 begin
   EventHandle := OpenEventW(EVENT_MODIFY_STATE, False, 'Local\{#MyAppName}_SingleInstance_v3_{#MyAppId}_Shutdown');
   if EventHandle <> 0 then
   begin
     SetEvent(EventHandle);
     CloseHandle(EventHandle);
-    Sleep(600);
+    for Retries := 1 to 40 do
+    begin
+      if not CheckForMutexes('Local\{#MyAppName}_SingleInstance_v3_{#MyAppId}_Mutex') then
+        Break;
+      Sleep(100);
+    end;
   end;
 end;
 
@@ -283,16 +281,39 @@ begin
   end;
 end;
 
+function IsUnderMachineProgramFiles(const DirPath: string): Boolean;
+var
+  NormPath, Pf64, Pf32: string;
+begin
+  Result := False;
+  NormPath := NormalizeDirPath(DirPath);
+  if NormPath = '' then
+    Exit;
+
+  Pf64 := NormalizeDirPath(ExpandConstant('{commonpf}'));
+  if (Pf64 <> '') and (CompareText(Copy(NormPath, 1, Length(Pf64) + 1), AddBackslash(Pf64)) = 0) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  Pf32 := NormalizeDirPath(ExpandConstant('{commonpf32}'));
+  if (Pf32 <> '') and (CompareText(Copy(NormPath, 1, Length(Pf32) + 1), AddBackslash(Pf32)) = 0) then
+    Result := True;
+end;
+
 procedure CleanupAlternateDirectory(const CandidateDir, CanonicalDir: string);
 var
   NormCandidate, NormCanonical, LangDir, RuLangDir, CodecsDir: string;
-  RuntimesDir, Win64Dir, NativeDir, WwwRootDir, AssetsDir, FullAssetPath: string;
-  FindRec: TFindRec;
+  RuntimesDir, Win64Dir, NativeDir, WwwRootDir: string;
 begin
   NormCandidate := NormalizeDirPath(CandidateDir);
   NormCanonical := NormalizeDirPath(CanonicalDir);
 
   if (NormCandidate = '') or (Length(NormCandidate) <= 3) or (CompareText(NormCandidate, NormCanonical) = 0) then
+    Exit;
+
+  if not IsUnderMachineProgramFiles(NormCandidate) then
     Exit;
 
   if CompareText(ExtractFileName(NormCandidate), '{#MyAppName}') <> 0 then
@@ -355,28 +376,6 @@ begin
   WwwRootDir := AddBackslash(NormCandidate) + 'wwwroot';
   if DirExists(WwwRootDir) and HasNoReparsePointInHierarchy(WwwRootDir) then
   begin
-    AssetsDir := AddBackslash(WwwRootDir) + 'assets';
-    if DirExists(AssetsDir) and HasNoReparsePointInHierarchy(AssetsDir) then
-    begin
-      if FindFirst(AddBackslash(AssetsDir) + '*', FindRec) then
-      begin
-        try
-          repeat
-            if (FindRec.Name <> '.') and (FindRec.Name <> '..') and
-               ((FindRec.Attributes and WTP_FILE_ATTRIBUTE_DIRECTORY) = 0) and
-               ((FindRec.Attributes and WTP_FILE_ATTRIBUTE_REPARSE_POINT) = 0) then
-            begin
-              FullAssetPath := AddBackslash(AssetsDir) + FindRec.Name;
-              DeleteFileIfSafeRegular(FullAssetPath);
-            end;
-          until not FindNext(FindRec);
-        finally
-          FindClose(FindRec);
-        end;
-      end;
-      RemoveDir(AssetsDir);
-    end;
-
     DeleteFileIfSafeRegular(AddBackslash(WwwRootDir) + 'index.html');
     DeleteFileIfSafeRegular(AddBackslash(WwwRootDir) + 'theme-init.js');
     DeleteFileIfSafeRegular(AddBackslash(WwwRootDir) + 'favicon.svg');
@@ -400,18 +399,6 @@ begin
     CleanupAlternateDirectory(OldDir, CanonicalDir);
 end;
 
-procedure CleanupLegacyUserStartMenuFolder(const FolderPath: string);
-var
-  NormFolder: string;
-begin
-  NormFolder := NormalizeDirPath(FolderPath);
-  if (NormFolder = '') or (not DirExists(NormFolder)) or (not HasNoReparsePointInHierarchy(NormFolder)) then
-    Exit;
-
-  DeleteFileIfSafeRegular(AddBackslash(NormFolder) + '{#MyAppName}.lnk');
-  RemoveDir(NormFolder);
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -419,29 +406,24 @@ var
 begin
   CanonicalDir := ExpandConstant('{app}');
 
-  { 1. Signal running v3.2.0+ GUI instance via named IPC event so tray icon is removed without spawning old binaries }
+  { 1. Signal running v3.2.0+ GUI instance via named IPC event and wait up to 4 s for clean exit }
   SignalRunningInstanceShutdown();
 
   { 2. Force-terminate any remaining preloader/GUI processes (including legacy v3.1.x instances) }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "{#MyAppFilename}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  { 3. Clean machine-owned previous installation paths (never execute or DelTree paths from HKCU) }
+  { 3. Clean machine-owned previous installation paths (never touch user-writable directories or HKCU while elevated) }
   CheckAndRemoveMachineUninstallLocation(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1', CanonicalDir);
   CheckAndRemoveMachineUninstallLocation(HKLM32, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1', CanonicalDir);
-
-  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1');
-  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppName}_is1');
-
-  { 4. Safely remove known files from non-canonical per-user or 32-bit installations }
-  CleanupAlternateDirectory(ExpandConstant('{localappdata}\Programs\{#MyAppName}'), CanonicalDir);
   CleanupAlternateDirectory(ExpandConstant('{commonpf32}\{#MyAppName}'), CanonicalDir);
 
-  { 5. Safely remove duplicate per-user Start Menu or Desktop shortcuts }
-  DeleteFileIfSafeRegular(ExpandConstant('{userprograms}\{#MyAppName}.lnk'));
-  CleanupLegacyUserStartMenuFolder(ExpandConstant('{userprograms}\{#MyAppName}'));
-  DeleteFileIfSafeRegular(ExpandConstant('{userdesktop}\{#MyAppName}.lnk'));
-
   Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  SignalRunningInstanceShutdown();
+  Result := True;
 end;
 
 function HasValidWebView2Version(const RootKey: Integer; const SubKey: string): Boolean;
@@ -483,15 +465,95 @@ end;
 
 function IsInPath(Dir: string): Boolean;
 var
-  S: string;
+  CurrentPath, NormDir, Segment: string;
+  P: Integer;
 begin
-  if RegQueryStringValue(HKLM,
+  Result := False;
+  NormDir := NormalizeDirPath(Dir);
+  if NormDir = '' then
+    Exit;
+
+  if not RegQueryStringValue(HKLM,
      'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-     'Path', S) then
+     'Path', CurrentPath) then
+    Exit;
+
+  while CurrentPath <> '' do
   begin
-    S := ';' + Uppercase(S) + ';';
-    Result := Pos(';' + Uppercase(Dir) + ';', S) > 0;
-  end
-  else
-    Result := False;
+    P := Pos(';', CurrentPath);
+    if P > 0 then
+    begin
+      Segment := NormalizeDirPath(Copy(CurrentPath, 1, P - 1));
+      Delete(CurrentPath, 1, P);
+    end
+    else
+    begin
+      Segment := NormalizeDirPath(CurrentPath);
+      CurrentPath := '';
+    end;
+
+    if (Segment <> '') and (CompareText(Segment, NormDir) = 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure RemoveFromPath(const Dir: string);
+var
+  CurrentPath, NewPath, NormDir, RawSegment, NormSegment: string;
+  P: Integer;
+  Modified: Boolean;
+begin
+  NormDir := NormalizeDirPath(Dir);
+  if NormDir = '' then
+    Exit;
+
+  if not RegQueryStringValue(HKLM,
+     'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+     'Path', CurrentPath) then
+    Exit;
+
+  NewPath := '';
+  Modified := False;
+  while CurrentPath <> '' do
+  begin
+    P := Pos(';', CurrentPath);
+    if P > 0 then
+    begin
+      RawSegment := Copy(CurrentPath, 1, P - 1);
+      Delete(CurrentPath, 1, P);
+    end
+    else
+    begin
+      RawSegment := CurrentPath;
+      CurrentPath := '';
+    end;
+
+    NormSegment := NormalizeDirPath(RawSegment);
+    if (NormSegment <> '') and (CompareText(NormSegment, NormDir) = 0) then
+    begin
+      Modified := True;
+    end
+    else if RawSegment <> '' then
+    begin
+      if NewPath <> '' then
+        NewPath := NewPath + ';';
+      NewPath := NewPath + RawSegment;
+    end;
+  end;
+
+  if Modified then
+  begin
+    RegWriteExpandStringValue(HKLM,
+      'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+      'Path', NewPath);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveFromPath(ExpandConstant('{app}'));
 end;
