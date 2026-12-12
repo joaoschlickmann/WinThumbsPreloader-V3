@@ -1,6 +1,8 @@
 use windows::Win32::System::Com::IStream;
 
-use crate::bitmap::{ThumbBitmap, clamp_cx};
+use crate::bitmap::{
+    MAX_DECODE_DIM, ThumbBitmap, clamp_cx, decode_image_capped, fit_dimensions, raw_image_limits,
+};
 use crate::stream::{DEFAULT_MAX_STREAM_BYTES, StreamReader};
 
 const MAX_BOUNDED_RAW_WINDOW: usize = 32 * 1024 * 1024;
@@ -21,7 +23,7 @@ pub fn decode_stream(stream: &IStream, cx: u32) -> Result<ThumbBitmap, String> {
         let window = reader.read_range(range.offset, win_len)?;
         let preview_bytes = craft_raw::embedded_preview_from_range(&window, range)
             .ok_or_else(|| "Failed to extract bounded RAW preview".to_string())?;
-        return decode_preview_payload(&preview_bytes, None, orient);
+        return decode_preview_payload(&preview_bytes, None, orient, target_cx);
     }
 
     let bytes = reader.read_all_capped(DEFAULT_MAX_STREAM_BYTES)?;
@@ -34,48 +36,90 @@ pub fn decode_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
     let preview_bytes = craft_raw::embedded_preview_covering(bytes, target_cx)
         .or_else(|| craft_raw::embedded_preview(bytes))
         .ok_or_else(|| "No embedded preview found in RAW file".to_string())?;
-    decode_preview_payload(&preview_bytes, Some(bytes), orient)
+    decode_preview_payload(&preview_bytes, Some(bytes), orient, target_cx)
+}
+
+fn resize_dynamic_to_fit(img: image::DynamicImage, target_cx: u32) -> image::DynamicImage {
+    let Ok((dst_w, dst_h)) = fit_dimensions(img.width(), img.height(), target_cx) else {
+        return img;
+    };
+    if dst_w == img.width() && dst_h == img.height() {
+        img
+    } else {
+        img.resize_exact(dst_w, dst_h, image::imageops::FilterType::Triangle)
+    }
 }
 
 fn decode_preview_payload(
     preview_bytes: &[u8],
     full_file: Option<&[u8]>,
     exif_orientation: u16,
+    target_cx: u32,
 ) -> Result<ThumbBitmap, String> {
     if preview_bytes.starts_with(&[0xFF, 0xD8]) {
-        let img = image::load_from_memory_with_format(preview_bytes, image::ImageFormat::Jpeg)
-            .map_err(|e| format!("Failed decoding RAW JPEG preview: {e}"))?;
-        return ThumbBitmap::from_dynamic_image(apply_exif_orientation(img, exif_orientation));
+        let img = decode_image_capped(
+            preview_bytes,
+            Some(image::ImageFormat::Jpeg),
+            raw_image_limits(),
+        )
+        .map_err(|e| format!("Failed decoding RAW JPEG preview: {e}"))?;
+        let fitted = resize_dynamic_to_fit(img, target_cx);
+        return ThumbBitmap::from_dynamic_image(apply_exif_orientation(fitted, exif_orientation));
     }
 
     if preview_bytes.starts_with(b"II*\0") || preview_bytes.starts_with(b"MM\0*") {
-        let img = image::load_from_memory_with_format(preview_bytes, image::ImageFormat::Tiff)
-            .map_err(|e| format!("Failed decoding RAW TIFF preview: {e}"))?;
-        return ThumbBitmap::from_dynamic_image(apply_exif_orientation(img, exif_orientation));
+        let img = decode_image_capped(
+            preview_bytes,
+            Some(image::ImageFormat::Tiff),
+            raw_image_limits(),
+        )
+        .map_err(|e| format!("Failed decoding RAW TIFF preview: {e}"))?;
+        let fitted = resize_dynamic_to_fit(img, target_cx);
+        return ThumbBitmap::from_dynamic_image(apply_exif_orientation(fitted, exif_orientation));
     }
 
     if is_jxl(preview_bytes)
         && let Some(raw_bytes) = full_file
-        && let Some(decoded) = craft_raw::embedded_jxl_preview(raw_bytes, &craft_raw::Limits::default())
     {
-        let mut rgba = Vec::with_capacity((decoded.width as usize) * (decoded.height as usize) * 4);
-        let shift = decoded.bits.saturating_sub(8).min(16);
-        for chunk in decoded.rgb.chunks_exact(3) {
-            let r = ((chunk[0] >> shift) & 0xFF) as u8;
-            let g = ((chunk[1] >> shift) & 0xFF) as u8;
-            let b = ((chunk[2] >> shift) & 0xFF) as u8;
-            rgba.extend_from_slice(&[r, g, b, 255]);
+        crate::pin_module_for_global_state();
+        if let Some(decoded) = craft_raw::embedded_jxl_preview(raw_bytes, &craft_raw::Limits::default())
+        {
+            if decoded.width == 0
+                || decoded.height == 0
+                || decoded.width > MAX_DECODE_DIM
+                || decoded.height > MAX_DECODE_DIM
+            {
+                return Err("JXL preview dimensions exceed safety limit".to_string());
+            }
+            let expected_pixels = (decoded.width as usize)
+                .checked_mul(decoded.height as usize)
+                .ok_or_else(|| "JXL preview pixel count overflow".to_string())?;
+            let rgba_len = expected_pixels
+                .checked_mul(4)
+                .ok_or_else(|| "JXL preview RGBA buffer overflow".to_string())?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_len)
+                .map_err(|_| "Out of memory allocating JXL preview buffer".to_string())?;
+            let shift = decoded.bits.saturating_sub(8).min(16);
+            for chunk in decoded.rgb.as_chunks::<3>().0 {
+                let r = ((chunk[0] >> shift) & 0xFF) as u8;
+                let g = ((chunk[1] >> shift) & 0xFF) as u8;
+                let b = ((chunk[2] >> shift) & 0xFF) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            let buf = image::RgbaImage::from_raw(decoded.width, decoded.height, rgba)
+                .ok_or_else(|| "Invalid JXL preview dimensions".to_string())?;
+            let fitted = resize_dynamic_to_fit(image::DynamicImage::ImageRgba8(buf), target_cx);
+            let oriented = apply_exif_orientation(fitted, exif_orientation);
+            return ThumbBitmap::from_dynamic_image(oriented);
         }
-        let buf = image::RgbaImage::from_raw(decoded.width, decoded.height, rgba)
-            .ok_or_else(|| "Invalid JXL preview dimensions".to_string())?;
-        let oriented = apply_exif_orientation(image::DynamicImage::ImageRgba8(buf), exif_orientation);
-        return ThumbBitmap::from_dynamic_image(oriented);
     }
 
     // Generic fallback if a container embeds PNG/BMP.
-    let img = image::load_from_memory(preview_bytes)
+    let img = decode_image_capped(preview_bytes, None, raw_image_limits())
         .map_err(|e| format!("Unsupported RAW preview payload: {e}"))?;
-    ThumbBitmap::from_dynamic_image(apply_exif_orientation(img, exif_orientation))
+    let fitted = resize_dynamic_to_fit(img, target_cx);
+    ThumbBitmap::from_dynamic_image(apply_exif_orientation(fitted, exif_orientation))
 }
 
 fn is_jxl(bytes: &[u8]) -> bool {

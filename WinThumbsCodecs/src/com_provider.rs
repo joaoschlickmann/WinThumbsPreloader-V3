@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{
-    CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, E_UNEXPECTED, HINSTANCE,
+    CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, E_UNEXPECTED,
 };
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl, IStream};
@@ -14,7 +14,7 @@ use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result as WinResult, i
 use crate::{CodecKind, LOCK_COUNT, OBJECT_COUNT, bitmap, decoders};
 
 #[implement(IClassFactory)]
-pub struct CodecClassFactory {
+pub(crate) struct CodecClassFactory {
     kind: CodecKind,
 }
 
@@ -31,6 +31,41 @@ impl Drop for CodecClassFactory {
     }
 }
 
+unsafe fn write_null_interface(ppvobject: *mut *mut core::ffi::c_void) {
+    // SAFETY: caller verified `ppvobject` is non-null per COM IClassFactory contract.
+    unsafe { *ppvobject = core::ptr::null_mut() };
+}
+
+unsafe fn query_provider_interface(
+    provider: &IThumbnailProvider,
+    riid: *const GUID,
+    ppvobject: *mut *mut core::ffi::c_void,
+) -> WinResult<()> {
+    // SAFETY: caller verified `riid` and `ppvobject` are non-null COM pointers.
+    unsafe { provider.query(riid, ppvobject) }.ok()
+}
+
+unsafe fn reset_thumbnail_out(phbmp: *mut HBITMAP, pdwalpha: *mut WTS_ALPHATYPE) {
+    // SAFETY: caller verified both COM output pointers are non-null.
+    unsafe {
+        *phbmp = HBITMAP::default();
+        *pdwalpha = Default::default();
+    }
+}
+
+unsafe fn write_thumbnail_out(
+    phbmp: *mut HBITMAP,
+    pdwalpha: *mut WTS_ALPHATYPE,
+    hbmp: HBITMAP,
+    alpha_type: WTS_ALPHATYPE,
+) {
+    // SAFETY: caller verified both COM output pointers are non-null.
+    unsafe {
+        *phbmp = hbmp;
+        *pdwalpha = alpha_type;
+    }
+}
+
 impl IClassFactory_Impl for CodecClassFactory_Impl {
     fn CreateInstance(
         &self,
@@ -41,7 +76,7 @@ impl IClassFactory_Impl for CodecClassFactory_Impl {
         if ppvobject.is_null() {
             return Err(E_POINTER.into());
         }
-        unsafe { *ppvobject = core::ptr::null_mut() };
+        unsafe { write_null_interface(ppvobject) };
 
         if riid.is_null() {
             return Err(E_INVALIDARG.into());
@@ -51,7 +86,7 @@ impl IClassFactory_Impl for CodecClassFactory_Impl {
         }
 
         let provider: IThumbnailProvider = ThumbnailProvider::new(self.kind).into();
-        unsafe { provider.query(riid, ppvobject) }.ok()
+        unsafe { query_provider_interface(&provider, riid, ppvobject) }
     }
 
     fn LockServer(&self, flock: BOOL) -> WinResult<()> {
@@ -65,7 +100,7 @@ impl IClassFactory_Impl for CodecClassFactory_Impl {
 }
 
 #[implement(IThumbnailProvider, IInitializeWithStream)]
-pub struct ThumbnailProvider {
+pub(crate) struct ThumbnailProvider {
     kind: CodecKind,
     stream: Mutex<Option<IStream>>,
 }
@@ -108,10 +143,7 @@ impl IThumbnailProvider_Impl for ThumbnailProvider_Impl {
         if phbmp.is_null() || pdwalpha.is_null() {
             return Err(E_POINTER.into());
         }
-        unsafe {
-            *phbmp = HBITMAP::default();
-            *pdwalpha = Default::default();
-        }
+        unsafe { reset_thumbnail_out(phbmp, pdwalpha) };
 
         let stream = {
             let guard = self.stream.lock().map_err(|_| E_FAIL)?;
@@ -126,16 +158,10 @@ impl IThumbnailProvider_Impl for ThumbnailProvider_Impl {
 
         match result {
             Ok(Ok((hbmp, alpha_type))) => {
-                unsafe {
-                    *phbmp = hbmp;
-                    *pdwalpha = alpha_type;
-                }
+                unsafe { write_thumbnail_out(phbmp, pdwalpha, hbmp, alpha_type) };
                 Ok(())
             }
             Ok(Err(_)) | Err(_) => Err(E_FAIL.into()),
         }
     }
 }
-
-#[allow(dead_code)]
-fn _ensure_hinstance_type(_: HINSTANCE) {}

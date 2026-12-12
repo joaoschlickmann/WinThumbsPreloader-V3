@@ -5,6 +5,42 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Shell::{WTS_ALPHATYPE, WTSAT_ARGB, WTSAT_RGB};
 
 pub const MAX_THUMB_DIM: u32 = 2560;
+pub const MAX_DECODE_DIM: u32 = 16_384;
+pub const DEFAULT_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+pub const RAW_DECODE_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+
+fn image_limits(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+pub fn default_image_limits() -> image::Limits {
+    image_limits(DEFAULT_DECODE_MAX_ALLOC)
+}
+
+pub fn raw_image_limits() -> image::Limits {
+    image_limits(RAW_DECODE_MAX_ALLOC)
+}
+
+pub fn decode_image_capped(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    limits: image::Limits,
+) -> Result<image::DynamicImage, String> {
+    let mut reader = match format {
+        Some(fmt) => image::ImageReader::with_format(std::io::Cursor::new(bytes), fmt),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Failed guessing image format: {e}"))?,
+    };
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Capped image decode failed: {e}"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelLayout {
@@ -97,7 +133,7 @@ pub fn resize_fit(bitmap: ThumbBitmap, max_cx: u32) -> Result<ThumbBitmap, Strin
         PixelLayout::RgbaStraight | PixelLayout::RgbaPremul => bitmap.pixels,
         PixelLayout::BgraPremul => {
             let mut swapped = bitmap.pixels;
-            for px in swapped.chunks_exact_mut(4) {
+            for px in swapped.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             swapped
@@ -137,19 +173,21 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
     }
     validate_dimensions(bitmap.width, bitmap.height, bitmap.pixels.len())?;
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: bitmap.width as i32,
-        biHeight: -(bitmap.height as i32), // Top-down DIB
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bitmap.width as i32,
+            biHeight: -(bitmap.height as i32), // Top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        ..Default::default()
     };
 
     let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
@@ -175,7 +213,13 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
     match bitmap.layout {
         PixelLayout::RgbaStraight => {
             if bitmap.has_alpha {
-                for (src_px, dst_px) in bitmap.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (src_px, dst_px) in bitmap
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let a = src_px[3] as u16;
                     dst_px[0] = ((src_px[2] as u16 * a + 127) / 255) as u8;
                     dst_px[1] = ((src_px[1] as u16 * a + 127) / 255) as u8;
@@ -183,7 +227,13 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
                     dst_px[3] = a as u8;
                 }
             } else {
-                for (src_px, dst_px) in bitmap.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (src_px, dst_px) in bitmap
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst_px[0] = src_px[2];
                     dst_px[1] = src_px[1];
                     dst_px[2] = src_px[0];
@@ -193,14 +243,26 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
         }
         PixelLayout::RgbaPremul => {
             if bitmap.has_alpha {
-                for (src_px, dst_px) in bitmap.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (src_px, dst_px) in bitmap
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst_px[0] = src_px[2];
                     dst_px[1] = src_px[1];
                     dst_px[2] = src_px[0];
                     dst_px[3] = src_px[3];
                 }
             } else {
-                for (src_px, dst_px) in bitmap.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (src_px, dst_px) in bitmap
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst_px[0] = src_px[2];
                     dst_px[1] = src_px[1];
                     dst_px[2] = src_px[0];
@@ -211,7 +273,7 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
         PixelLayout::BgraPremul => {
             dst.copy_from_slice(&bitmap.pixels);
             if !bitmap.has_alpha {
-                for dst_px in dst.chunks_exact_mut(4) {
+                for dst_px in dst.as_chunks_mut::<4>().0 {
                     dst_px[3] = 255;
                 }
             }

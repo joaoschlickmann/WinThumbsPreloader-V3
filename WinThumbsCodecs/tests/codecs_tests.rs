@@ -1,14 +1,19 @@
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use WinThumbsCodecs::{
-    CodecKind, DllCanUnloadNow, DllGetClassObject, bitmap,
+    CodecKind, DllCanUnloadNow, DllGetClassObject, LOCK_COUNT, bitmap, dec_saturating,
     decoders::{affinity, cdr, eps, indd_xd, pdf_ai, psd_psb, raw, svg},
     set_test_codecs_dir,
+    stream::StreamReader,
 };
 use craft_psd::{ColorMode, ImageResource, LayerSpec, PixelData, PsdBuilder, Version, resources};
 use flate2::{Compression as GzCompression, write::GzEncoder};
-use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, HGLOBAL, S_OK};
+use windows::Win32::Foundation::{
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, E_UNEXPECTED,
+    HGLOBAL, S_OK,
+};
 use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP, HGDIOBJ};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IClassFactory, IStream};
@@ -307,7 +312,7 @@ fn psd_psb_decodes_rgb_cmyk_1036_1033_psb_and_rejects_oversized_header() {
     );
 
     // 3. Embedded 1036 JFIF & 1033 BGR-swapped thumbnail without merged composite
-    let jpeg_rgb = encode_jpeg_rgb(16, 16, &vec![220, 20, 20].repeat(16 * 16));
+    let jpeg_rgb = encode_jpeg_rgb(16, 16, &[220u8, 20, 20].repeat(16 * 16));
     let thumb_payload = resources::Thumbnail::jfif_bytes(16, 16, &jpeg_rgb).expect("thumb payload");
     let b1033 = PsdBuilder::new(32, 32)
         .resource(ImageResource::new(resources::ids::THUMBNAIL_PS4, thumb_payload))
@@ -319,7 +324,7 @@ fn psd_psb_decodes_rgb_cmyk_1036_1033_psb_and_rejects_oversized_header() {
 
     // 4. PSB v2 (64-bit)
     let mut psb_b = PsdBuilder::new(12, 10).version(Version::Psb);
-    psb_b.composite(PixelData::Rgba8(vec![30, 210, 60, 255].repeat(12 * 10)));
+    psb_b.composite(PixelData::Rgba8([30u8, 210, 60, 255].repeat(12 * 10)));
     let psb_bytes = psb_b.to_bytes().expect("psb bytes");
     let psb_bmp = psd_psb::decode_bytes(&psb_bytes, 256).expect("decode psb");
     assert_eq!((psb_bmp.width, psb_bmp.height), (12, 10));
@@ -365,7 +370,7 @@ fn eps_decodes_dos_tiff_epsi_pure_vector_and_aborts_infinite_loop() {
     ensure_test_codecs_dir();
 
     // 1. DOS EPS with TIFF preview
-    let tiff = encode_tiff_rgb(16, 12, &vec![40, 120, 220].repeat(16 * 12));
+    let tiff = encode_tiff_rgb(16, 12, &[40u8, 120, 220].repeat(16 * 12));
     let dos_eps = make_dos_eps_with_tiff(&tiff);
     let dos_bmp = eps::decode_bytes(&dos_eps, 128).expect("decode dos eps tiff");
     assert_eq!((dos_bmp.width, dos_bmp.height), (16, 12));
@@ -387,7 +392,7 @@ fn eps_decodes_dos_tiff_epsi_pure_vector_and_aborts_infinite_loop() {
 
 #[test]
 fn indd_idml_xd_and_zip_bomb_protection() {
-    let jpeg = encode_jpeg_rgb(16, 12, &vec![10, 180, 220].repeat(16 * 12));
+    let jpeg = encode_jpeg_rgb(16, 12, &[10u8, 180, 220].repeat(16 * 12));
     let indd = make_indd_with_xmp_jpeg(&jpeg);
     let indd_bmp = indd_xd::decode_indd_bytes(&indd).expect("decode indd");
     assert_eq!((indd_bmp.width, indd_bmp.height), (16, 12));
@@ -402,7 +407,7 @@ fn indd_idml_xd_and_zip_bomb_protection() {
     let idml_bmp = indd_xd::decode_idml_bytes(&idml).expect("decode idml");
     assert_eq!((idml_bmp.width, idml_bmp.height), (16, 12));
 
-    let png = encode_png_rgba(16, 16, &vec![20, 200, 90, 255].repeat(16 * 16));
+    let png = encode_png_rgba(16, 16, &[20u8, 200, 90, 255].repeat(16 * 16));
     let xd = make_zip_with_entries(&[("thumbnail.png", &png, CompressionMethod::Stored)]);
     let xd_bmp = indd_xd::decode_xd_bytes(&xd).expect("decode xd");
     assert_eq!((xd_bmp.width, xd_bmp.height), (16, 16));
@@ -439,7 +444,7 @@ fn svg_svgz_and_external_href_blocked() {
 #[test]
 fn cdr_affinity_and_raw_decode_with_exif_orientation() {
     // 1. CDR ZIP & RIFF DISP
-    let png = encode_png_rgba(16, 12, &vec![50, 90, 210, 255].repeat(16 * 12));
+    let png = encode_png_rgba(16, 12, &[50u8, 90, 210, 255].repeat(16 * 12));
     let cdr_zip = make_zip_with_entries(&[
         ("content/riffData.cdr", b"RIFF\x04\x00\x00\x00CDRG", CompressionMethod::Stored),
         ("previews/thumbnail.png", &png, CompressionMethod::Deflated),
@@ -457,7 +462,7 @@ fn cdr_affinity_and_raw_decode_with_exif_orientation() {
     assert_eq!((aff_bmp.width, aff_bmp.height), (16, 12));
 
     // 3. RAW (DNG container with 16x8 JPEG and Orientation=6 -> rotated to 8x16!)
-    let raw_jpeg = encode_jpeg_rgb(16, 8, &vec![20, 140, 230].repeat(16 * 8));
+    let raw_jpeg = encode_jpeg_rgb(16, 8, &[20u8, 140, 230].repeat(16 * 8));
     let dng = make_synthetic_dng_with_jpeg(16, 8, 6, &raw_jpeg);
     let raw_bmp = raw::decode_bytes(&dng, 128).expect("decode raw dng");
     assert_eq!((raw_bmp.width, raw_bmp.height), (8, 16));
@@ -467,11 +472,11 @@ fn cdr_affinity_and_raw_decode_with_exif_orientation() {
 fn com_class_factory_and_thumbnail_provider_lifecycle_across_all_10_clsids() {
     ensure_test_codecs_dir();
 
-    let png = encode_png_rgba(24, 16, &vec![10, 160, 220, 255].repeat(24 * 16));
-    let jpeg = encode_jpeg_rgb(24, 16, &vec![200, 60, 30].repeat(24 * 16));
+    let png = encode_png_rgba(24, 16, &[10u8, 160, 220, 255].repeat(24 * 16));
+    let jpeg = encode_jpeg_rgb(24, 16, &[200u8, 60, 30].repeat(24 * 16));
     let psd = {
         let mut b = PsdBuilder::new(16, 16);
-        b.composite(PixelData::Rgba8(vec![100, 150, 200, 255].repeat(16 * 16)));
+        b.composite(PixelData::Rgba8([100u8, 150, 200, 255].repeat(16 * 16)));
         b.to_bytes().expect("psd")
     };
     let pdf = make_minimal_pdf();
@@ -496,7 +501,11 @@ fn com_class_factory_and_thumbnail_provider_lifecycle_across_all_10_clsids() {
         (CodecKind::CameraRaw, &dng_doc),
     ];
 
-    assert_eq!(unsafe { DllCanUnloadNow() }, S_OK);
+    assert_eq!(WinThumbsCodecs::can_unload_now(0, 0, false), S_OK);
+    assert_eq!(
+        WinThumbsCodecs::can_unload_now(0, 0, true),
+        windows::Win32::Foundation::S_FALSE
+    );
 
     // Unknown CLSID must fail cleanly.
     let unknown_clsid = windows::core::GUID::from_u128(0xdeadbeef_0000_0000_0000_000000000000);
@@ -548,6 +557,284 @@ fn com_class_factory_and_thumbnail_provider_lifecycle_across_all_10_clsids() {
         drop(factory);
     }
 
-    assert_eq!(unsafe { DllCanUnloadNow() }, S_OK);
+    assert_eq!(
+        WinThumbsCodecs::OBJECT_COUNT.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        WinThumbsCodecs::LOCK_COUNT.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        unsafe { DllCanUnloadNow() },
+        windows::Win32::Foundation::S_FALSE
+    );
     let _ = bitmap::clamp_cx(256);
+}
+
+#[test]
+fn stream_scan_for_bounded_tag_accepts_valid_payload_near_limit_with_trailing_data() {
+    const MAX_PAYLOAD: usize = 512 * 1024;
+    let payload = vec![b'A'; MAX_PAYLOAD - 16];
+    let mut bytes = vec![0u8; 64 * 1024];
+    bytes.extend_from_slice(b"<xmpGImg:image>");
+    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(b"</xmpGImg:image>");
+    bytes.extend(std::iter::repeat_n(b'Z', 200 * 1024));
+
+    let stream = make_stream_from_bytes(&bytes);
+    let reader = StreamReader::open(&stream).expect("open stream");
+    let found = reader
+        .scan_for_bounded_tag(
+            bytes.len() as u64,
+            b"<xmpGImg:image>",
+            b"</xmpGImg:image>",
+            MAX_PAYLOAD,
+        )
+        .expect("scan valid bounded tag near limit");
+    assert_eq!(found, Some(payload));
+}
+
+#[test]
+fn pdf_progressive_render_aborts_when_timeout_exceeded() {
+    ensure_test_codecs_dir();
+    let pdf = make_minimal_pdf();
+    let err = pdf_ai::render_pdf_bytes_with_timeout(&pdf, 128, Duration::ZERO)
+        .expect_err("expected progressive PDF render timeout");
+    assert!(
+        err.to_ascii_lowercase().contains("timed out"),
+        "unexpected error: {err}"
+    );
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn make_ihdr_bomb_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+    out
+}
+
+#[test]
+fn bitmap_decode_image_capped_rejects_oversized_png_dimensions() {
+    let bomb_png = make_ihdr_bomb_png(20_000, 20_000);
+    assert!(
+        bitmap::decode_image_capped(
+            &bomb_png,
+            Some(image::ImageFormat::Png),
+            bitmap::default_image_limits(),
+        )
+        .is_err()
+    );
+
+    let xd_bomb = make_zip_with_entries(&[("thumbnail.png", &bomb_png, CompressionMethod::Stored)]);
+    assert!(indd_xd::decode_xd_bytes(&xd_bomb).is_err());
+}
+
+#[test]
+fn idml_multi_entry_zip_bomb_respects_32mib_cumulative_budget() {
+    let big_xml = vec![b' '; 12 * 1024 * 1024];
+    let idml = make_zip_with_entries(&[
+        ("Spreads/Spread_1.xml", &big_xml, CompressionMethod::Deflated),
+        ("Spreads/Spread_2.xml", &big_xml, CompressionMethod::Deflated),
+        ("Spreads/Spread_3.xml", &big_xml, CompressionMethod::Deflated),
+    ]);
+    let err = indd_xd::decode_idml_bytes(&idml).expect_err("expected 32 MiB IDML cumulative budget failure");
+    assert!(
+        err.to_ascii_lowercase().contains("cumulative") || err.contains("32 MiB"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn psd_32bit_oversized_byte_budget_rejected_without_oom() {
+    assert!(psd_psb::exceeds_composite_byte_budget(4096, 4096, 5, 32));
+    assert!(!psd_psb::exceeds_composite_byte_budget(256, 256, 4, 8));
+
+    let mut hostile = vec![0u8; 64];
+    hostile[..4].copy_from_slice(b"8BPS");
+    hostile[4..6].copy_from_slice(&1u16.to_be_bytes());
+    hostile[12..14].copy_from_slice(&5u16.to_be_bytes());
+    hostile[14..18].copy_from_slice(&4096u32.to_be_bytes());
+    hostile[18..22].copy_from_slice(&4096u32.to_be_bytes());
+    hostile[22..24].copy_from_slice(&32u16.to_be_bytes());
+    hostile[24..26].copy_from_slice(&4u16.to_be_bytes()); // CMYK
+    assert!(psd_psb::decode_bytes(&hostile, 256).is_err());
+}
+
+#[test]
+fn epsi_oversized_dimensions_rejected_cleanly() {
+    let over_pixels = craft_eps::Bitmap {
+        width: 5_000,
+        height: 5_000,
+        gray: Vec::new(),
+    };
+    let err = eps::epsi_to_bitmap(over_pixels).expect_err("expected EPSI pixel cap rejection");
+    assert!(
+        err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("overflow"),
+        "unexpected EPSI error: {err}"
+    );
+
+    let overflow_dims = craft_eps::Bitmap {
+        width: u32::MAX,
+        height: 2,
+        gray: Vec::new(),
+    };
+    assert!(eps::epsi_to_bitmap(overflow_dims).is_err());
+}
+
+#[test]
+fn svg_blocks_nested_svg_data_uri_and_oversized_data_uri() {
+    use base64::Engine;
+
+    let nested_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#00ff00"/></svg>"##;
+    let nested_b64 = base64::engine::general_purpose::STANDARD.encode(nested_svg);
+    let outer_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#ff0000"/><image href="data:image/svg+xml;base64,{nested_b64}" width="32" height="32"/></svg>"##
+    );
+    let bmp = svg::decode_bytes(outer_svg.as_bytes(), 32).expect("svg renders without nested sub-svg");
+    assert_eq!((bmp.pixels[0], bmp.pixels[1], bmp.pixels[2]), (255, 0, 0));
+
+    let oversized_png = vec![0u8; 4 * 1024 * 1024 + 64];
+    let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
+    let capped_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#0000ff"/><image href="data:image/png;base64,{oversized_b64}" width="32" height="32"/></svg>"##
+    );
+    let bmp_capped = svg::decode_bytes(capped_svg.as_bytes(), 32).expect("svg drops >4MiB data uri");
+    assert_eq!((bmp_capped.pixels[0], bmp_capped.pixels[1], bmp_capped.pixels[2]), (0, 0, 255));
+}
+
+#[test]
+fn svg_rejects_svgz_bomb_over_32mib() {
+    let huge_svg_body = vec![b' '; 33 * 1024 * 1024];
+    let mut gz = GzEncoder::new(Vec::new(), GzCompression::fast());
+    gz.write_all(b"<svg xmlns=\"http://www.w3.org/2000/svg\">")
+        .expect("gz header");
+    gz.write_all(&huge_svg_body).expect("gz body");
+    gz.write_all(b"</svg>").expect("gz tail");
+    let svgz = gz.finish().expect("gz finish");
+
+    let err = svg::decode_bytes(&svgz, 64).expect_err("expected SVGZ 32 MiB bomb rejection");
+    assert!(err.contains("32 MiB"), "unexpected error: {err}");
+}
+
+#[test]
+fn com_negative_contracts_return_standard_hresults() {
+    use std::sync::atomic::Ordering;
+
+    let clsid = CodecKind::Svg.clsid();
+    assert_eq!(
+        unsafe { DllGetClassObject(&clsid, &IClassFactory::IID, core::ptr::null_mut()) },
+        E_POINTER
+    );
+
+    let mut out_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    assert_eq!(
+        unsafe { DllGetClassObject(core::ptr::null(), &IClassFactory::IID, &mut out_ptr) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { DllGetClassObject(&clsid, core::ptr::null(), &mut out_ptr) },
+        E_INVALIDARG
+    );
+
+    let mut factory_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    assert_eq!(
+        unsafe { DllGetClassObject(&clsid, &IClassFactory::IID, &mut factory_ptr) },
+        S_OK
+    );
+    let factory: IClassFactory = unsafe { IClassFactory::from_raw(factory_ptr) };
+
+    let raw_factory_vtable = Interface::vtable(&factory);
+    let hr_null_ppv = unsafe {
+        (raw_factory_vtable.CreateInstance)(
+            factory.as_raw(),
+            core::ptr::null_mut(),
+            &IThumbnailProvider::IID,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr_null_ppv, E_POINTER);
+
+    let mut tmp_obj: *mut core::ffi::c_void = core::ptr::null_mut();
+    let hr_null_riid = unsafe {
+        (raw_factory_vtable.CreateInstance)(
+            factory.as_raw(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            &mut tmp_obj,
+        )
+    };
+    assert_eq!(hr_null_riid, E_INVALIDARG);
+
+    let outer: windows::core::IUnknown = factory.cast().expect("IUnknown");
+    let err_agg = unsafe { factory.CreateInstance::<_, IThumbnailProvider>(&outer) }
+        .expect_err("expected CLASS_E_NOAGGREGATION");
+    assert_eq!(err_agg.code(), CLASS_E_NOAGGREGATION);
+
+    let before_locks = LOCK_COUNT.load(Ordering::Acquire);
+    unsafe { factory.LockServer(true) }.expect("LockServer(true)");
+    assert_eq!(LOCK_COUNT.load(Ordering::Acquire), before_locks + 1);
+    unsafe { factory.LockServer(false) }.expect("LockServer(false)");
+    assert_eq!(LOCK_COUNT.load(Ordering::Acquire), before_locks);
+
+    let zero_counter = std::sync::atomic::AtomicU32::new(0);
+    dec_saturating(&zero_counter);
+    assert_eq!(zero_counter.load(Ordering::Acquire), 0);
+
+    let provider: IThumbnailProvider =
+        unsafe { factory.CreateInstance(None) }.expect("CreateInstance IThumbnailProvider");
+    let raw_prov_vtable = Interface::vtable(&provider);
+    let mut hbmp = HBITMAP::default();
+    let mut alpha = WTS_ALPHATYPE::default();
+
+    let uninit_err = unsafe { provider.GetThumbnail(128, &mut hbmp, &mut alpha) }
+        .expect_err("expected E_UNEXPECTED before Initialize");
+    assert_eq!(uninit_err.code(), E_UNEXPECTED);
+
+    assert_eq!(
+        unsafe {
+            (raw_prov_vtable.GetThumbnail)(provider.as_raw(), 128, core::ptr::null_mut(), &mut alpha)
+        },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            (raw_prov_vtable.GetThumbnail)(provider.as_raw(), 128, &mut hbmp, core::ptr::null_mut())
+        },
+        E_POINTER
+    );
+
+    let init: IInitializeWithStream = provider.cast().expect("IInitializeWithStream");
+    let raw_init_vtable = Interface::vtable(&init);
+    assert_eq!(
+        unsafe { (raw_init_vtable.Initialize)(init.as_raw(), core::ptr::null_mut(), 0) },
+        E_POINTER
+    );
+
+    let stream = make_stream_from_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    unsafe { init.Initialize(&stream, 0) }.expect("first Initialize");
+    let double_init_err = unsafe { init.Initialize(&stream, 0) }
+        .expect_err("expected E_UNEXPECTED on double Initialize");
+    assert_eq!(double_init_err.code(), E_UNEXPECTED);
 }

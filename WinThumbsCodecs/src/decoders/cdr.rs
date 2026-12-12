@@ -2,7 +2,7 @@ use windows::Win32::System::Com::IStream;
 
 use craft_cdr::{Limits, PreviewFormat};
 
-use crate::bitmap::ThumbBitmap;
+use crate::bitmap::{ThumbBitmap, decode_image_capped, default_image_limits};
 use crate::stream::{DEFAULT_MAX_STREAM_BYTES, StreamReader};
 
 pub fn decode_stream(stream: &IStream) -> Result<ThumbBitmap, String> {
@@ -12,10 +12,12 @@ pub fn decode_stream(stream: &IStream) -> Result<ThumbBitmap, String> {
 }
 
 pub fn decode_bytes(bytes: &[u8]) -> Result<ThumbBitmap, String> {
-    let mut limits = Limits::default();
-    limits.input = DEFAULT_MAX_STREAM_BYTES;
-    limits.inflated = DEFAULT_MAX_STREAM_BYTES;
-    limits.member = 32 * 1024 * 1024;
+    let limits = Limits {
+        input: DEFAULT_MAX_STREAM_BYTES,
+        inflated: DEFAULT_MAX_STREAM_BYTES,
+        member: 32 * 1024 * 1024,
+        ..Default::default()
+    };
 
     let preview = craft_cdr::preview(bytes, limits)
         .map_err(|e| format!("CorelDRAW preview parse failed: {e}"))?
@@ -26,7 +28,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<ThumbBitmap, String> {
         PreviewFormat::Bmp => image::ImageFormat::Bmp,
     };
 
-    let img = image::load_from_memory_with_format(&preview.bytes, fmt)
+    let img = decode_image_capped(&preview.bytes, Some(fmt), default_image_limits())
         .map_err(|e| format!("Failed decoding CDR preview image: {e}"))?;
     ThumbBitmap::from_dynamic_image(img)
 }

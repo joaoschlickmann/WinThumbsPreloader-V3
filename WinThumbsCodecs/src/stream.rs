@@ -55,7 +55,10 @@ impl<'a> StreamReader<'a> {
         unsafe { self.stream.Seek(seek_pos, STREAM_SEEK_SET, None) }
             .map_err(|e| format!("IStream::Seek failed: {e}"))?;
 
-        let mut buf = Vec::with_capacity(available);
+        const MAX_INITIAL_PREALLOC: usize = 1024 * 1024;
+        let mut buf = Vec::new();
+        buf.try_reserve(available.min(MAX_INITIAL_PREALLOC))
+            .map_err(|_| "Out of memory allocating stream buffer".to_string())?;
         let mut remaining = available;
         let mut chunk = [0u8; 65536];
 
@@ -75,7 +78,12 @@ impl<'a> StreamReader<'a> {
             if bytes_read == 0 {
                 break;
             }
-            let read_len = (bytes_read as usize).min(remaining);
+            let read_len = (bytes_read as usize)
+                .min(to_read as usize)
+                .min(chunk.len())
+                .min(remaining);
+            buf.try_reserve(read_len)
+                .map_err(|_| "Out of memory growing stream buffer".to_string())?;
             buf.extend_from_slice(&chunk[..read_len]);
             remaining -= read_len;
         }
@@ -125,7 +133,9 @@ impl<'a> StreamReader<'a> {
                 break;
             }
 
-            let read_usize = bytes_read as usize;
+            let read_usize = (bytes_read as usize)
+                .min(to_read as usize)
+                .min(CHUNK_SIZE);
             scanned += read_usize as u64;
             window.extend_from_slice(&scratch[..read_usize]);
 
@@ -141,9 +151,12 @@ impl<'a> StreamReader<'a> {
                         return Ok(Some(captured));
                     }
                     let tail = &window[after_start..];
-                    if tail.len() > max_payload_bytes {
+                    if tail.len() > max_payload_bytes.saturating_add(overlap) {
                         return Err("Tag payload exceeds maximum limit".to_string());
                     }
+                    captured
+                        .try_reserve(tail.len())
+                        .map_err(|_| "Out of memory reserving tag buffer".to_string())?;
                     captured.extend_from_slice(tail);
                     window.clear();
                 } else if window.len() > overlap {
@@ -152,20 +165,27 @@ impl<'a> StreamReader<'a> {
                 }
             } else {
                 let prev_len = captured.len();
-                if prev_len + window.len() > max_payload_bytes + end_tag.len() {
-                    return Err("Tag payload exceeds maximum limit".to_string());
-                }
-                captured.extend_from_slice(&window);
-                window.clear();
+                let max_total = max_payload_bytes.saturating_add(end_tag.len());
+                let take_len = window.len().min(max_total.saturating_sub(prev_len));
+                captured
+                    .try_reserve(take_len)
+                    .map_err(|_| "Out of memory growing tag buffer".to_string())?;
+                captured.extend_from_slice(&window[..take_len]);
 
                 let check_from = prev_len.saturating_sub(overlap);
                 if let Some(end_rel) = find_subslice(&captured[check_from..], end_tag) {
-                    captured.truncate(check_from + end_rel);
-                    if captured.len() > max_payload_bytes {
+                    let payload_len = check_from + end_rel;
+                    if payload_len > max_payload_bytes {
                         return Err("Tag payload exceeds maximum limit".to_string());
                     }
+                    captured.truncate(payload_len);
                     return Ok(Some(captured));
                 }
+
+                if take_len < window.len() || captured.len() >= max_total {
+                    return Err("Tag payload exceeds maximum limit".to_string());
+                }
+                window.clear();
             }
         }
 

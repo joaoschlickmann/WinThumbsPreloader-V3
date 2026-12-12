@@ -1,14 +1,24 @@
-use std::sync::Arc;
 use windows::Win32::System::Com::IStream;
 
 use craft_cms::{Builtin, ColorSpace, Profile, TransformOptions};
-use craft_psd::{ColorMode, Compression, Head, ImageResource, PsdFile, Source, merged::Merged, resources};
+use craft_psd::{ColorMode, Compression, Head, ImageResource, PsdFile, merged::Merged, resources};
 
-use crate::bitmap::{ThumbBitmap, clamp_cx};
+use crate::bitmap::{ThumbBitmap, clamp_cx, decode_image_capped, default_image_limits};
 use crate::stream::{DEFAULT_MAX_STREAM_BYTES, StreamReader};
 
 const LARGE_PSB_PREFIX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPOSITE_PIXELS: u64 = 64_000_000;
+const MAX_COMPOSITE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn exceeds_composite_byte_budget(width: u32, height: u32, channels: u16, depth: u16) -> bool {
+    let bps = u64::from(depth).max(8).div_ceil(8);
+    let ch = u64::from(channels.max(1));
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|p| p.checked_mul(ch))
+        .and_then(|s| s.checked_mul(bps))
+        .is_none_or(|bytes| bytes > MAX_COMPOSITE_BYTES)
+}
 
 pub fn decode_stream(stream: &IStream, cx: u32) -> Result<ThumbBitmap, String> {
     let reader = StreamReader::open(stream)?;
@@ -37,10 +47,9 @@ pub fn decode_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
         return Ok(thumb.clone());
     }
 
-    let arc_bytes = Arc::new(bytes.to_vec());
-    if let Ok(psd) = PsdFile::from_source(Source::from_arc(arc_bytes.clone()))
+    if let Ok(psd) = PsdFile::from_bytes(bytes)
         && psd.has_real_merged_data() != Some(false)
-        && let Some(bmp) = decode_merged_composite(&psd, &arc_bytes, target_cx)
+        && let Some(bmp) = decode_merged_composite(&psd, bytes, target_cx)
     {
         return Ok(bmp);
     }
@@ -49,6 +58,7 @@ pub fn decode_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
 }
 
 fn decode_merged_composite(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<ThumbBitmap> {
+    crate::pin_module_for_global_state();
     let h = &psd.header;
     if h.width == 0 || h.height == 0 {
         return None;
@@ -74,7 +84,7 @@ fn decode_merged_composite(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<Thumb
     }
 
     let pixel_count = u64::from(h.width).checked_mul(u64::from(h.height))?;
-    if pixel_count > MAX_COMPOSITE_PIXELS {
+    if pixel_count > MAX_COMPOSITE_PIXELS || exceeds_composite_byte_budget(h.width, h.height, h.channels, h.depth) {
         return None;
     }
 
@@ -90,13 +100,15 @@ fn decode_merged_composite(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<Thumb
 }
 
 fn decode_cmyk_merged(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<ThumbBitmap> {
-    let merged = Merged::open(bytes, MAX_COMPOSITE_PIXELS).ok()?;
-    if !matches!(merged.compression, 0 | 1) {
+    let h = &psd.header;
+    if !matches!(h.depth, 8 | 16 | 32)
+        || h.channels < 4
+        || exceeds_composite_byte_budget(h.width, h.height, h.channels, h.depth)
+    {
         return None;
     }
-
-    let h = &merged.head.header;
-    if !matches!(h.depth, 8 | 16 | 32) || h.channels < 4 {
+    let merged = Merged::open(bytes, MAX_COMPOSITE_PIXELS).ok()?;
+    if !matches!(merged.compression, 0 | 1) {
         return None;
     }
 
@@ -148,7 +160,7 @@ fn decode_cmyk_merged(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<ThumbBitma
     transform.convert_u8(&cmyk_src, 4, &mut rgba, 4, false).ok()?;
 
     if let Some(a_buf) = alphas {
-        for (px, a) in rgba.chunks_exact_mut(4).zip(a_buf) {
+        for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(a_buf) {
             px[3] = a;
         }
     }
@@ -189,7 +201,11 @@ fn extract_embedded_thumb(res_list: &[ImageResource]) -> Option<ThumbBitmap> {
         let is_bgr = target_id == resources::ids::THUMBNAIL_PS4;
 
         if thumb.format == 1 {
-            if let Ok(dyn_img) = image::load_from_memory_with_format(thumb.data, image::ImageFormat::Jpeg) {
+            if let Ok(dyn_img) = decode_image_capped(
+                thumb.data,
+                Some(image::ImageFormat::Jpeg),
+                default_image_limits(),
+            ) {
                 let mut rgba = dyn_img.to_rgba8();
                 if is_bgr {
                     for px in rgba.pixels_mut() {
@@ -218,7 +234,7 @@ fn extract_embedded_thumb(res_list: &[ImageResource]) -> Option<ThumbBitmap> {
                 let mut rgba = Vec::with_capacity(w * h * 4);
                 for y in 0..h {
                     let row = &thumb.data[y * stride..y * stride + w * 3];
-                    for rgb in row.chunks_exact(3) {
+                    for rgb in row.as_chunks::<3>().0 {
                         if is_bgr {
                             rgba.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
                         } else {

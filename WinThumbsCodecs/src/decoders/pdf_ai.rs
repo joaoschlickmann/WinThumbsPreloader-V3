@@ -1,8 +1,9 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -21,6 +22,9 @@ type FpdfBitmap = *mut c_void;
 const FPDF_ANNOT: c_int = 0x01;
 const FPDF_PRINTING: c_int = 0x800;
 const FPDF_BITMAP_BGRA: c_int = 4;
+const FPDF_RENDER_TOBECONTINUED: c_int = 1;
+const FPDF_RENDER_DONE: c_int = 2;
+const DEFAULT_PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[repr(C)]
 struct FpdfLibraryConfig {
@@ -28,6 +32,35 @@ struct FpdfLibraryConfig {
     user_font_paths: *const *const c_char,
     isolate: *mut c_void,
     v8_embedder_slot: c_uint,
+}
+
+#[repr(C)]
+struct IfsdkPause {
+    version: c_int,
+    need_to_pause_now: Option<unsafe extern "C" fn(*mut IfsdkPause) -> c_int>,
+    user: *mut c_void,
+}
+
+struct RenderDeadline {
+    deadline: Instant,
+    timed_out: bool,
+}
+
+unsafe extern "C" fn pause_callback(p_this: *mut IfsdkPause) -> c_int {
+    if p_this.is_null() {
+        return 0;
+    }
+    let user = unsafe { (*p_this).user };
+    if user.is_null() {
+        return 0;
+    }
+    let state = unsafe { &mut *user.cast::<RenderDeadline>() };
+    if Instant::now() >= state.deadline {
+        state.timed_out = true;
+        1
+    } else {
+        0
+    }
 }
 
 struct PdfiumApi {
@@ -43,26 +76,54 @@ struct PdfiumApi {
     bitmap_create_ex:
         unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, c_int) -> FpdfBitmap,
     bitmap_fill_rect: unsafe extern "C" fn(FpdfBitmap, c_int, c_int, c_int, c_int, u32) -> c_int,
-    render_page_bitmap:
-        unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
+    render_page_bitmap_start: unsafe extern "C" fn(
+        FpdfBitmap,
+        FpdfPage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut IfsdkPause,
+    ) -> c_int,
+    render_page_continue: unsafe extern "C" fn(FpdfPage, *mut IfsdkPause) -> c_int,
+    render_page_close: unsafe extern "C" fn(FpdfPage),
     bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
 }
 
 unsafe impl Send for PdfiumApi {}
 unsafe impl Sync for PdfiumApi {}
 
-static PDFIUM: OnceLock<Result<PdfiumApi, String>> = OnceLock::new();
-static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
+static PDFIUM_STATE: Mutex<Option<PdfiumApi>> = Mutex::new(None);
+
+struct ModuleGuard(Option<HMODULE>);
+impl ModuleGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if let Some(hmod) = self.0.take()
+            && !hmod.is_invalid()
+        {
+            unsafe {
+                let _ = FreeLibrary(hmod);
+            }
+        }
+    }
+}
 
 unsafe fn load_sym<T: Copy>(module: HMODULE, name: &core::ffi::CStr) -> Result<T, String> {
     let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }
         .ok_or_else(|| format!("Missing PDFium symbol: {}", name.to_string_lossy()))?;
-    // Safety: caller matches exact C ABI signature from fpdfview.h.
+    // Safety: caller matches exact C ABI signature from fpdfview.h / fpdf_progressive.h.
     Ok(unsafe { std::mem::transmute_copy(&proc) })
 }
 
-fn load_pdfium() -> Result<&'static PdfiumApi, String> {
-    let res = PDFIUM.get_or_init(|| {
+fn ensure_pdfium_loaded(slot: &mut Option<PdfiumApi>) -> Result<&PdfiumApi, String> {
+    if slot.is_none() {
         let dir = dll_directory()
             .ok_or_else(|| "Unable to resolve codecs directory for pdfium.dll".to_string())?;
         let dll_path = dir.join("pdfium.dll");
@@ -79,9 +140,10 @@ fn load_pdfium() -> Result<&'static PdfiumApi, String> {
             )
             .map_err(|e| format!("Failed to load pdfium.dll: {e}"))?
         };
+        let mut module_guard = ModuleGuard(Some(module));
 
-        unsafe {
-            let api = PdfiumApi {
+        let api = unsafe {
+            PdfiumApi {
                 _module: module.0 as isize,
                 init_with_config: load_sym(module, c"FPDF_InitLibraryWithConfig")?,
                 load_mem_document: load_sym(module, c"FPDF_LoadMemDocument")?,
@@ -93,24 +155,41 @@ fn load_pdfium() -> Result<&'static PdfiumApi, String> {
                 get_page_height_f: load_sym(module, c"FPDF_GetPageHeightF")?,
                 bitmap_create_ex: load_sym(module, c"FPDFBitmap_CreateEx")?,
                 bitmap_fill_rect: load_sym(module, c"FPDFBitmap_FillRect")?,
-                render_page_bitmap: load_sym(module, c"FPDF_RenderPageBitmap")?,
+                render_page_bitmap_start: load_sym(module, c"FPDF_RenderPageBitmap_Start")?,
+                render_page_continue: load_sym(module, c"FPDF_RenderPage_Continue")?,
+                render_page_close: load_sym(module, c"FPDF_RenderPage_Close")?,
                 bitmap_destroy: load_sym(module, c"FPDFBitmap_Destroy")?,
-            };
+            }
+        };
 
-            let config = FpdfLibraryConfig {
-                version: 2,
-                user_font_paths: ptr::null(),
-                isolate: ptr::null_mut(),
-                v8_embedder_slot: 0,
-            };
+        crate::pin_module_for_global_state();
+
+        let config = FpdfLibraryConfig {
+            version: 2,
+            user_font_paths: ptr::null(),
+            isolate: ptr::null_mut(),
+            v8_embedder_slot: 0,
+        };
+        unsafe {
             (api.init_with_config)(&config);
-            Ok(api)
         }
-    });
+        module_guard.disarm();
+        *slot = Some(api);
+    }
 
-    match res {
-        Ok(api) => Ok(api),
-        Err(e) => Err(e.clone()),
+    slot.as_ref()
+        .ok_or_else(|| "PDFium initialization did not populate API table".to_string())
+}
+
+struct ScopedProgressiveRender<'a> {
+    api: &'a PdfiumApi,
+    page: FpdfPage,
+}
+impl Drop for ScopedProgressiveRender<'_> {
+    fn drop(&mut self) {
+        if !self.page.is_null() {
+            unsafe { (self.api.render_page_close)(self.page) };
+        }
     }
 }
 
@@ -179,13 +258,24 @@ pub fn decode_ai_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
 }
 
 pub fn render_pdf_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
+    render_pdf_bytes_with_timeout(bytes, cx, DEFAULT_PDF_RENDER_TIMEOUT)
+}
+
+pub fn render_pdf_bytes_with_timeout(
+    bytes: &[u8],
+    cx: u32,
+    timeout: Duration,
+) -> Result<ThumbBitmap, String> {
     if bytes.is_empty() {
         return Err("Empty PDF buffer".to_string());
     }
+    if timeout.is_zero() {
+        return Err("PDF progressive render timed out".to_string());
+    }
     let size_i32 =
         c_int::try_from(bytes.len()).map_err(|_| "PDF exceeds i32 size limit".to_string())?;
-    let api = load_pdfium()?;
-    let _guard = PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = PDFIUM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = ensure_pdfium_loaded(&mut slot)?;
 
     let doc = unsafe { (api.load_mem_document)(bytes.as_ptr().cast(), size_i32, ptr::null()) };
     if doc.is_null() {
@@ -241,7 +331,20 @@ pub fn render_pdf_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
 
     unsafe {
         (api.bitmap_fill_rect)(bmp_guard.bmp, 0, 0, dst_w as c_int, dst_h as c_int, 0xFFFFFFFF);
-        (api.render_page_bitmap)(
+    }
+
+    let mut deadline_state = RenderDeadline {
+        deadline: Instant::now() + timeout,
+        timed_out: false,
+    };
+    let mut pause = IfsdkPause {
+        version: 1,
+        need_to_pause_now: Some(pause_callback),
+        user: (&mut deadline_state as *mut RenderDeadline).cast(),
+    };
+
+    let mut status = unsafe {
+        (api.render_page_bitmap_start)(
             bmp_guard.bmp,
             page_guard.page,
             0,
@@ -250,9 +353,33 @@ pub fn render_pdf_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
             dst_h as c_int,
             0,
             FPDF_ANNOT | FPDF_PRINTING,
-        );
+            &mut pause,
+        )
+    };
+    let render_guard = ScopedProgressiveRender {
+        api,
+        page: page_guard.page,
+    };
+
+    while status == FPDF_RENDER_TOBECONTINUED {
+        if deadline_state.timed_out || Instant::now() >= deadline_state.deadline {
+            drop(render_guard);
+            return Err("PDF progressive render timed out".to_string());
+        }
+        status = unsafe { (api.render_page_continue)(page_guard.page, &mut pause) };
     }
 
+    if deadline_state.timed_out {
+        drop(render_guard);
+        return Err("PDF progressive render timed out".to_string());
+    }
+
+    if status != FPDF_RENDER_DONE {
+        drop(render_guard);
+        return Err(format!("PDFium progressive render failed with status {status}"));
+    }
+
+    drop(render_guard);
     drop(bmp_guard);
     drop(page_guard);
     drop(doc_guard);

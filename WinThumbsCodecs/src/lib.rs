@@ -1,26 +1,63 @@
 #![allow(non_snake_case)]
 
 pub mod bitmap;
-pub mod com_provider;
+pub(crate) mod com_provider;
 pub mod decoders;
 pub mod stream;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_POINTER, HMODULE, S_FALSE, S_OK, TRUE,
 };
 use windows::Win32::System::Com::IClassFactory;
-use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+use windows::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameW, GetModuleHandleExW,
+};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
-use windows::core::{BOOL, GUID, HRESULT, Interface};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PCWSTR};
 
 use com_provider::CodecClassFactory;
 
 static DLL_MODULE: AtomicIsize = AtomicIsize::new(0);
 static TEST_CODECS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static GLOBAL_STATE_PINNED: AtomicBool = AtomicBool::new(false);
 pub static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Pins `WinThumbsCodecs.dll` in the host process once any global state (`PDFIUM`, `FONT_DB`,
+/// or `rayon` worker pools) is initialized so `CoFreeUnusedLibraries` cannot unload the DLL
+/// while background native threads or C++ singletons are still live.
+pub fn pin_module_for_global_state() {
+    if GLOBAL_STATE_PINNED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    if DLL_MODULE.load(Ordering::Relaxed) != 0 {
+        let mut pinned = HMODULE::default();
+        let addr = pin_module_for_global_state as *const () as *const u16;
+        let _ = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                PCWSTR(addr),
+                &mut pinned,
+            )
+        };
+    }
+}
+
+pub fn is_module_pinned() -> bool {
+    GLOBAL_STATE_PINNED.load(Ordering::Acquire)
+}
+
+pub fn can_unload_now(objects: u32, locks: u32, pinned: bool) -> HRESULT {
+    if !pinned && objects == 0 && locks == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
 
 pub fn dec_saturating(counter: &AtomicU32) {
     let mut cur = counter.load(Ordering::Relaxed);
@@ -111,10 +148,10 @@ pub fn dll_directory() -> Option<PathBuf> {
         }
     }
 
-    if let Some(dir) = TEST_CODECS_DIR.get() {
-        if dir.is_dir() {
-            return Some(dir.clone());
-        }
+    if let Some(dir) = TEST_CODECS_DIR.get()
+        && dir.is_dir()
+    {
+        return Some(dir.clone());
     }
 
     if cfg!(debug_assertions) {
@@ -129,6 +166,11 @@ pub fn dll_directory() -> Option<PathBuf> {
     None
 }
 
+/// COM DLL entry point called by Windows when `WinThumbsCodecs.dll` is loaded or unloaded.
+///
+/// # Safety
+/// `hinst_dll` must be a valid module handle supplied by the OS loader during `DllMain`
+/// callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst_dll: HMODULE,
@@ -142,6 +184,11 @@ pub unsafe extern "system" fn DllMain(
     TRUE
 }
 
+/// COM class factory entry point for all thumbnail handler CLSIDs in `WinThumbsCodecs.dll`.
+///
+/// # Safety
+/// If non-null, `rclsid` and `riid` must point to valid `GUID` values and `ppv` must point to
+/// writable storage for a COM interface pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -170,11 +217,15 @@ pub unsafe extern "system" fn DllGetClassObject(
     result.unwrap_or(windows::Win32::Foundation::E_FAIL)
 }
 
+/// Reports whether COM may safely unload `WinThumbsCodecs.dll`.
+///
+/// # Safety
+/// Safe to call from any thread using atomic reference, lock, and module-pinning state.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECT_COUNT.load(Ordering::Relaxed) == 0 && LOCK_COUNT.load(Ordering::Relaxed) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    can_unload_now(
+        OBJECT_COUNT.load(Ordering::Acquire),
+        LOCK_COUNT.load(Ordering::Acquire),
+        GLOBAL_STATE_PINNED.load(Ordering::Acquire),
+    )
 }

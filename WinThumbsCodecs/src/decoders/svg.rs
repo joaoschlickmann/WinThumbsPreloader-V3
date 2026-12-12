@@ -9,12 +9,14 @@ use crate::bitmap::{ThumbBitmap, clamp_cx, fit_dimensions};
 use crate::stream::{SMALL_MAX_STREAM_BYTES, StreamReader};
 
 const MAX_SVGZ_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SVG_DATA_URI_BYTES: usize = 4 * 1024 * 1024;
 
 static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
 
 fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     FONT_DB
         .get_or_init(|| {
+            crate::pin_module_for_global_state();
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
             Arc::new(db)
@@ -49,8 +51,23 @@ pub fn decode_bytes(raw: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
         fontdb: shared_fontdb(),
         ..Default::default()
     };
-    // Security: block all external file/network/UNC href resolution inside thumbnails.
+    // Security: block all external file/network/UNC href resolution inside thumbnails,
+    // cap embedded `data:` payloads at 4 MiB, and disallow nested `image/svg+xml` subtrees.
     opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opts.image_href_resolver.resolve_data = Box::new(
+        |mime: &str, data: Arc<Vec<u8>>, _opts: &usvg::Options| {
+            if data.len() > MAX_SVG_DATA_URI_BYTES {
+                return None;
+            }
+            match mime.to_ascii_lowercase().as_str() {
+                "image/jpg" | "image/jpeg" => Some(usvg::ImageKind::JPEG(data)),
+                "image/png" => Some(usvg::ImageKind::PNG(data)),
+                "image/gif" => Some(usvg::ImageKind::GIF(data)),
+                "image/webp" => Some(usvg::ImageKind::WEBP(data)),
+                _ => None,
+            }
+        },
+    );
 
     let tree =
         usvg::Tree::from_data(svg_data, &opts).map_err(|e| format!("SVG parse failed: {e}"))?;
