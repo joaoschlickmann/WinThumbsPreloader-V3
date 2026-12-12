@@ -151,7 +151,10 @@ namespace WinThumbsPreloader
                         : waitTask.AsTask().GetAwaiter().GetResult();
 
                     if (!canWrite)
+                    {
+                        cancelled = true;
                         return false;
+                    }
 
                     if (writer.TryWrite(item))
                     {

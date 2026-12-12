@@ -258,5 +258,78 @@ namespace WinThumbsPreloader.Tests
                 try { if (Directory.Exists(junctionDir)) Directory.Delete(junctionDir, false); } catch { }
             }
         }
+
+        [Fact]
+        public void GetIndexedFileTimestampsForVolume_ReturnsMaxTicksForFilesOnly_RegardlessOfInsertOrder()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var vol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{77777777-2222-3333-4444-555555555555}\",
+                Kind = VolumeKind.FixedLocal,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"C:\",
+                DriveLetter = "C:"
+            };
+
+            const long tOld = 639000000000000000L;
+            const long tNew = 639000050000000000L;
+
+            // Insert newer hash first, then older hash, plus an older-inserted/newer-second path and a directory entry
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xA002UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = @"Photos\edited_first_new.png",
+                    IsDirectory = false,
+                    LastWriteUtcTicks = tNew,
+                    LastSeenUtcTicks = tNew
+                },
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xA001UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = @"Photos\edited_first_new.png",
+                    IsDirectory = false,
+                    LastWriteUtcTicks = tOld,
+                    LastSeenUtcTicks = tOld
+                },
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xA003UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = @"Photos\edited_first_old.png",
+                    IsDirectory = false,
+                    LastWriteUtcTicks = tOld,
+                    LastSeenUtcTicks = tOld
+                },
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xA004UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = @"Photos\edited_first_old.png",
+                    IsDirectory = false,
+                    LastWriteUtcTicks = tNew,
+                    LastSeenUtcTicks = tNew
+                },
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xA005UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = @"Photos",
+                    IsDirectory = true,
+                    LastWriteUtcTicks = tNew,
+                    LastSeenUtcTicks = tNew
+                }
+            });
+
+            Dictionary<string, long> map = store.GetIndexedFileTimestampsForVolume(vol.VolumeId);
+
+            Assert.Equal(tNew, map[@"Photos\edited_first_new.png"]);
+            Assert.Equal(tNew, map[@"Photos\edited_first_old.png"]);
+            Assert.False(map.ContainsKey(@"Photos"));
+        }
     }
 }

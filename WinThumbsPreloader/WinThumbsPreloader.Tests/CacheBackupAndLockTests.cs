@@ -377,5 +377,228 @@ namespace WinThumbsPreloader.Tests
                 Properties.Settings.Default.Save();
             }
         }
+
+        [Fact]
+        public async System.Threading.Tasks.Task ClearBackupCacheAsync_PreservesNonThumbCacheDbFiles()
+        {
+            string originalBackupPath = Properties.Settings.Default.BackupCacheFolderPath;
+            try
+            {
+                Properties.Settings.Default.BackupCacheFolderPath = _tempDir;
+                string thumbFile = Path.Combine(_tempDir, "thumbcache_256.db");
+                string userDbFile = Path.Combine(_tempDir, "user_vault.db");
+                File.WriteAllBytes(thumbFile, [1, 2, 3, 4]);
+                File.WriteAllBytes(userDbFile, [9, 8, 7, 6]);
+
+                CacheForm.Success res = await CacheForm.ClearBackupCacheAsync();
+
+                Assert.Equal(CacheForm.Success.Success, res);
+                Assert.False(File.Exists(thumbFile));
+                Assert.True(File.Exists(userDbFile), "Non-thumbcache .db files in backup directory must never be deleted.");
+            }
+            finally
+            {
+                Properties.Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Properties.Settings.Default.Save();
+            }
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task DetectCacheResetCoreAsync_WhenNoBackupConfigured_DoesNotTriggerFalseResetAlert()
+        {
+            bool originalResetAlert = Properties.Settings.Default.ThumbsResetAlert;
+            bool originalResetRecognized = Properties.Settings.Default.ResetRecognized;
+            string originalBackupPath = Properties.Settings.Default.BackupCacheFolderPath;
+            try
+            {
+                Properties.Settings.Default.ThumbsResetAlert = true;
+                Properties.Settings.Default.ResetRecognized = false;
+                Properties.Settings.Default.BackupCacheFolderPath = string.Empty;
+                AboutForm.ResetCacheResetFlags();
+
+                var outcome = await AboutForm.DetectCacheResetCoreAsync(checkResetRecognized: true, autoRestore: false, logOnly: false);
+
+                Assert.False(outcome.Detected);
+                Assert.False(outcome.TriggeredAlert);
+                Assert.False(Properties.Settings.Default.ResetRecognized);
+            }
+            finally
+            {
+                Properties.Settings.Default.ThumbsResetAlert = originalResetAlert;
+                Properties.Settings.Default.ResetRecognized = originalResetRecognized;
+                Properties.Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Properties.Settings.Default.Save();
+                AboutForm.ResetCacheResetFlags();
+            }
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task BackupThumbsCacheDetailedAsync_PreservesNonThumbCacheDbFiles_AndRollsBackOnMidSwapFailure()
+        {
+            string originalBackupPath = Properties.Settings.Default.BackupCacheFolderPath;
+            string originalSafety = Properties.Settings.Default.BackupRestoreClearSafety;
+            string? originalOverride = CacheForm.ExplorerCacheDirectoryOverride;
+
+            string explorerDir = Path.Combine(_tempDir, "fake_explorer");
+            string backupDir = Path.Combine(_tempDir, "backup_dir");
+            Directory.CreateDirectory(explorerDir);
+            Directory.CreateDirectory(backupDir);
+
+            try
+            {
+                CacheForm.ExplorerCacheDirectoryOverride = explorerDir;
+                Properties.Settings.Default.BackupCacheFolderPath = backupDir;
+                Properties.Settings.Default.BackupRestoreClearSafety = "Require Full Copy";
+
+                byte[] newThumb = [10, 20, 30, 40, 50];
+                File.WriteAllBytes(Path.Combine(explorerDir, "thumbcache_256.db"), newThumb);
+
+                byte[] old256 = [1, 2, 3, 4];
+                byte[] old96 = [5, 6, 7, 8];
+                byte[] userDb = [9, 9, 9, 9];
+                string old96Path = Path.Combine(backupDir, "thumbcache_96.db");
+                string userDbPath = Path.Combine(backupDir, "user_notes.db");
+                File.WriteAllBytes(Path.Combine(backupDir, "thumbcache_256.db"), old256);
+                File.WriteAllBytes(old96Path, old96);
+                File.WriteAllBytes(userDbPath, userDb);
+
+                // Hold exclusive lock on old thumbcache_96.db so move to _restore_ fails mid-loop
+                CacheForm.CacheOperationResult failedRes;
+                using (var blocker = new FileStream(old96Path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    failedRes = await CacheForm.BackupThumbsCacheDetailedAsync((IProgress<int>?)null);
+                }
+
+                Assert.Equal(CacheForm.Success.Failure, failedRes.Status);
+                Assert.Equal(old256, File.ReadAllBytes(Path.Combine(backupDir, "thumbcache_256.db")));
+                Assert.Equal(old96, File.ReadAllBytes(old96Path));
+                Assert.Equal(userDb, File.ReadAllBytes(userDbPath));
+                Assert.Empty(Directory.GetDirectories(backupDir, "_*"));
+
+                // Now complete a full backup without lock and verify user_notes.db is untouched
+                CacheForm.CacheOperationResult okRes = await CacheForm.BackupThumbsCacheDetailedAsync((IProgress<int>?)null);
+                Assert.Equal(CacheForm.Success.Success, okRes.Status);
+                Assert.Equal(newThumb, File.ReadAllBytes(Path.Combine(backupDir, "thumbcache_256.db")));
+                Assert.Equal(userDb, File.ReadAllBytes(userDbPath));
+                Assert.Empty(Directory.GetDirectories(backupDir, "_*"));
+            }
+            finally
+            {
+                CacheForm.ExplorerCacheDirectoryOverride = originalOverride;
+                Properties.Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Properties.Settings.Default.BackupRestoreClearSafety = originalSafety;
+                Properties.Settings.Default.Save();
+            }
+        }
+
+        [Fact]
+        public void CopyFileToDestinationSharedReadWrite_TruncatesToActualBytesCopied()
+        {
+            string srcPath = Path.Combine(_tempDir, "copy_src.db");
+            string dstPath = Path.Combine(_tempDir, "copy_dst.db");
+            byte[] srcData = [1, 2, 3, 4, 5];
+            File.WriteAllBytes(srcPath, srcData);
+            File.WriteAllBytes(dstPath, new byte[2048]); // Larger pre-existing destination file
+
+            CacheForm.CopyFileToDestinationSharedReadWrite(srcPath, dstPath);
+
+            Assert.Equal(srcData, File.ReadAllBytes(dstPath));
+            Assert.Equal(srcData.Length, new FileInfo(dstPath).Length);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task CacheMaintenanceLock_EnforcesMutualExclusionAcrossAllMutators_AndReleasesCleanly()
+        {
+            string originalBackupPath = Properties.Settings.Default.BackupCacheFolderPath;
+            string? originalExplorerOverride = CacheForm.ExplorerCacheDirectoryOverride;
+            string? originalWorkOverride = WinThumbsPreloader.Services.OrphanMaintenanceLock.WorkDirectoryOverride;
+
+            string workDir = Path.Combine(_tempDir, "work_lock_hierarchy");
+            string explorerDir = Path.Combine(_tempDir, "explorer_lock_hierarchy");
+            string backupDir = Path.Combine(_tempDir, "backup_lock_hierarchy");
+            Directory.CreateDirectory(workDir);
+            Directory.CreateDirectory(explorerDir);
+            Directory.CreateDirectory(backupDir);
+
+            try
+            {
+                WinThumbsPreloader.Services.OrphanMaintenanceLock.WorkDirectoryOverride = workDir;
+                CacheForm.ExplorerCacheDirectoryOverride = explorerDir;
+                Properties.Settings.Default.BackupCacheFolderPath = backupDir;
+                File.WriteAllBytes(Path.Combine(explorerDir, "thumbcache_256.db"), [1, 2, 3, 4]);
+                File.WriteAllBytes(Path.Combine(backupDir, "thumbcache_256.db"), [1, 2, 3, 4]);
+
+                // 1. Holding CacheMaintenanceLock excludes Backup, Restore, ClearBackup, ClearExplorer, and DiskCleanup
+                var status = WinThumbsPreloader.Services.CacheMaintenanceLock.TryAcquire(backupDir, out WinThumbsPreloader.Services.CacheMaintenanceLock.Lease? lease, out _, out _, workDir);
+                Assert.Equal(WinThumbsPreloader.Services.CacheMaintenanceLock.AcquireStatus.Acquired, status);
+                Assert.NotNull(lease);
+                Assert.True(WinThumbsPreloader.Services.CacheMaintenanceLock.IsHeldByThisProcess);
+                Assert.True(WinThumbsPreloader.Services.OrphanMaintenanceLock.IsHeldByThisProcess);
+                Assert.True(CacheBackupLock.IsHeldByThisProcess);
+
+                try
+                {
+                    var backupBlocked = await CacheForm.BackupThumbsCacheDetailedAsync((IProgress<int>?)null);
+                    Assert.Equal(CacheForm.Success.Failure, backupBlocked.Status);
+                    Assert.Equal(CacheForm.CacheOperationFailureReason.AlreadyInProgress, backupBlocked.FailureReason);
+
+                    var restoreBlocked = await CacheForm.RestoreThumbsCacheDetailedAsync(null, forceRestore: false);
+                    Assert.Equal(CacheForm.Success.Failure, restoreBlocked.Status);
+                    Assert.Equal(CacheForm.CacheOperationFailureReason.AlreadyInProgress, restoreBlocked.FailureReason);
+
+                    var clearBackupBlocked = await CacheForm.ClearBackupCacheDetailedAsync();
+                    Assert.Equal(CacheForm.Success.Failure, clearBackupBlocked.Status);
+                    Assert.Equal(CacheForm.CacheOperationFailureReason.AlreadyInProgress, clearBackupBlocked.FailureReason);
+
+                    var clearExplorerBlocked = await CacheForm.ClearExplorerCacheDetailedAsync();
+                    Assert.Equal(CacheForm.Success.Failure, clearExplorerBlocked.Status);
+                    Assert.Equal(CacheForm.CacheOperationFailureReason.AlreadyInProgress, clearExplorerBlocked.FailureReason);
+
+                    var diskCleanupBlocked = await CacheForm.RunThumbnailDiskCleanupDetailedAsync();
+                    Assert.Equal(CacheForm.Success.Failure, diskCleanupBlocked.Status);
+                    Assert.Equal(CacheForm.CacheOperationFailureReason.AlreadyInProgress, diskCleanupBlocked.FailureReason);
+                }
+                finally
+                {
+                    lease!.Dispose();
+                }
+
+                Assert.False(WinThumbsPreloader.Services.CacheMaintenanceLock.IsHeldByThisProcess);
+                Assert.False(WinThumbsPreloader.Services.OrphanMaintenanceLock.IsHeldByThisProcess);
+                Assert.False(CacheBackupLock.IsHeldByThisProcess);
+
+                // 2. If step 2 (CacheBackupLock) fails, step 1 (OrphanMaintenanceLock) must immediately roll back
+                Assert.Equal(CacheBackupLock.AcquireResult.Acquired, CacheBackupLock.TryAcquire(backupDir, out _));
+                try
+                {
+                    var partialFail = WinThumbsPreloader.Services.CacheMaintenanceLock.TryAcquire(backupDir, out WinThumbsPreloader.Services.CacheMaintenanceLock.Lease? failedLease, out _, out _, workDir);
+                    Assert.NotEqual(WinThumbsPreloader.Services.CacheMaintenanceLock.AcquireStatus.Acquired, partialFail);
+                    Assert.Null(failedLease);
+                    Assert.False(WinThumbsPreloader.Services.OrphanMaintenanceLock.IsHeldByThisProcess);
+                }
+                finally
+                {
+                    CacheBackupLock.Release();
+                }
+
+                // 3. Parallel contention across mutators completes without deadlock
+                var tasks = Enumerable.Range(0, 8).Select(i => System.Threading.Tasks.Task.Run(() =>
+                {
+                    var s = WinThumbsPreloader.Services.CacheMaintenanceLock.TryAcquire(backupDir, out WinThumbsPreloader.Services.CacheMaintenanceLock.Lease? l, out _, out _, workDir);
+                    if (s == WinThumbsPreloader.Services.CacheMaintenanceLock.AcquireStatus.Acquired)
+                        l?.Dispose();
+                })).ToArray();
+                await System.Threading.Tasks.Task.WhenAll(tasks);
+
+                Assert.False(WinThumbsPreloader.Services.CacheMaintenanceLock.IsHeldByThisProcess);
+            }
+            finally
+            {
+                WinThumbsPreloader.Services.OrphanMaintenanceLock.WorkDirectoryOverride = originalWorkOverride;
+                CacheForm.ExplorerCacheDirectoryOverride = originalExplorerOverride;
+                Properties.Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Properties.Settings.Default.Save();
+            }
+        }
     }
 }

@@ -368,6 +368,153 @@ namespace WinThumbsPreloader.Tests
             Assert.False(finalStatus.Canceling);
         }
 
+        [Fact]
+        public async Task CatalogRootsAsync_RepeatedConcurrentCancellations_ExitCleanlyWithoutObjectDisposed()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "CancelStressRoot");
+            Directory.CreateDirectory(mediaRoot);
+            for (int i = 0; i < 60; i++)
+            {
+                CreateSamplePng(Path.Combine(mediaRoot, $"stress_{i:D3}.png"));
+            }
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var indexer = new ThumbnailCatalogIndexer(store, volProvider);
+
+            for (int round = 0; round < 6; round++)
+            {
+                using var cts = new CancellationTokenSource();
+                var progress = new Progress<CatalogIndexProgress>(_ =>
+                {
+                    if (!cts.IsCancellationRequested)
+                        cts.Cancel();
+                });
+
+                CatalogIndexResult res = await indexer.CatalogRootsAsync(new[] { mediaRoot }, progress, cts.Token);
+                // Must exit cleanly (either canceled or finished before cancel fired) and never fail with ObjectDisposedException/SQLite crash
+                Assert.True(res.Ok || res.Canceled, $"Round {round} failed unexpectedly: {res.FailureReason}");
+            }
+        }
+
+        [Fact]
+        public async Task CatalogRootsAsync_AfterFileEdit_SkipsEditedFileDeterministicallyOnThirdPass()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "EditSkipRoot");
+            Directory.CreateDirectory(mediaRoot);
+            string filePath = Path.Combine(mediaRoot, "editable.png");
+            CreateSamplePng(filePath);
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var indexer = new ThumbnailCatalogIndexer(store, volProvider);
+
+            CatalogIndexResult pass1 = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(pass1.Ok, pass1.FailureReason);
+            Assert.True(pass1.ItemsCataloged >= 1);
+
+            // Modify file timestamp + content so a second hash/timestamp row exists for the same relative_path
+            DateTime laterUtc = File.GetLastWriteTimeUtc(filePath).AddSeconds(10);
+            File.SetLastWriteTimeUtc(filePath, laterUtc);
+
+            CatalogIndexResult pass2 = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(pass2.Ok, pass2.FailureReason);
+            Assert.Equal(1, pass2.ItemsCataloged);
+
+            // Insert an even older hash row explicitly to prove non-order-dependent MAX(last_write_utc_ticks)
+            ulong realHash = 0;
+            Exception? staEx = null;
+            var staThread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    Assert.True(ThumbnailIdResolver.TryGetThumbnailCacheId(filePath, out realHash, allowSlowFallback: true));
+                }
+                catch (Exception ex)
+                {
+                    staEx = ex;
+                }
+            });
+            staThread.SetApartmentState(System.Threading.ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            Assert.Null(staEx);
+
+            CatalogVolumeRecord vol = Assert.Single(store.GetAllVolumes());
+            string relPath = store.GetEntriesForHashes(new[] { realHash })[realHash][0].RelativePath;
+            store.UpsertVolumesAndEntriesBatch(Array.Empty<VolumeDescriptor>(), new[]
+            {
+                new CatalogEntryUpsert
+                {
+                    CacheHash = 0xDEADBEEF00001234UL,
+                    VolumeId = vol.VolumeId,
+                    RelativePath = relPath,
+                    IsDirectory = false,
+                    LastWriteUtcTicks = laterUtc.Ticks - TimeSpan.FromMinutes(5).Ticks,
+                    LastSeenUtcTicks = laterUtc.Ticks - TimeSpan.FromMinutes(5).Ticks
+                }
+            });
+
+            CatalogIndexResult pass3 = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(pass3.Ok, pass3.FailureReason);
+            Assert.Equal(1, pass3.ItemsSkippedUnchanged);
+            Assert.Equal(0, pass3.ItemsCataloged);
+        }
+
+        [Fact]
+        public async Task CatalogRootsAsync_WhenWorkerFaultsMidIndexing_PropagatesErrorAndDrainsCleanly()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "WorkerFaultRoot");
+            Directory.CreateDirectory(mediaRoot);
+            for (int i = 0; i < 40; i++)
+            {
+                CreateSamplePng(Path.Combine(mediaRoot, $"fault_{i:D3}.png"));
+            }
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var realProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var faultingProvider = new FaultAfterNResolvesVolumeProvider(realProvider, faultAfterCalls: 3);
+            var indexer = new ThumbnailCatalogIndexer(store, faultingProvider);
+
+            CatalogIndexResult res = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.False(res.Ok);
+            Assert.False(res.Canceled);
+            Assert.Contains("Simulated worker resolve fault", res.FailureReason ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        private sealed class FaultAfterNResolvesVolumeProvider : IVolumeIdentityProvider
+        {
+            private readonly IVolumeIdentityProvider _inner;
+            private readonly int _faultAfterCalls;
+            private int _calls;
+
+            public FaultAfterNResolvesVolumeProvider(IVolumeIdentityProvider inner, int faultAfterCalls)
+            {
+                _inner = inner;
+                _faultAfterCalls = faultAfterCalls;
+            }
+
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default)
+                => _inner.GetVolumesSnapshot(cancellationToken);
+
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null)
+            {
+                if (Interlocked.Increment(ref _calls) >= _faultAfterCalls)
+                    throw new InvalidOperationException("Simulated worker resolve fault");
+
+                return _inner.ResolvePathToVolume(fullPath, snapshot);
+            }
+
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath)
+                => _inner.ResolveRelativePathOnMountedVolume(volume, relativePath);
+
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default)
+                => _inner.GetProtectedOfflineHints(cancellationToken);
+
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
+                => _inner.IsPathReachableWithinTimeout(path, timeoutMs, out win32Error);
+        }
+
         private sealed class FakeVolumeProvider : IVolumeIdentityProvider
         {
             private readonly IReadOnlyList<VolumeDescriptor> _volumes;

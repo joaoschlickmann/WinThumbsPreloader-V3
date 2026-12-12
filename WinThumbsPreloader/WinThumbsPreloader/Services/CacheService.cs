@@ -193,7 +193,7 @@ namespace WinThumbsPreloader.Services
                 LastBackupDateTimeIso = lastBackup?.ToString("O"),
                 ResetRecognized = resetRecognized,
                 BackupLargerThanExplorer = backupBytesNullable.HasValue && backupBytesNullable.Value > explorerBytes,
-                LockHeld = CacheBackupLock.IsHeldByThisProcess,
+                LockHeld = CacheMaintenanceLock.IsHeldByThisProcess,
                 StartWithWindows = Settings.Default.StartWithWindows,
                 AutoBackup = Settings.Default.AutoBackupThumbs,
                 AutoRestore = Settings.Default.AutoRestoreThumbs,
@@ -255,19 +255,20 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            CacheForm.Success status = await CacheForm.RestoreThumbsCacheAsync(progress, force).ConfigureAwait(false);
-            string message = status switch
+            CacheForm.CacheOperationResult opResult = await CacheForm.RestoreThumbsCacheDetailedAsync(progress, force).ConfigureAwait(false);
+            string message = opResult.Status switch
             {
                 CacheForm.Success.Success => force ? "Thumbnail cache force-restored." : "Thumbnail cache restored.",
                 CacheForm.Success.PartialSuccess => force ? "Thumbnail cache partially force-restored." : "Thumbnail cache partially restored.",
+                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
                 _ => force ? "Force restore failed. Retry as admin." : "Restore failed. Try force restore or admin."
             };
 
             return new CacheOperationSummary
             {
-                Ok = status != CacheForm.Success.Failure,
-                Status = status.ToString(),
-                FailureReason = status == CacheForm.Success.Failure ? "Unknown" : "None",
+                Ok = opResult.Status != CacheForm.Success.Failure,
+                Status = opResult.Status.ToString(),
+                FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
                 Snapshot = GetSnapshot()
             };
@@ -275,19 +276,20 @@ namespace WinThumbsPreloader.Services
 
         public async Task<CacheOperationSummary> ClearBackupAsync()
         {
-            CacheForm.Success status = await CacheForm.ClearBackupCacheAsync().ConfigureAwait(false);
-            string message = status switch
+            CacheForm.CacheOperationResult opResult = await CacheForm.ClearBackupCacheDetailedAsync().ConfigureAwait(false);
+            string message = opResult.Status switch
             {
                 CacheForm.Success.Success => "Backup cleared.",
                 CacheForm.Success.PartialSuccess => "Backup partially cleared.",
+                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
                 _ => "Failed to clear backup."
             };
 
             return new CacheOperationSummary
             {
-                Ok = status != CacheForm.Success.Failure,
-                Status = status.ToString(),
-                FailureReason = status == CacheForm.Success.Failure ? "Unknown" : "None",
+                Ok = opResult.Status != CacheForm.Success.Failure,
+                Status = opResult.Status.ToString(),
+                FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
                 Snapshot = GetSnapshot()
             };
@@ -295,37 +297,27 @@ namespace WinThumbsPreloader.Services
 
         public async Task<CacheOperationSummary> ClearExplorerCacheAsync()
         {
-            if (OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
-            {
-                return new CacheOperationSummary
-                {
-                    Ok = false,
-                    Status = CacheForm.Success.Failure.ToString(),
-                    FailureReason = "AlreadyInProgress",
-                    Message = "Cannot clear Explorer cache while a backup or orphan cleanup job is running.",
-                    Snapshot = GetSnapshot()
-                };
-            }
-
-            CacheForm.Success status = string.Equals(
+            CacheForm.CacheOperationResult opResult = string.Equals(
                     Settings.Default.ExplorerCacheDeletionMethod,
                     "Disk Cleanup",
                     StringComparison.OrdinalIgnoreCase)
-                ? await CacheForm.RunThumbnailDiskCleanupAsync().ConfigureAwait(false)
-                : await CacheForm.ClearExplorerCacheAsync().ConfigureAwait(false);
+                ? await CacheForm.RunThumbnailDiskCleanupDetailedAsync().ConfigureAwait(false)
+                : await CacheForm.ClearExplorerCacheDetailedAsync().ConfigureAwait(false);
 
-            string message = status switch
+            string message = opResult.Status switch
             {
                 CacheForm.Success.Success => "Explorer cache cleared.",
                 CacheForm.Success.PartialSuccess => "Explorer cache partially cleared.",
+                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress =>
+                    "Cannot clear Explorer cache while a backup or orphan cleanup job is running.",
                 _ => "Failed to clear explorer cache."
             };
 
             return new CacheOperationSummary
             {
-                Ok = status != CacheForm.Success.Failure,
-                Status = status.ToString(),
-                FailureReason = status == CacheForm.Success.Failure ? "Unknown" : "None",
+                Ok = opResult.Status != CacheForm.Success.Failure,
+                Status = opResult.Status.ToString(),
+                FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
                 Snapshot = GetSnapshot()
             };

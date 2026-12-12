@@ -186,7 +186,12 @@ namespace WinThumbsPreloader.Services
         /// trigger <c>thumbcache.dll</c> to reset the cache (<c>0x80041221</c>).
         /// </summary>
         public static bool SanitizeThumbCacheDirectory(string directoryPath)
+            => SanitizeThumbCacheDirectory(directoryPath, out _);
+
+        public static bool SanitizeThumbCacheDirectory(string directoryPath, out HashSet<string> modifiedFileNames)
         {
+            modifiedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             if (string.IsNullOrWhiteSpace(directoryPath) ||
                 !Directory.Exists(directoryPath) ||
                 PathSecurity.HasReparsePointOrJunctionInPath(directoryPath))
@@ -202,115 +207,129 @@ namespace WinThumbsPreloader.Services
                 var streamSizes = new uint[ThumbCacheStreamNames.Length];
                 var streamExists = new bool[ThumbCacheStreamNames.Length];
                 var streamCorruptOrUnreadable = new bool[ThumbCacheStreamNames.Length];
-                Span<byte> hdr = stackalloc byte[CmmmFileHeaderBytes];
-                Span<byte> freeBytes = stackalloc byte[4];
+                var headerFreeOffsets = new uint[ThumbCacheStreamNames.Length];
+                var lastFreeOffsets = new uint[ThumbCacheStreamNames.Length];
+                byte[] hdr = new byte[CmmmFileHeaderBytes];
+                byte[] freeBytes = new byte[4];
 
                 for (int s = 0; s < ThumbCacheStreamNames.Length; s++)
                 {
                     activeBlocksByStream[s] = new Dictionary<uint, ulong>();
-                    string streamPath = Path.Combine(directoryPath, $"thumbcache_{ThumbCacheStreamNames[s]}.db");
+                    string streamFileName = $"thumbcache_{ThumbCacheStreamNames[s]}.db";
+                    string streamPath = Path.Combine(directoryPath, streamFileName);
                     if (!File.Exists(streamPath) || PathSecurity.IsReparsePoint(streamPath))
                         continue;
 
-                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(streamPath);
-                    long fileLength;
-                    uint firstEntryOffset;
-                    uint headerFreeOffset;
-                    uint lastFreeOffset = 0;
-                    bool streamModified = false;
-
-                    using (var fs = new FileStream(streamPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                    try
                     {
-                        fileLength = fs.Length;
-                        if (fileLength < CmmmFileHeaderBytes || fileLength > uint.MaxValue)
-                        {
-                            streamCorruptOrUnreadable[s] = true;
-                            continue;
-                        }
+                        DateTime lastWriteUtc = File.GetLastWriteTimeUtc(streamPath);
+                        long fileLength;
+                        uint firstEntryOffset;
+                        uint headerFreeOffset;
+                        uint lastFreeOffset = 0;
+                        bool streamModified = false;
 
-                        if (fs.Read(hdr) != CmmmFileHeaderBytes || !HasValidCmmmFileHeader(hdr))
+                        using (var fs = new FileStream(streamPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
                         {
-                            streamCorruptOrUnreadable[s] = true;
-                            continue;
-                        }
-
-                        streamExists[s] = true;
-                        streamSizes[s] = (uint)fileLength;
-
-                        firstEntryOffset = BitConverter.ToUInt32(hdr.Slice(16, 4));
-                        headerFreeOffset = BitConverter.ToUInt32(hdr.Slice(20, 4));
-
-                        if (fileLength == CmmmFileHeaderBytes)
-                        {
-                            lastFreeOffset = CmmmFileHeaderBytes;
-                        }
-                        else if (firstEntryOffset < CmmmFileHeaderBytes || firstEntryOffset >= fileLength)
-                        {
-                            streamCorruptOrUnreadable[s] = true;
-                        }
-                        else
-                        {
-                            byte[] blockHdr = new byte[CmmmBlockHeaderBytes];
-                            byte[] magicCheck = new byte[4];
-                            long pos = firstEntryOffset;
-                            int blocksWalked = 0;
-
-                            while (pos >= CmmmFileHeaderBytes && pos + CmmmBlockHeaderBytes <= fileLength && blocksWalked < MaxBlocksPerStream)
+                            fileLength = fs.Length;
+                            if (fileLength < CmmmFileHeaderBytes || fileLength > uint.MaxValue)
                             {
-                                fs.Position = pos;
-                                if (fs.Read(blockHdr, 0, CmmmBlockHeaderBytes) != CmmmBlockHeaderBytes ||
-                                    !HasCmmmSignature(blockHdr) ||
-                                    !HasValidCmmmBlockHeaderCrc64(blockHdr))
-                                {
-                                    if (blocksWalked == 0)
-                                        streamCorruptOrUnreadable[s] = true;
-                                    break;
-                                }
-
-                                blocksWalked++;
-                                uint cbEntry = BitConverter.ToUInt32(blockHdr, 4);
-                                if (cbEntry < CmmmBlockHeaderBytes || pos + cbEntry > fileLength)
-                                {
-                                    if (blocksWalked == 1)
-                                        streamCorruptOrUnreadable[s] = true;
-                                    break;
-                                }
-
-                                ulong ullHash = BitConverter.ToUInt64(blockHdr, 8);
-                                uint cbId = BitConverter.ToUInt32(blockHdr, 16);
-
-                                if (ullHash == 0 && cbId == 0)
-                                {
-                                    lastFreeOffset = (uint)pos;
-                                }
-                                else if (ullHash != 0)
-                                {
-                                    activeBlocksByStream[s][(uint)pos] = ullHash;
-                                }
-
-                                pos = AdvanceBlockOffset(fs, pos, cbEntry, fileLength, magicCheck);
+                                streamCorruptOrUnreadable[s] = true;
+                                continue;
                             }
 
-                            if (blocksWalked >= MaxBlocksPerStream)
+                            if (fs.Read(hdr, 0, CmmmFileHeaderBytes) != CmmmFileHeaderBytes || !HasValidCmmmFileHeader(hdr))
+                            {
+                                streamCorruptOrUnreadable[s] = true;
+                                continue;
+                            }
+
+                            streamExists[s] = true;
+                            streamSizes[s] = (uint)fileLength;
+
+                            firstEntryOffset = BitConverter.ToUInt32(hdr, 16);
+                            headerFreeOffset = BitConverter.ToUInt32(hdr, 20);
+                            headerFreeOffsets[s] = headerFreeOffset;
+
+                            if (fileLength == CmmmFileHeaderBytes)
+                            {
+                                lastFreeOffset = CmmmFileHeaderBytes;
+                            }
+                            else if (firstEntryOffset < CmmmFileHeaderBytes || firstEntryOffset >= fileLength)
                             {
                                 streamCorruptOrUnreadable[s] = true;
                             }
+                            else
+                            {
+                                byte[] blockHdr = new byte[CmmmBlockHeaderBytes];
+                                byte[] magicCheck = new byte[4];
+                                long pos = firstEntryOffset;
+                                int blocksWalked = 0;
+
+                                while (pos >= CmmmFileHeaderBytes && pos + CmmmBlockHeaderBytes <= fileLength && blocksWalked < MaxBlocksPerStream)
+                                {
+                                    fs.Position = pos;
+                                    if (fs.Read(blockHdr, 0, CmmmBlockHeaderBytes) != CmmmBlockHeaderBytes ||
+                                        !HasCmmmSignature(blockHdr) ||
+                                        !HasValidCmmmBlockHeaderCrc64(blockHdr))
+                                    {
+                                        streamCorruptOrUnreadable[s] = true;
+                                        break;
+                                    }
+
+                                    blocksWalked++;
+                                    uint cbEntry = BitConverter.ToUInt32(blockHdr, 4);
+                                    if (cbEntry < CmmmBlockHeaderBytes || pos + cbEntry > fileLength)
+                                    {
+                                        streamCorruptOrUnreadable[s] = true;
+                                        break;
+                                    }
+
+                                    ulong ullHash = BitConverter.ToUInt64(blockHdr, 8);
+                                    uint cbId = BitConverter.ToUInt32(blockHdr, 16);
+
+                                    if (ullHash == 0 && cbId == 0)
+                                    {
+                                        lastFreeOffset = (uint)pos;
+                                    }
+                                    else if (ullHash != 0)
+                                    {
+                                        activeBlocksByStream[s][(uint)pos] = ullHash;
+                                    }
+
+                                    pos = AdvanceBlockOffset(fs, pos, cbEntry, fileLength, magicCheck);
+                                }
+
+                                if (blocksWalked >= MaxBlocksPerStream)
+                                {
+                                    streamCorruptOrUnreadable[s] = true;
+                                }
+                            }
+
+                            lastFreeOffsets[s] = lastFreeOffset;
+
+                            if (!streamCorruptOrUnreadable[s] && lastFreeOffset >= CmmmFileHeaderBytes && headerFreeOffset != lastFreeOffset)
+                            {
+                                fs.Position = 20;
+                                BitConverter.TryWriteBytes(freeBytes, lastFreeOffset);
+                                fs.Write(freeBytes, 0, 4);
+                                fs.Flush();
+                                headerFreeOffsets[s] = lastFreeOffset;
+                                streamModified = true;
+                                modified = true;
+                                modifiedFileNames.Add(streamFileName);
+                            }
                         }
 
-                        if (!streamCorruptOrUnreadable[s] && lastFreeOffset >= CmmmFileHeaderBytes && headerFreeOffset != lastFreeOffset)
+                        if (streamModified)
                         {
-                            fs.Position = 20;
-                            BitConverter.TryWriteBytes(freeBytes, lastFreeOffset);
-                            fs.Write(freeBytes);
-                            fs.Flush();
-                            streamModified = true;
-                            modified = true;
+                            try { File.SetLastWriteTimeUtc(streamPath, lastWriteUtc); } catch { }
                         }
                     }
-
-                    if (streamModified)
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                     {
-                        try { File.SetLastWriteTimeUtc(streamPath, lastWriteUtc); } catch { }
+                        streamCorruptOrUnreadable[s] = true;
+                        WriteLine($"SanitizeThumbCacheDirectory warning on {streamFileName}: {ex.Message}", LoggingFrequency.DebugLogging);
                     }
                 }
 
@@ -405,8 +424,11 @@ namespace WinThumbsPreloader.Services
 
                     if (activeBlocksByStream[s].Count > referencedOffsets[s].Count)
                     {
-                        string streamPath = Path.Combine(directoryPath, $"thumbcache_{ThumbCacheStreamNames[s]}.db");
+                        string streamFileName = $"thumbcache_{ThumbCacheStreamNames[s]}.db";
+                        string streamPath = Path.Combine(directoryPath, streamFileName);
                         DateTime lw = File.GetLastWriteTimeUtc(streamPath);
+                        uint maxFreedOffset = 0;
+                        bool freedAny = false;
                         using (var fs = new FileStream(streamPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
                         {
                             byte[] hdr56 = new byte[CmmmBlockHeaderBytes];
@@ -423,12 +445,34 @@ namespace WinThumbsPreloader.Services
                                     BitConverter.TryWriteBytes(hdr56.AsSpan(0x30, 8), crc);
                                     fs.Position = blockOff;
                                     fs.Write(hdr56, 0, CmmmBlockHeaderBytes);
-                                    modified = true;
+                                    freedAny = true;
+                                    if (blockOff > maxFreedOffset)
+                                        maxFreedOffset = blockOff;
                                 }
                             }
-                            fs.Flush();
+
+                            if (freedAny)
+                            {
+                                uint newFreeOffset = Math.Max(lastFreeOffsets[s], maxFreedOffset);
+                                if (newFreeOffset >= CmmmFileHeaderBytes && newFreeOffset != headerFreeOffsets[s])
+                                {
+                                    BitConverter.TryWriteBytes(freeBytes, newFreeOffset);
+                                    fs.Position = 20;
+                                    fs.Write(freeBytes, 0, 4);
+                                    headerFreeOffsets[s] = newFreeOffset;
+                                    lastFreeOffsets[s] = newFreeOffset;
+                                }
+
+                                fs.Flush();
+                                modified = true;
+                                modifiedFileNames.Add(streamFileName);
+                            }
                         }
-                        try { File.SetLastWriteTimeUtc(streamPath, lw); } catch { }
+
+                        if (freedAny)
+                        {
+                            try { File.SetLastWriteTimeUtc(streamPath, lw); } catch { }
+                        }
                     }
 
                     int sizePos = 28 + s * 4;
@@ -464,6 +508,7 @@ namespace WinThumbsPreloader.Services
                     }
                     try { File.SetLastWriteTimeUtc(idxPath, idxLastWriteUtc); } catch { }
                     modified = true;
+                    modifiedFileNames.Add("thumbcache_idx.db");
                 }
             }
             catch (Exception ex)
@@ -480,6 +525,12 @@ namespace WinThumbsPreloader.Services
         /// </summary>
         public static ThumbCacheInventory InspectDirectory(
             string directoryPath,
+            CancellationToken cancellationToken = default)
+            => InspectDirectory(directoryPath, strictBlockWalk: false, cancellationToken);
+
+        public static ThumbCacheInventory InspectDirectory(
+            string directoryPath,
+            bool strictBlockWalk,
             CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
@@ -550,6 +601,15 @@ namespace WinThumbsPreloader.Services
 
                     uint firstEntry = BitConverter.ToUInt32(fileHdr, 16);
                     long pos = firstEntry;
+                    if (strictBlockWalk && (firstEntry < CmmmFileHeaderBytes || firstEntry + CmmmBlockHeaderBytes > len))
+                    {
+                        return new ThumbCacheInventory
+                        {
+                            Valid = false,
+                            FailureReason = $"thumbcache_{ThumbCacheStreamNames[s]}.db has invalid FirstEntry offset ({firstEntry})."
+                        };
+                    }
+
                     int blocksWalked = 0;
                     while (pos >= CmmmFileHeaderBytes && pos + CmmmBlockHeaderBytes <= len && blocksWalked < MaxBlocksPerStream)
                     {
@@ -559,13 +619,31 @@ namespace WinThumbsPreloader.Services
                             !HasCmmmSignature(blockHdr) ||
                             !HasValidCmmmBlockHeaderCrc64(blockHdr))
                         {
+                            if (strictBlockWalk)
+                            {
+                                return new ThumbCacheInventory
+                                {
+                                    Valid = false,
+                                    FailureReason = $"thumbcache_{ThumbCacheStreamNames[s]}.db has corrupt CMMM block header at offset {pos}."
+                                };
+                            }
                             break;
                         }
 
                         blocksWalked++;
                         uint cbEntry = BitConverter.ToUInt32(blockHdr, 4);
                         if (cbEntry < CmmmBlockHeaderBytes || pos + cbEntry > len)
+                        {
+                            if (strictBlockWalk)
+                            {
+                                return new ThumbCacheInventory
+                                {
+                                    Valid = false,
+                                    FailureReason = $"thumbcache_{ThumbCacheStreamNames[s]}.db has invalid CMMM block size ({cbEntry}) at offset {pos}."
+                                };
+                            }
                             break;
+                        }
 
                         ulong ullHash = BitConverter.ToUInt64(blockHdr, 8);
                         uint cbId = BitConverter.ToUInt32(blockHdr, 16);
@@ -586,6 +664,15 @@ namespace WinThumbsPreloader.Services
                         }
 
                         pos = next;
+                    }
+
+                    if (strictBlockWalk && blocksWalked >= MaxBlocksPerStream && pos + CmmmBlockHeaderBytes <= len)
+                    {
+                        return new ThumbCacheInventory
+                        {
+                            Valid = false,
+                            FailureReason = $"thumbcache_{ThumbCacheStreamNames[s]}.db exceeded MaxBlocksPerStream ({MaxBlocksPerStream})."
+                        };
                     }
                 }
                 catch (OperationCanceledException)
@@ -741,7 +828,9 @@ namespace WinThumbsPreloader.Services
             uint totalSlots = BitConverter.ToUInt32(idxBytes, 24);
             int streamCount = ThumbCacheStreamNames.Length;
 
-            // Collect surviving (oldOffset -> slotHash) pairs per stream so each stream can be compacted sequentially
+            try
+            {
+                // Collect surviving (oldOffset -> slotHash) pairs per stream so each stream can be compacted sequentially
             var survivingTargetsByStream = new List<(uint Offset, ulong Hash)>[streamCount];
             for (int s = 0; s < streamCount; s++)
                 survivingTargetsByStream[s] = new List<(uint, ulong)>();
@@ -1002,7 +1091,7 @@ namespace WinThumbsPreloader.Services
             modifiedFiles.Add("thumbcache_idx.db");
 
             // Final consistency verification on staged output
-            SanitizeThumbCacheDirectory(stagingDirectory);
+            MergeSanitizerModifiedFiles(stagingDirectory, modifiedFiles);
             progress?.Report(100);
 
             return new ThumbCacheCompactResult
@@ -1014,6 +1103,19 @@ namespace WinThumbsPreloader.Services
                 OutputTotalBytes = outputTotalBytes,
                 ModifiedFileNames = modifiedFiles
             };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new ThumbCacheCompactResult
+                {
+                    Ok = false,
+                    FailureReason = $"Failed while compacting thumbnail cache: {ex.Message}"
+                };
+            }
         }
 
         /// <summary>
@@ -1048,7 +1150,9 @@ namespace WinThumbsPreloader.Services
             for (int s = 0; s < streamCount; s++)
                 offsetsToFreeByStream[s] = new List<(uint, ulong)>();
 
-            var modifiedFiles = new List<string>();
+            try
+            {
+                var modifiedFiles = new List<string>();
             int removedSlotsCount = 0;
             int survivingSlotsCount = 0;
             uint usedSlots = 0;
@@ -1177,7 +1281,7 @@ namespace WinThumbsPreloader.Services
             try { File.SetLastWriteTimeUtc(dstIdxPath, idxLastWriteUtc); } catch { }
             modifiedFiles.Add("thumbcache_idx.db");
 
-            SanitizeThumbCacheDirectory(stagingDirectory);
+            MergeSanitizerModifiedFiles(stagingDirectory, modifiedFiles);
             progress?.Report(100);
 
             return new ThumbCacheCompactResult
@@ -1189,6 +1293,32 @@ namespace WinThumbsPreloader.Services
                 OutputTotalBytes = totalBytes,
                 ModifiedFileNames = modifiedFiles
             };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new ThumbCacheCompactResult
+                {
+                    Ok = false,
+                    FailureReason = $"Failed during logical eviction staging: {ex.Message}"
+                };
+            }
+        }
+
+        private static void MergeSanitizerModifiedFiles(string stagingDirectory, List<string> modifiedFiles)
+        {
+            if (!SanitizeThumbCacheDirectory(stagingDirectory, out HashSet<string> sanitizedFiles) || sanitizedFiles.Count == 0)
+                return;
+
+            var seen = new HashSet<string>(modifiedFiles, StringComparer.OrdinalIgnoreCase);
+            foreach (string file in sanitizedFiles)
+            {
+                if (seen.Add(file))
+                    modifiedFiles.Add(file);
+            }
         }
 
         private static bool ValidateDirectoriesForStaging(string sourceDirectory, string stagingDirectory, out string error)
@@ -1276,9 +1406,9 @@ namespace WinThumbsPreloader.Services
                     totalRead += r;
                 }
 
-                if (totalRead < ImmmFileHeaderBytes || !HasImmmSignature(buffer))
+                if (totalRead != buffer.Length || totalRead < ImmmFileHeaderBytes || !HasImmmSignature(buffer))
                 {
-                    error = "Failed to read thumbcache_idx.db header completely.";
+                    error = "Failed to read thumbcache_idx.db completely.";
                     return false;
                 }
 

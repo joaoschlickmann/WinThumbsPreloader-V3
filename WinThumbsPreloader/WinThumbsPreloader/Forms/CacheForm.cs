@@ -902,8 +902,12 @@ namespace WinThumbsPreloader
         private const string AppDataFolderName = "WinThumbsPreloader";
         private const string BackupInfoFileName = ".WinThumbsPreloader_BackupInfo.txt";
 
+        internal static string ExplorerCacheDirectoryOverride { get; set; }
+        private static string EffectiveExplorerPath =>
+            string.IsNullOrWhiteSpace(ExplorerCacheDirectoryOverride) ? explorerPath : ExplorerCacheDirectoryOverride;
+
         static readonly string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Windows\Explorer");
-        internal static string ExplorerCacheDirectory => explorerPath;
+        internal static string ExplorerCacheDirectory => EffectiveExplorerPath;
 
         private static string PortableBackupPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, BackupFolderName);
 
@@ -1437,7 +1441,7 @@ namespace WinThumbsPreloader
             maxSingleDbBytes = 0;
             try
             {
-                totalBytes = SumDbFilesSize(explorerPath, out maxSingleDbBytes);
+                totalBytes = SumDbFilesSize(EffectiveExplorerPath, out maxSingleDbBytes);
             }
             catch (Exception e)
             {
@@ -1457,7 +1461,7 @@ namespace WinThumbsPreloader
 
             try
             {
-                string dbPath = Path.Combine(explorerPath, $"thumbcache_{streamName}.db");
+                string dbPath = Path.Combine(EffectiveExplorerPath, $"thumbcache_{streamName}.db");
                 var info = new FileInfo(dbPath);
                 return info.Exists ? info.Length : 0;
             }
@@ -1472,7 +1476,7 @@ namespace WinThumbsPreloader
             long explorerCacheSize = 0;
             try
             {
-                explorerCacheSize = SumDbFilesSize(explorerPath, out _);
+                explorerCacheSize = SumDbFilesSize(EffectiveExplorerPath, out _);
             }
             catch (Exception e)
             {
@@ -1800,52 +1804,19 @@ namespace WinThumbsPreloader
                 return CacheOperationResult.Fail(CacheOperationFailureReason.BackupPathNotConfigured, "No backup folder selected. Choose a backup folder before backing up.");
             }
 
-            bool lockAcquiredHere = false;
+            Services.CacheMaintenanceLock.Lease maintenanceLock = null;
             if (acquireLock)
             {
-                CacheBackupLock.AcquireResult lockResult = CacheBackupLock.TryAcquire(currentBackupPath, out Exception lockException);
+                Services.CacheMaintenanceLock.AcquireStatus lockStatus = Services.CacheMaintenanceLock.TryAcquire(
+                    currentBackupPath,
+                    out maintenanceLock,
+                    out Exception lockException,
+                    out string lockError);
 
-                if (lockResult != CacheBackupLock.AcquireResult.Acquired)
+                if (lockStatus != Services.CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
                 {
-                    return lockResult switch
-                    {
-                        CacheBackupLock.AcquireResult.AlreadyHeldByThisProcess =>
-                            CacheOperationResult.Fail(
-                                CacheOperationFailureReason.AlreadyInProgress,
-                                "Skipped: a thumbnail cache backup is already running in this process."
-                            ),
-
-                        CacheBackupLock.AcquireResult.AlreadyHeldByAnotherProcess =>
-                            CacheOperationResult.Fail(
-                                CacheOperationFailureReason.AlreadyInProgress,
-                                "Skipped: another WinThumbsPreloader instance is already backing up the thumbnail cache."
-                            ),
-
-                        CacheBackupLock.AcquireResult.PermissionDenied =>
-                            CacheOperationResult.Fail(
-                                CacheOperationFailureReason.PermissionDenied,
-                                "Backup failed because Windows denied permission to create or open the backup lock file. Choose a writable backup folder or run as administrator.",
-                                lockException
-                            ),
-
-                        CacheBackupLock.AcquireResult.InvalidPath =>
-                            CacheOperationResult.Fail(
-                                CacheOperationFailureReason.InvalidBackupPath,
-                                "Backup failed because the selected backup folder path is invalid or unavailable.",
-                                lockException
-                            ),
-
-                        _ =>
-                            CacheOperationResult.Fail(
-                                CacheOperationFailureReason.Unknown,
-                                "Backup failed because the backup lock file could not be created or opened: " +
-                                (lockException?.Message ?? "Unknown lock error."),
-                                lockException
-                            )
-                    };
+                    return MapMaintenanceLockFailure(lockStatus, lockException, lockError, "backup");
                 }
-
-                lockAcquiredHere = true;
             }
 
             try
@@ -1858,6 +1829,9 @@ namespace WinThumbsPreloader
 
                     var movedOldBackupFileNames = new List<string>();
                     var newBackupFileNamesWritten = new List<string>();
+                    string tempPath = null;
+                    string restorePath = null;
+                    bool swapCommitted = false;
 
                     try
                     {
@@ -1867,18 +1841,19 @@ namespace WinThumbsPreloader
                         }
 
                         string runSuffix = Guid.NewGuid().ToString("N")[..8];
-                        string tempPath = Path.Combine(currentBackupPath, $"_staging_{DateTime.Now:yyyyMMdd_HHmmss}_{runSuffix}");
+                        tempPath = Path.Combine(currentBackupPath, $"_staging_{DateTime.Now:yyyyMMdd_HHmmss}_{runSuffix}");
 
-                        string restorePath = Path.Combine(currentBackupPath, $"_restore_{DateTime.Now:yyyyMMdd_HHmmss}_{runSuffix}");
+                        restorePath = Path.Combine(currentBackupPath, $"_restore_{DateTime.Now:yyyyMMdd_HHmmss}_{runSuffix}");
 
                         var tempDirInfo = Directory.CreateDirectory(tempPath);
                         if ((tempDirInfo.Attributes & FileAttributes.ReparsePoint) != 0 || PathSecurity.HasReparsePointOrJunctionInPath(tempPath))
                             throw new IOException("Backup staging directory cannot be or traverse a reparse point.");
 
-                        string[] sourceFiles = Directory.GetFiles(explorerPath, "thumbcache_*.db");
+                        string[] sourceFiles = Directory.GetFiles(EffectiveExplorerPath, "thumbcache_*.db");
 
                         string[] existingFiles = Directory
-                            .EnumerateFiles(currentBackupPath, "*.db", SearchOption.TopDirectoryOnly)
+                            .EnumerateFiles(currentBackupPath, "thumbcache_*.db", SearchOption.TopDirectoryOnly)
+                            .Where(static f => IsThumbCacheDbFileName(Path.GetFileName(f)))
                             .ToArray();
 
                         if (sourceFiles.Length == 0)
@@ -2025,7 +2000,7 @@ namespace WinThumbsPreloader
                             progress?.Report(completed * 100 / totalSteps);
                         }
 
-                        foreach (string tempCache in Directory.GetFiles(tempPath, "*.db"))
+                        foreach (string tempCache in Directory.EnumerateFiles(tempPath, "thumbcache_*.db", SearchOption.TopDirectoryOnly).Where(static f => IsThumbCacheDbFileName(Path.GetFileName(f))))
                         {
                             string fileName = Path.GetFileName(tempCache);
                             string dest = Path.Combine(currentBackupPath, fileName);
@@ -2086,6 +2061,7 @@ namespace WinThumbsPreloader
                             }
                         }
 
+                        swapCommitted = true;
                         DeleteDirectory(tempPath);
                         DeleteDirectory(restorePath);
 
@@ -2123,6 +2099,13 @@ namespace WinThumbsPreloader
                     {
                         WriteLine("Backup exception: " + ex.Message, LoggingFrequency.GUILogging);
 
+                        if (!swapCommitted &&
+                            !string.IsNullOrEmpty(restorePath) &&
+                            (movedOldBackupFileNames.Count > 0 || newBackupFileNamesWritten.Count > 0))
+                        {
+                            RollbackBackup(currentBackupPath, restorePath, movedOldBackupFileNames, newBackupFileNamesWritten);
+                        }
+
                         return CacheOperationResult.Fail(
                             IsLikelyPermissionDenied(ex)
                                 ? CacheOperationFailureReason.PermissionDenied
@@ -2133,15 +2116,64 @@ namespace WinThumbsPreloader
                             ex
                         );
                     }
+                    finally
+                    {
+                        if (!string.IsNullOrEmpty(tempPath))
+                            DeleteDirectory(tempPath);
+                        if (!string.IsNullOrEmpty(restorePath))
+                            DeleteDirectory(restorePath);
+                    }
                 });
             }
             finally
             {
-                if (lockAcquiredHere)
-                {
-                    CacheBackupLock.Release();
-                }
+                maintenanceLock?.Dispose();
             }
+        }
+
+        private static CacheOperationResult MapMaintenanceLockFailure(
+            Services.CacheMaintenanceLock.AcquireStatus status,
+            Exception lockException,
+            string lockError,
+            string operationNoun)
+        {
+            return status switch
+            {
+                Services.CacheMaintenanceLock.AcquireStatus.AlreadyHeldByThisProcess =>
+                    CacheOperationResult.Fail(
+                        CacheOperationFailureReason.AlreadyInProgress,
+                        $"Skipped: another cache or maintenance operation is already running in this process."),
+
+                Services.CacheMaintenanceLock.AcquireStatus.AlreadyHeldByAnotherProcess =>
+                    CacheOperationResult.Fail(
+                        CacheOperationFailureReason.AlreadyInProgress,
+                        $"Skipped: another WinThumbsPreloader instance is already performing a {operationNoun} or maintenance operation."),
+
+                Services.CacheMaintenanceLock.AcquireStatus.PermissionDenied =>
+                    CacheOperationResult.Fail(
+                        CacheOperationFailureReason.PermissionDenied,
+                        $"Operation failed because Windows denied permission to acquire the maintenance/backup lock. Choose a writable folder or run as administrator.",
+                        lockException),
+
+                Services.CacheMaintenanceLock.AcquireStatus.InvalidPath =>
+                    CacheOperationResult.Fail(
+                        CacheOperationFailureReason.InvalidBackupPath,
+                        "Operation failed because the selected backup folder path is invalid or unavailable.",
+                        lockException),
+
+                _ =>
+                    CacheOperationResult.Fail(
+                        CacheOperationFailureReason.Unknown,
+                        lockError ?? ("Operation failed because the lock could not be acquired: " + (lockException?.Message ?? "Unknown lock error.")),
+                        lockException)
+            };
+        }
+
+        private static string TryGetExistingBackupPathForLock()
+        {
+            if (TryGetBackupPath(out string backupPath) && Directory.Exists(backupPath))
+                return backupPath;
+            return null;
         }
 
         private static void DeleteDirectory(string path)
@@ -2359,10 +2391,28 @@ namespace WinThumbsPreloader
 
         public static async Task<Success> RunThumbnailDiskCleanupAsync()
         {
+            return (await RunThumbnailDiskCleanupDetailedAsync().ConfigureAwait(false)).Status;
+        }
+
+        internal static async Task<CacheOperationResult> RunThumbnailDiskCleanupDetailedAsync()
+        {
             return await Task.Run(() =>
             {
+                Services.CacheMaintenanceLock.Lease maintenanceLock = null;
                 try
                 {
+                    Services.CacheMaintenanceLock.AcquireStatus lockStatus = Services.CacheMaintenanceLock.TryAcquire(
+                        TryGetExistingBackupPathForLock(),
+                        out maintenanceLock,
+                        out Exception lockEx,
+                        out string lockErr);
+
+                    if (lockStatus != Services.CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
+                    {
+                        WriteLine($"Skipped Disk Cleanup: lock is not available ({lockStatus}).", LoggingFrequency.GUILogging);
+                        return MapMaintenanceLockFailure(lockStatus, lockEx, lockErr, "disk cleanup");
+                    }
+
                     WriteLine("Running disk cleanup...", LoggingFrequency.GUILogging);
 
                     var info = new ProcessStartInfo()
@@ -2378,12 +2428,16 @@ namespace WinThumbsPreloader
                     }
 
                     WriteLine("Disk cleanup complete.", LoggingFrequency.GUILogging);
-                    return Success.Success;
+                    return CacheOperationResult.Complete("Explorer cache cleared via Disk Cleanup.");
                 }
                 catch (Exception ex)
                 {
                     WriteLine("Disk cleanup failed: " + ex.Message, LoggingFrequency.GUILogging);
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Disk cleanup failed: " + ex.Message, ex);
+                }
+                finally
+                {
+                    maintenanceLock?.Dispose();
                 }
             });
         }
@@ -2477,6 +2531,11 @@ namespace WinThumbsPreloader
 
         internal static async Task<Success> RestoreThumbsCacheAsync(IProgress<int> progress, bool forceRestore)
         {
+            return (await RestoreThumbsCacheDetailedAsync(progress, forceRestore).ConfigureAwait(false)).Status;
+        }
+
+        internal static async Task<CacheOperationResult> RestoreThumbsCacheDetailedAsync(IProgress<int> progress, bool forceRestore)
+        {
             return await Task.Run(async () =>
             {
                 WriteLine("Restoring thumbnail cache...", LoggingFrequency.GUILogging);
@@ -2484,16 +2543,21 @@ namespace WinThumbsPreloader
                 if (!TryGetBackupPath(out string currentBackupPath))
                 {
                     WriteLine("No backup folder selected.", LoggingFrequency.GUILogging);
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.BackupPathNotConfigured, "No backup folder selected.");
                 }
 
-                CacheBackupLock.AcquireResult lockResult = CacheBackupLock.TryAcquire(currentBackupPath, out _);
-                if (lockResult != CacheBackupLock.AcquireResult.Acquired)
+                Services.CacheMaintenanceLock.AcquireStatus lockStatus = Services.CacheMaintenanceLock.TryAcquire(
+                    currentBackupPath,
+                    out Services.CacheMaintenanceLock.Lease maintenanceLock,
+                    out Exception lockEx,
+                    out string lockErr);
+                if (lockStatus != Services.CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
                 {
-                    WriteLine($"Skipped restore: backup/restore lock is not available ({lockResult}).", LoggingFrequency.GUILogging);
-                    return Success.Failure;
+                    WriteLine($"Skipped restore: lock is not available ({lockStatus}).", LoggingFrequency.GUILogging);
+                    return MapMaintenanceLockFailure(lockStatus, lockEx, lockErr, "restore");
                 }
 
+                string targetExplorerPath = EffectiveExplorerPath;
                 Success result = Success.Success;
                 bool allowPartial = (Properties.Settings.Default.BackupRestoreClearSafety == "Allow Partial Copy");
 
@@ -2511,14 +2575,14 @@ namespace WinThumbsPreloader
                     if (backupSize == 0)
                     {
                         WriteLine("No backup found.", LoggingFrequency.GUILogging);
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.NoSourceFiles, "No backup files found.");
                     }
 
                     string[] backupFiles = Directory.GetFiles(currentBackupPath, "thumbcache_*.db");
                     if (backupFiles.Length == 0)
                     {
                         WriteLine("No backup files found.", LoggingFrequency.GUILogging);
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.NoSourceFiles, "No backup files found.");
                     }
 
                     // Sanitize backup directory headers and index pointers before restoring to Explorer
@@ -2533,33 +2597,36 @@ namespace WinThumbsPreloader
                     var rollbackDirInfo = Directory.CreateDirectory(rollbackPath);
                     if ((rollbackDirInfo.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Rollback directory cannot be a reparse point.");
 
-                    foreach (string explorerFile in Directory.GetFiles(explorerPath, "thumbcache_*.db"))
+                    if (Directory.Exists(targetExplorerPath))
                     {
-                        string fileName = Path.GetFileName(explorerFile);
-                        string rollbackFile = Path.Combine(rollbackPath, fileName);
+                        foreach (string explorerFile in Directory.GetFiles(targetExplorerPath, "thumbcache_*.db"))
+                        {
+                            string fileName = Path.GetFileName(explorerFile);
+                            string rollbackFile = Path.Combine(rollbackPath, fileName);
 
-                        try
-                        {
-                            CopyFileSharedRead(explorerFile, rollbackFile);
-                        }
-                        catch (Exception ex)
-                        {
-                            WriteLine("Failed to create restore rollback copy: " + ex.Message, LoggingFrequency.GUILogging);
-                            if (!allowPartial)
+                            try
                             {
-                                DeleteDirectory(rollbackPath);
-                                if (forceRestore)
+                                CopyFileSharedRead(explorerFile, rollbackFile);
+                            }
+                            catch (Exception ex)
+                            {
+                                WriteLine("Failed to create restore rollback copy: " + ex.Message, LoggingFrequency.GUILogging);
+                                if (!allowPartial)
                                 {
-                                    await Task.Delay(1000);
-                                    await RestartExplorerAsync();
+                                    DeleteDirectory(rollbackPath);
+                                    if (forceRestore)
+                                    {
+                                        await Task.Delay(1000);
+                                        await RestartExplorerAsync();
+                                    }
+                                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Failed to snapshot current Explorer cache before restore.", ex);
                                 }
-                                return Success.Failure;
                             }
                         }
                     }
 
                     // Ensure explorer cache folder exists
-                    Directory.CreateDirectory(explorerPath);
+                    Directory.CreateDirectory(targetExplorerPath);
 
                     // Restore files: write thumbcache_*.db stream files first and thumbcache_idx.db last
                     string[] orderedBackupFiles = backupFiles
@@ -2577,13 +2644,15 @@ namespace WinThumbsPreloader
                         bool copied = false;
                         int retryCount = 0;
                         string fileName = Path.GetFileName(file);
-                        string destination = Path.Combine(explorerPath, fileName);
+                        string destination = Path.Combine(targetExplorerPath, fileName);
 
                         while (!copied && retryCount < 3)
                         {
                             try
                             {
-                                if (forceRestore && Properties.Settings.Default.ExplorerCloseFrequency == "On Every File")
+                                if (forceRestore &&
+                                    Properties.Settings.Default.ExplorerCloseFrequency == "On Every File" &&
+                                    IsExplorerRunningInSession(Process.GetCurrentProcess().SessionId))
                                 {
                                     await CloseExplorerAsync();
                                 }
@@ -2613,7 +2682,7 @@ namespace WinThumbsPreloader
                             // set causes Windows thumbcache.dll to immediately reset all 14 cache files to 24 bytes.
                             if (!allowPartial || isThumbCacheFile)
                             {
-                                RollbackRestore(explorerPath, rollbackPath, restoredFileNames);
+                                RollbackRestore(targetExplorerPath, rollbackPath, restoredFileNames);
 
                                 if (forceRestore)
                                 {
@@ -2622,7 +2691,7 @@ namespace WinThumbsPreloader
                                 }
 
                                 DeleteDirectory(rollbackPath);
-                                return Success.Failure;
+                                return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, $"Failed to restore {fileName}.");
                             }
                         }
 
@@ -2660,13 +2729,18 @@ namespace WinThumbsPreloader
                     }
 
                     WriteLine($"Restore complete. Status: {result}", LoggingFrequency.GUILogging);
-                    return result;
+                    return result switch
+                    {
+                        Success.Success => CacheOperationResult.Complete("Thumbnail cache restore complete."),
+                        Success.PartialSuccess => CacheOperationResult.Partial(CacheOperationFailureReason.Unknown, "Thumbnail cache restore partially complete."),
+                        _ => CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Thumbnail cache restore failed.")
+                    };
                 }
                 catch (Exception ex)
                 {
                     WriteLine("Restore exception: " + ex.Message, LoggingFrequency.GUILogging);
 
-                    RollbackRestore(explorerPath, rollbackPath, restoredFileNames);
+                    RollbackRestore(targetExplorerPath, rollbackPath, restoredFileNames);
 
                     if (forceRestore)
                     {
@@ -2679,11 +2753,11 @@ namespace WinThumbsPreloader
                     }
 
                     DeleteDirectory(rollbackPath);
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Restore exception: " + ex.Message, ex);
                 }
                 finally
                 {
-                    CacheBackupLock.Release();
+                    maintenanceLock.Dispose();
                 }
             });
         }
@@ -2801,9 +2875,10 @@ namespace WinThumbsPreloader
             {
                 dstStream.Position = 0;
                 srcStream.CopyTo(dstStream, 1048576);
-                if (dstStream.Length != srcStream.Length)
+                long bytesCopied = dstStream.Position;
+                if (dstStream.Length != bytesCopied)
                 {
-                    dstStream.SetLength(srcStream.Length);
+                    dstStream.SetLength(bytesCopied);
                 }
                 dstStream.Flush();
             }
@@ -3027,6 +3102,7 @@ namespace WinThumbsPreloader
 
         private static bool TryLaunchExplorerUnelevatedViaTaskScheduler(string explorerExe, int currentSessionId)
         {
+            string tempTaskName = $"{TempRestartExplorerTaskName}_{Guid.NewGuid():N}";
             try
             {
                 using var ts = new Microsoft.Win32.TaskScheduler.TaskService();
@@ -3042,7 +3118,7 @@ namespace WinThumbsPreloader
                     td.Settings.ExecutionTimeLimit = TimeSpan.FromMinutes(1);
                     td.Actions.Add(new Microsoft.Win32.TaskScheduler.ExecAction(explorerExe, null, null));
 
-                    var registered = ts.RootFolder.RegisterTaskDefinition(TempRestartExplorerTaskName, td);
+                    var registered = ts.RootFolder.RegisterTaskDefinition(tempTaskName, td);
                     registered.Run();
 
                     for (int i = 0; i < 20; i++)
@@ -3056,7 +3132,7 @@ namespace WinThumbsPreloader
                 }
                 finally
                 {
-                    try { ts.RootFolder.DeleteTask(TempRestartExplorerTaskName, exceptionOnNotExists: false); } catch { }
+                    try { ts.RootFolder.DeleteTask(tempTaskName, exceptionOnNotExists: false); } catch { }
                 }
             }
             catch (Exception ex)
@@ -3278,19 +3354,38 @@ namespace WinThumbsPreloader
 
         public static async Task<Success> ClearBackupCacheAsync()
         {
+            return (await ClearBackupCacheDetailedAsync().ConfigureAwait(false)).Status;
+        }
+
+        internal static async Task<CacheOperationResult> ClearBackupCacheDetailedAsync()
+        {
             return await Task.Run(() =>
             {
+                Services.CacheMaintenanceLock.Lease maintenanceLock = null;
                 try
                 {
                     if (!TryGetBackupPath(out string currentBackupPath))
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.BackupPathNotConfigured, "No backup folder selected.");
+
+                    Services.CacheMaintenanceLock.AcquireStatus lockStatus = Services.CacheMaintenanceLock.TryAcquire(
+                        currentBackupPath,
+                        out maintenanceLock,
+                        out Exception lockEx,
+                        out string lockErr);
+                    if (lockStatus != Services.CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
+                    {
+                        return MapMaintenanceLockFailure(lockStatus, lockEx, lockErr, "clear backup");
+                    }
 
                     if (!Directory.Exists(currentBackupPath) ||
                         PathSecurity.HasReparsePointOrJunctionInPath(currentBackupPath, rejectAnyLeafOrParentReparsePoint: false) ||
                         PathSecurity.IsReparsePoint(currentBackupPath))
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.InvalidBackupPath, "Backup folder is missing or unsafe.");
 
-                    var files = Directory.GetFiles(currentBackupPath, "*.db");
+                    var files = Directory
+                        .EnumerateFiles(currentBackupPath, "thumbcache_*.db", SearchOption.TopDirectoryOnly)
+                        .Where(static f => IsThumbCacheDbFileName(Path.GetFileName(f)))
+                        .ToArray();
                     int failed = 0;
 
                     foreach (var file in files)
@@ -3313,28 +3408,32 @@ namespace WinThumbsPreloader
                     }
 
                     if (files.Length == 0)
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.NoSourceFiles, "No backup files found to clear.");
 
                     if (failed == 0)
                     {
                         DeleteLastBackupDateTimeForFolder(currentBackupPath);
                         NotifyBackupInfoChanged();
-                        return Success.Success;
+                        return CacheOperationResult.Complete("Backup cleared.");
                     }
 
                     if (failed < files.Length)
                     {
                         DeleteLastBackupDateTimeForFolder(currentBackupPath);
                         NotifyBackupInfoChanged();
-                        return Success.PartialSuccess;
+                        return CacheOperationResult.Partial(CacheOperationFailureReason.Unknown, "Backup partially cleared.");
                     }
 
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Failed to clear backup.");
                 }
                 catch (Exception ex)
                 {
                     WriteLine("ClearBackupCacheAsync exception: " + ex.Message, LoggingFrequency.GUILogging);
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Clear backup exception: " + ex.Message, ex);
+                }
+                finally
+                {
+                    maintenanceLock?.Dispose();
                 }
             });
         }
@@ -3462,28 +3561,33 @@ namespace WinThumbsPreloader
 
         public static async Task<Success> ClearExplorerCacheAsync()
         {
-            if (Services.OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
-                return Success.Failure;
+            return (await ClearExplorerCacheDetailedAsync().ConfigureAwait(false)).Status;
+        }
 
+        internal static async Task<CacheOperationResult> ClearExplorerCacheDetailedAsync()
+        {
             return await Task.Run(() =>
             {
-                FileStream maintenanceLock = null;
+                Services.CacheMaintenanceLock.Lease maintenanceLock = null;
                 try
                 {
-                    if (!Services.OrphanMaintenanceLock.TryAcquire(
-                            Services.OrphanMaintenanceLock.GetDefaultWorkDirectory(),
-                            out maintenanceLock,
-                            out _))
+                    Services.CacheMaintenanceLock.AcquireStatus lockStatus = Services.CacheMaintenanceLock.TryAcquire(
+                        TryGetExistingBackupPathForLock(),
+                        out maintenanceLock,
+                        out Exception lockEx,
+                        out string lockErr);
+                    if (lockStatus != Services.CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
                     {
-                        return Success.Failure;
+                        return MapMaintenanceLockFailure(lockStatus, lockEx, lockErr, "clear cache");
                     }
 
-                    if (!Directory.Exists(explorerPath) ||
-                        PathSecurity.HasReparsePointOrJunctionInPath(explorerPath, rejectAnyLeafOrParentReparsePoint: false) ||
-                        PathSecurity.IsReparsePoint(explorerPath))
-                        return Success.Failure;
+                    string targetExplorerPath = EffectiveExplorerPath;
+                    if (!Directory.Exists(targetExplorerPath) ||
+                        PathSecurity.HasReparsePointOrJunctionInPath(targetExplorerPath, rejectAnyLeafOrParentReparsePoint: false) ||
+                        PathSecurity.IsReparsePoint(targetExplorerPath))
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Explorer cache folder is missing or unsafe.");
 
-                    var files = Directory.GetFiles(explorerPath, "thumbcache_*.db");
+                    var files = Directory.GetFiles(targetExplorerPath, "thumbcache_*.db");
                     int failed = 0;
 
                     foreach (var file in files)
@@ -3506,20 +3610,24 @@ namespace WinThumbsPreloader
                     }
 
                     if (files.Length == 0)
-                        return Success.Failure;
+                        return CacheOperationResult.Fail(CacheOperationFailureReason.NoSourceFiles, "No Explorer cache files found to clear.");
 
-                    if (failed == 0) return Success.Success;
-                    if (failed < files.Length) return Success.PartialSuccess;
-                    return Success.Failure;
+                    if (failed == 0)
+                        return CacheOperationResult.Complete("Explorer cache cleared.");
+
+                    if (failed < files.Length)
+                        return CacheOperationResult.Partial(CacheOperationFailureReason.Unknown, "Explorer cache partially cleared.");
+
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Failed to clear explorer cache.");
                 }
                 catch (Exception ex)
                 {
                     WriteLine("ClearExplorerCacheAsync exception: " + ex.Message, LoggingFrequency.GUILogging);
-                    return Success.Failure;
+                    return CacheOperationResult.Fail(CacheOperationFailureReason.Unknown, "Clear Explorer cache exception: " + ex.Message, ex);
                 }
                 finally
                 {
-                    try { maintenanceLock?.Dispose(); } catch { }
+                    maintenanceLock?.Dispose();
                 }
             });
         }

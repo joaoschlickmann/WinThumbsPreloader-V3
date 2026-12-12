@@ -445,6 +445,67 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        public void SanitizeThumbCacheDirectory_WhenBlock2IsCorrupt_PreservesValidSlot0Pointer()
+        {
+            string dir = Path.Combine(_tempDir, "corrupt_midstream");
+            Directory.CreateDirectory(dir);
+
+            const ulong hValid = 0x1111222233334444UL;
+            byte[] stream = new byte[24 + 0x38 * 2];
+            WriteCmmmStreamHeader(stream, 4u, 24u, 24u);
+            WriteCmmmBlock(stream.AsSpan(24, 0x38), 0x38u, hValid, 16u, 0x22);
+            // Block #2 at offset 24 + 0x38 has corrupt magic/CRC
+            stream[24 + 0x38] = (byte)'B';
+            stream[24 + 0x38 + 1] = (byte)'A';
+            stream[24 + 0x38 + 2] = (byte)'D';
+            stream[24 + 0x38 + 3] = (byte)'!';
+            File.WriteAllBytes(Path.Combine(dir, "thumbcache_256.db"), stream);
+
+            byte[] idx = BuildIdx(2u, (0, hValid, 4, 24u));
+            File.WriteAllBytes(Path.Combine(dir, "thumbcache_idx.db"), idx);
+
+            _ = ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(dir);
+
+            byte[] updatedIdx = File.ReadAllBytes(Path.Combine(dir, "thumbcache_idx.db"));
+            uint survivingOff = BinaryPrimitives.ReadUInt32LittleEndian(updatedIdx.AsSpan(144 + 16 + 4 * 4, 4));
+            Assert.Equal(24u, survivingOff);
+        }
+
+        [Fact]
+        public void LogicalEvictInStaging_WhenSanitizerModifiesOtherStream_IncludesItInModifiedFileNames()
+        {
+            string srcDir = Path.Combine(_tempDir, "src_log_sanitize");
+            string stgDir = Path.Combine(_tempDir, "stg_log_sanitize");
+            Directory.CreateDirectory(srcDir);
+
+            const ulong hKeep = 0x1010101010101010UL;
+            const ulong hDrop = 0x2020202020202020UL;
+            const ulong hUnref = 0x3030303030303030UL;
+
+            // Stream 4 (256) has hKeep and hDrop
+            byte[] s256 = new byte[24 + 0x38 * 2];
+            WriteCmmmStreamHeader(s256, 4u, 24u, (uint)s256.Length);
+            WriteCmmmBlock(s256.AsSpan(24, 0x38), 0x38u, hKeep, 16u, 0x11);
+            WriteCmmmBlock(s256.AsSpan(24 + 0x38, 0x38), 0x38u, hDrop, 16u, 0x22);
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_256.db"), s256);
+
+            // Stream 3 (96) has an unreferenced active block that SanitizeThumbCacheDirectory will repair
+            byte[] s96 = new byte[24 + 0x38];
+            WriteCmmmStreamHeader(s96, 3u, 24u, 24u);
+            WriteCmmmBlock(s96.AsSpan(24, 0x38), 0x38u, hUnref, 16u, 0x33);
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_96.db"), s96);
+
+            byte[] idx = BuildIdx(4u, (0, hKeep, 4, 24u), (1, hDrop, 4, (uint)(24 + 0x38)));
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_idx.db"), idx);
+
+            ThumbCacheCompactResult res = ThumbCacheBinaryCodec.LogicalEvictInStaging(srcDir, stgDir, new HashSet<ulong> { hDrop });
+            Assert.True(res.Ok, res.FailureReason);
+            Assert.Contains("thumbcache_256.db", res.ModifiedFileNames, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("thumbcache_96.db", res.ModifiedFileNames, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("thumbcache_idx.db", res.ModifiedFileNames, StringComparer.OrdinalIgnoreCase);
+        }
+
+        [Fact]
         public void CompactDirectory_SkipsTornBlockWithBadHeaderCrc64()
         {
             string srcDir = Path.Combine(_tempDir, "src_bad_crc");
@@ -475,6 +536,43 @@ namespace WinThumbsPreloader.Tests
             Assert.NotEqual(uint.MaxValue, goodSlot.StreamOffsets[4]);
             var tornSlot = Assert.Single(after.ActiveEntries, e => e.Hash == hTorn);
             Assert.Equal(uint.MaxValue, tornSlot.StreamOffsets[4]); // Torn block skipped cleanly!
+        }
+
+        [Fact]
+        public void InspectDirectory_StrictBlockWalk_RejectsCorruptMidStreamBlockAndInvalidFirstEntry()
+        {
+            string dirCorrupt = Path.Combine(_tempDir, "strict_corrupt");
+            Directory.CreateDirectory(dirCorrupt);
+
+            const ulong hGood = 0x5151515151515151UL;
+            const ulong hCorrupt = 0x6262626262626262UL;
+
+            byte[] stream = new byte[24 + 96 + 96];
+            WriteCmmmStreamHeader(stream, 4, 24, 24);
+            WriteCmmmBlock(stream.AsSpan(24, 96), 96, hGood, 16, 0x11);
+            WriteCmmmBlock(stream.AsSpan(24 + 96, 96), 96, hCorrupt, 16, 0x22);
+            BinaryPrimitives.WriteUInt64LittleEndian(stream.AsSpan(24 + 96 + 0x30, 8), 0xBAD0C0FFEE000001UL);
+
+            File.WriteAllBytes(Path.Combine(dirCorrupt, "thumbcache_256.db"), stream);
+            File.WriteAllBytes(Path.Combine(dirCorrupt, "thumbcache_idx.db"), BuildIdx(4, (0, hGood, 4, 24)));
+
+            ThumbCacheInventory lenient = ThumbCacheBinaryCodec.InspectDirectory(dirCorrupt, strictBlockWalk: false);
+            Assert.True(lenient.Valid);
+
+            ThumbCacheInventory strict = ThumbCacheBinaryCodec.InspectDirectory(dirCorrupt, strictBlockWalk: true);
+            Assert.False(strict.Valid);
+            Assert.Contains("corrupt CMMM", strict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            string dirBadFirst = Path.Combine(_tempDir, "strict_bad_first");
+            Directory.CreateDirectory(dirBadFirst);
+            byte[] badFirst = new byte[24 + 64];
+            WriteCmmmStreamHeader(badFirst, 4, 12, 24); // Invalid FirstEntry (< 24)
+            File.WriteAllBytes(Path.Combine(dirBadFirst, "thumbcache_256.db"), badFirst);
+            File.WriteAllBytes(Path.Combine(dirBadFirst, "thumbcache_idx.db"), BuildIdx(4, (0, hGood, 4, 24)));
+
+            ThumbCacheInventory strictFirst = ThumbCacheBinaryCodec.InspectDirectory(dirBadFirst, strictBlockWalk: true);
+            Assert.False(strictFirst.Valid);
+            Assert.Contains("FirstEntry", strictFirst.FailureReason, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]

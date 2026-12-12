@@ -255,13 +255,14 @@ namespace WinThumbsPreloader.Services
                         threadCount: scannerThreads,
                         directoryPrunePredicate: dirPath => ShouldPruneDirectory(dirPath, isDriveRoot));
 
-                    using var cancelReg = cancellationToken.Register(() => scanner.cancelled = true);
+                    using var rootCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    using var cancelReg = rootCts.Token.Register(() => scanner.cancelled = true);
 
                     Task scanTask = Task.Run(() =>
                     {
                         try
                         {
-                            scanner.ScanToChannel(scanChannel.Writer, cancellationToken);
+                            scanner.ScanToChannel(scanChannel.Writer, rootCts.Token);
                         }
                         catch (OperationCanceledException)
                         {
@@ -271,7 +272,7 @@ namespace WinThumbsPreloader.Services
                         {
                             scanChannel.Writer.TryComplete();
                         }
-                    }, cancellationToken);
+                    }, CancellationToken.None);
 
                     long rootScanned = 0;
                     long rootCataloged = 0;
@@ -349,7 +350,11 @@ namespace WinThumbsPreloader.Services
                                 Interlocked.Increment(ref rootCataloged);
                                 ReportProgressIfDue();
                             },
-                            () => scanner.cancelled = true,
+                            () =>
+                            {
+                                try { scanner.cancelled = true; } catch { }
+                                try { rootCts.Cancel(); } catch { }
+                            },
                             () =>
                             {
                                 if (Interlocked.Decrement(ref activeWorkers) == 0)
@@ -357,7 +362,7 @@ namespace WinThumbsPreloader.Services
                                     writeChannel.Writer.TryComplete();
                                 }
                             },
-                            cancellationToken);
+                            rootCts.Token);
                     }
 
                     Task writerTask = RunBulkWriterAsync(
@@ -367,21 +372,80 @@ namespace WinThumbsPreloader.Services
                         {
                             try { scanner.cancelled = true; } catch { }
                             writeChannel.Writer.TryComplete();
+                            try { rootCts.Cancel(); } catch { }
                         },
-                        cancellationToken);
+                        rootCts.Token);
 
+                    Exception? stageFailure = null;
                     try
                     {
                         await Task.WhenAll(workerTasks).ConfigureAwait(false);
                         await scanTask.ConfigureAwait(false);
                         await writerTask.ConfigureAwait(false);
                     }
+                    catch (Exception ex)
+                    {
+                        if (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                            stageFailure = ex;
+                    }
                     finally
                     {
+                        try { rootCts.Cancel(); } catch { }
+                        try { scanner.cancelled = true; } catch { }
+                        scanChannel.Writer.TryComplete();
+                        writeChannel.Writer.TryComplete();
+
+                        // Drain scan, all STA workers, and writer before leaving scope or disposing native sqlite3* upsertSession.
+                        try { await Task.WhenAll(workerTasks).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            if (stageFailure is null or OperationCanceledException)
+                                stageFailure = ex;
+                        }
+                        catch { }
+
+                        try { await scanTask.ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            if (stageFailure is null or OperationCanceledException)
+                                stageFailure = ex;
+                        }
+                        catch { }
+
+                        try { await writerTask.ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            if (stageFailure is null or OperationCanceledException)
+                                stageFailure = ex;
+                        }
+                        catch { }
+
+                        foreach (Task wt in workerTasks)
+                        {
+                            if (wt.IsFaulted && wt.Exception?.InnerException != null)
+                            {
+                                if (stageFailure is null or OperationCanceledException)
+                                    stageFailure = wt.Exception.InnerException;
+                                break;
+                            }
+                        }
+
+                        if (writerTask.IsFaulted && writerTask.Exception?.InnerException != null && stageFailure is null or OperationCanceledException)
+                            stageFailure = writerTask.Exception.InnerException;
+
+                        if (scanTask.IsFaulted && scanTask.Exception?.InnerException != null && stageFailure is null or OperationCanceledException)
+                            stageFailure = scanTask.Exception.InnerException;
+
                         totalScanned += Interlocked.Read(ref rootScanned);
                         totalCataloged += Interlocked.Read(ref rootCataloged);
                         totalSkippedUnchanged += Interlocked.Read(ref rootSkippedUnchanged);
                     }
+
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    if (stageFailure != null)
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stageFailure).Throw();
 
                     progress?.Report(new CatalogIndexProgress
                     {
@@ -472,7 +536,8 @@ namespace WinThumbsPreloader.Services
 
                 try
                 {
-                    while (true)
+                    bool stopWorker = false;
+                    while (!stopWorker)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
@@ -566,7 +631,10 @@ namespace WinThumbsPreloader.Services
                             };
 
                             if (!TryEnqueueWrite(writeWriter, new QueuedCatalogWrite(vol, entry), cancellationToken))
+                            {
+                                stopWorker = true;
                                 break;
+                            }
 
                             onCatalogedItem();
                         }

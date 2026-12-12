@@ -349,9 +349,10 @@ namespace WinThumbsPreloader.Services
 
             using NativeSqliteConnection conn = OpenConfiguredConnection();
             using NativeSqliteStatement stmt = conn.Prepare("""
-                SELECT relative_path, last_write_utc_ticks
+                SELECT relative_path, MAX(last_write_utc_ticks)
                 FROM catalog_entries
-                WHERE volume_id = ?1;
+                WHERE volume_id = ?1 AND is_directory = 0
+                GROUP BY relative_path;
                 """);
             stmt.BindText(1, volumeId);
 

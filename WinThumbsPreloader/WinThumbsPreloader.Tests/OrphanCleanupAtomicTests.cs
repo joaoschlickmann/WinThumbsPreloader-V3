@@ -505,5 +505,203 @@ namespace WinThumbsPreloader.Tests
             Assert.Equal(1, closes);
             Assert.Equal(1, restarts);
         }
+
+        [Fact]
+        public async Task ExecuteCleanAsync_LogicalOnly_ReStagesAfterClosingExplorerSoConcurrentLiveAdditionsSurvive()
+        {
+            const ulong hKeep = 0x701UL;
+            const ulong hDrop = 0x702UL;
+            const ulong hNewLive = 0x703UL;
+            WriteCacheFixture(_cacheDir, (hKeep, 256, 0x11), (hDrop, 256, 0x22));
+
+            long t0 = 639000000000000000L;
+            var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{7777}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hKeep, VolumeId = vol.VolumeId, RelativePath = @"l\keep.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hDrop, VolumeId = vol.VolumeId, RelativePath = @"l\drop.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var probe = new StaticFileProbe();
+            probe.Set(@"C:\l\keep.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.Set(@"C:\l\drop.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            int swapCalls = 0;
+            var svc = new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                new FixedLocalTestVolumeProvider(vol),
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: () =>
+                {
+                    // Simulate Explorer writing hNewLive right before releasing locks and exiting
+                    WriteCacheFixture(_cacheDir, (hKeep, 256, 0x11), (hDrop, 256, 0x22), (hNewLive, 256, 0x33));
+                    return Task.CompletedTask;
+                },
+                restartExplorerAsync: () => Task.CompletedTask,
+                syncBackupAsync: _ => Task.FromResult(false),
+                markMaintenanceCompletedAction: static () => { },
+                swapFileHookForTesting: (staging, target, files) =>
+                {
+                    swapCalls++;
+                    if (swapCalls == 1)
+                        throw new IOException("Simulated Explorer live lock forcing fallback close + re-stage.");
+
+                    foreach (string name in files)
+                    {
+                        File.Copy(Path.Combine(staging, name), Path.Combine(target, name), overwrite: true);
+                    }
+                });
+
+            OrphanCleanResult res = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.LogicalOnly,
+                SyncBackupAfterClean = false
+            });
+
+            Assert.True(res.Ok, res.FailureReason);
+            Assert.Equal(2, swapCalls);
+
+            ThumbCacheInventory inv = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            Assert.True(inv.Valid);
+            ulong[] hashes = inv.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.Contains(hKeep, hashes);
+            Assert.Contains(hNewLive, hashes);
+            Assert.DoesNotContain(hDrop, hashes);
+        }
+
+        [Fact]
+        public async Task ExecuteCleanAsync_LogicalOnly_WhenCacheMutatesDuringLiveStaging_ClosesExplorerAndReStagesBeforeSwap()
+        {
+            const ulong hKeep = 0x711UL;
+            const ulong hDrop = 0x712UL;
+            const ulong hMutatedLive = 0x713UL;
+            WriteCacheFixture(_cacheDir, (hKeep, 256, 0x11), (hDrop, 256, 0x22));
+
+            long t0 = 639000000000000000L;
+            var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{7778}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hKeep, VolumeId = vol.VolumeId, RelativePath = @"m\keep.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hDrop, VolumeId = vol.VolumeId, RelativePath = @"m\drop.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var probe = new StaticFileProbe();
+            probe.Set(@"C:\m\keep.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.Set(@"C:\m\drop.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            int closes = 0;
+            int swapCalls = 0;
+            var progress = new SyncMutationProgress((_, phase) =>
+            {
+                // Mutate target cache right as live staging runs, before pre-swap fingerprint check executes
+                if (phase.Contains("Creating rollback snapshot", StringComparison.OrdinalIgnoreCase) && closes == 0)
+                {
+                    WriteCacheFixture(_cacheDir, (hKeep, 256, 0x11), (hDrop, 256, 0x22), (hMutatedLive, 256, 0x44));
+                }
+            });
+
+            var svc = new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                new FixedLocalTestVolumeProvider(vol),
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: () => { closes++; return Task.CompletedTask; },
+                restartExplorerAsync: () => Task.CompletedTask,
+                syncBackupAsync: _ => Task.FromResult(false),
+                markMaintenanceCompletedAction: static () => { },
+                swapFileHookForTesting: (staging, target, files) =>
+                {
+                    swapCalls++;
+                    foreach (string name in files)
+                    {
+                        File.Copy(Path.Combine(staging, name), Path.Combine(target, name), overwrite: true);
+                    }
+                });
+
+            OrphanCleanResult res = await svc.ExecuteCleanAsync(
+                new OrphanCleanOptions { Mode = OrphanCleanupMode.LogicalOnly, SyncBackupAfterClean = false },
+                progress);
+
+            Assert.True(res.Ok, res.FailureReason);
+            Assert.Equal(1, closes);
+            Assert.Equal(1, swapCalls); // Detected drift BEFORE first swap and re-staged cleanly!
+
+            ThumbCacheInventory inv = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            Assert.True(inv.Valid);
+            ulong[] hashes = inv.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.Contains(hKeep, hashes);
+            Assert.Contains(hMutatedLive, hashes);
+            Assert.DoesNotContain(hDrop, hashes);
+        }
+
+        private sealed class SyncMutationProgress : IProgress<(int Percent, string Phase)>
+        {
+            private readonly Action<int, string> _callback;
+            public SyncMutationProgress(Action<int, string> callback) => _callback = callback;
+            public void Report((int Percent, string Phase) value) => _callback(value.Percent, value.Phase);
+        }
+
+        [Fact]
+        public async Task StartCleanJob_WhenCanceled_ReportsCanceledPhase()
+        {
+            const ulong hKeep = 0x801UL;
+            const ulong hDrop = 0x802UL;
+            WriteCacheFixture(_cacheDir, (hKeep, 256, 0x11), (hDrop, 256, 0x22));
+
+            long t0 = 639000000000000000L;
+            var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{8888}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hKeep, VolumeId = vol.VolumeId, RelativePath = @"c\keep.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hDrop, VolumeId = vol.VolumeId, RelativePath = @"c\drop.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var probe = new StaticFileProbe();
+            probe.Set(@"C:\c\keep.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.Set(@"C:\c\drop.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            var closingGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var closedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var terminalTcs = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var svc = new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                new FixedLocalTestVolumeProvider(vol),
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: async () =>
+                {
+                    closedSignal.TrySetResult();
+                    await closingGate.Task;
+                },
+                restartExplorerAsync: () => Task.CompletedTask,
+                syncBackupAsync: _ => Task.FromResult(false),
+                markMaintenanceCompletedAction: static () => { });
+
+            svc.StatusChanged += s =>
+            {
+                if (s.State == "canceled" || s.State == "completed" || s.State == "failed")
+                    terminalTcs.TrySetResult(s);
+            };
+
+            Assert.True(svc.StartCleanJob(new OrphanCleanOptions { Mode = OrphanCleanupMode.Compact, SyncBackupAfterClean = false }));
+            await closedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            svc.CancelActiveJob();
+            closingGate.TrySetResult();
+
+            OrphanJobStatus finalStatus = await terminalTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("canceled", finalStatus.State);
+            Assert.Equal("Canceled", finalStatus.Phase);
+        }
     }
 }

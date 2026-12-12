@@ -472,6 +472,13 @@ namespace WinThumbsPreloader
             if (OrphanThumbnailService.IsMaintenanceActiveAnywhere() || CacheBackupLock.IsHeldByThisProcess)
                 return (false, false, false, false);
 
+            if (!CacheForm.TryGetBackupPath(out string configuredBackupCheck) ||
+                !System.IO.Directory.Exists(configuredBackupCheck) ||
+                (CacheForm.BackupCacheSizeNullable() ?? 0) <= 0)
+            {
+                return (false, false, false, false);
+            }
+
             bool currentResetRecognized;
             lock (CacheService.SettingsSync)
             {

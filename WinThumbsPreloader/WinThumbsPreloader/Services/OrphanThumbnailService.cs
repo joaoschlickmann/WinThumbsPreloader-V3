@@ -278,12 +278,47 @@ namespace WinThumbsPreloader.Services
         private const uint ErrorSharingViolation = 0x80070020;
         private const uint ErrorLockViolation = 0x80070021;
 
+        private static int _activeLeaseCount;
+        internal static string? WorkDirectoryOverride { get; set; }
+        public static bool IsHeldByThisProcess => Volatile.Read(ref _activeLeaseCount) > 0;
+
         public static string GetDefaultWorkDirectory()
         {
+            if (!string.IsNullOrWhiteSpace(WorkDirectoryOverride))
+                return WorkDirectoryOverride;
+
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(localAppData))
                 localAppData = Path.GetTempPath();
             return Path.Combine(localAppData, "WinThumbsPreloader", "Work");
+        }
+
+        public static bool TryAcquireLease(string workDirectory, out IDisposable? lease, out string? errorMessage)
+        {
+            lease = null;
+            if (!TryAcquire(workDirectory, out FileStream? handle, out errorMessage) || handle == null)
+                return false;
+
+            Interlocked.Increment(ref _activeLeaseCount);
+            lease = new MaintenanceLease(handle);
+            return true;
+        }
+
+        private sealed class MaintenanceLease : IDisposable
+        {
+            private FileStream? _handle;
+
+            public MaintenanceLease(FileStream handle) => _handle = handle;
+
+            public void Dispose()
+            {
+                FileStream? h = Interlocked.Exchange(ref _handle, null);
+                if (h == null)
+                    return;
+
+                try { h.Dispose(); }
+                finally { Interlocked.Decrement(ref _activeLeaseCount); }
+            }
         }
 
         public static bool TryAcquire(string workDirectory, out FileStream? handle, out string? errorMessage)
@@ -507,7 +542,9 @@ namespace WinThumbsPreloader.Services
         private static int _maintenanceCounter;
         public static bool IsMaintenanceInProgress => Volatile.Read(ref _maintenanceCounter) > 0;
         public static bool IsMaintenanceActiveAnywhere(string? workDirectory = null) =>
-            IsMaintenanceInProgress || OrphanMaintenanceLock.IsLockHeldByAnotherProcess(workDirectory);
+            IsMaintenanceInProgress ||
+            OrphanMaintenanceLock.IsHeldByThisProcess ||
+            OrphanMaintenanceLock.IsLockHeldByAnotherProcess(workDirectory);
 
         private readonly string _explorerCacheDirectory;
         private readonly ThumbnailCatalogStore _store;
@@ -756,7 +793,7 @@ namespace WinThumbsPreloader.Services
                         State = cleanResult.Canceled ? "canceled" : (cleanResult.Ok ? "completed" : "failed"),
                         JobKind = "clean",
                         Percent = cleanResult.Ok ? 100 : 0,
-                        Phase = cleanResult.Ok ? "Cleanup complete" : "Cleanup failed",
+                        Phase = cleanResult.Canceled ? "Canceled" : (cleanResult.Ok ? "Cleanup complete" : "Cleanup failed"),
                         Message = cleanResult.Ok ? cleanResult.Message : (cleanResult.FailureReason ?? cleanResult.Message),
                         CatalogStats = SafeReadCatalogStats(),
                         LastAnalysis = updatedReport ?? s.LastAnalysis,
@@ -1279,8 +1316,7 @@ namespace WinThumbsPreloader.Services
             }
 
             Interlocked.Increment(ref _maintenanceCounter);
-            FileStream? maintenanceLock = null;
-            bool backupLockAcquired = false;
+            CacheMaintenanceLock.Lease? maintenanceLock = null;
             string? resolvedBackupFolder = TryResolveBackupFolderPath();
             bool explorerClosed = false;
             bool explorerRestarted = false;
@@ -1289,31 +1325,22 @@ namespace WinThumbsPreloader.Services
 
             try
             {
-                if (!OrphanMaintenanceLock.TryAcquire(_stagingParentDirectory, out maintenanceLock, out string? maintLockErr))
+                CacheMaintenanceLock.AcquireStatus lockStatus = CacheMaintenanceLock.TryAcquire(
+                    resolvedBackupFolder,
+                    out maintenanceLock,
+                    out _,
+                    out string? lockErr,
+                    _stagingParentDirectory);
+
+                if (lockStatus != CacheMaintenanceLock.AcquireStatus.Acquired || maintenanceLock == null)
                 {
                     return new OrphanCleanResult
                     {
                         Ok = false,
                         Mode = options.Mode,
                         IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
-                        FailureReason = maintLockErr ?? "Another orphan maintenance operation is already in progress."
+                        FailureReason = lockErr ?? "Another backup, restore, or orphan maintenance operation is already in progress."
                     };
-                }
-
-                if (!string.IsNullOrWhiteSpace(resolvedBackupFolder))
-                {
-                    var lockRes = CacheBackupLock.TryAcquire(resolvedBackupFolder, out Exception lockEx);
-                    if (lockRes != CacheBackupLock.AcquireResult.Acquired)
-                    {
-                        return new OrphanCleanResult
-                        {
-                            Ok = false,
-                            Mode = options.Mode,
-                            IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
-                            FailureReason = lockEx?.Message ?? "Another backup, restore, or maintenance operation is already in progress."
-                        };
-                    }
-                    backupLockAcquired = true;
                 }
 
                 progress?.Report((10, "Running safety analysis before cleanup..."));
@@ -1433,61 +1460,66 @@ namespace WinThumbsPreloader.Services
                 var codecProgress = new InlineProgress<int>(pct =>
                     progress?.Report((25 + (pct * 30) / 100, "Writing cleaned cache files...")));
 
-                ThumbCacheCompactResult stageRes = options.Mode == OrphanCleanupMode.Compact
-                    ? ThumbCacheBinaryCodec.CompactDirectory(_explorerCacheDirectory, stagingDir, hashesToRemove, codecProgress, cancellationToken)
-                    : ThumbCacheBinaryCodec.LogicalEvictInStaging(_explorerCacheDirectory, stagingDir, hashesToRemove, codecProgress, cancellationToken);
+                Dictionary<string, (long Length, DateTime LastWriteUtc)>? preStageFingerprints =
+                    options.Mode == OrphanCleanupMode.LogicalOnly && !explorerClosed
+                        ? CaptureThumbCacheFingerprints(_explorerCacheDirectory)
+                        : null;
 
-                if (!stageRes.Ok)
+                if (!TryStageValidateAndSnapshot(
+                        options,
+                        analysis.TotalCacheBytes,
+                        explorerClosed,
+                        hashesToRemove,
+                        stagingDir,
+                        rollbackDir,
+                        codecProgress,
+                        progress,
+                        cancellationToken,
+                        out ThumbCacheCompactResult stageRes,
+                        out List<string> stagedFileNames,
+                        out List<string> rollbackFileNames,
+                        out OrphanCleanResult? stageFailureResult))
                 {
-                    return new OrphanCleanResult
-                    {
-                        Ok = false,
-                        ExplorerWasRestarted = explorerClosed,
-                        Mode = options.Mode,
-                        IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
-                        BeforeBytes = analysis.TotalCacheBytes,
-                        FailureReason = stageRes.FailureReason
-                    };
+                    return stageFailureResult!;
                 }
-
-                ThumbCacheInventory stagedValidation = ThumbCacheBinaryCodec.InspectDirectory(stagingDir, cancellationToken);
-                if (!stagedValidation.Valid)
-                {
-                    return new OrphanCleanResult
-                    {
-                        Ok = false,
-                        ExplorerWasRestarted = explorerClosed,
-                        Mode = options.Mode,
-                        IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
-                        BeforeBytes = analysis.TotalCacheBytes,
-                        FailureReason = "Staged output failed structural validation: " + stagedValidation.FailureReason
-                    };
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-
-                // Prepare rollback snapshot of original Explorer thumbcache_*.db files (streams first, thumbcache_idx.db LAST)
-                progress?.Report((60, "Creating rollback snapshot..."));
-                List<string> stagedFileNames = stageRes.ModifiedFileNames.Count > 0
-                    ? OrderThumbCacheFileNamesIdxLast(stageRes.ModifiedFileNames.Where(n => File.Exists(Path.Combine(stagingDir, n))))
-                    : OrderThumbCacheFileNamesIdxLast(Directory.GetFiles(stagingDir, "thumbcache_*.db").Select(Path.GetFileName)!);
-
-                List<string> rollbackFileNames = OrderThumbCacheFileNamesIdxLast(SnapshotExistingThumbCacheFiles(_explorerCacheDirectory, rollbackDir));
 
                 // Re-verify online orphan volumes immediately prior to committing swap
-                foreach (VolumeDescriptor vol in orphanContributingVols)
+                if (!VerifyOrphanContributingVolumesMounted(orphanContributingVols, options, explorerClosed, analysis.TotalCacheBytes, "right before swap", out OrphanCleanResult? volumeDisconnectResult))
                 {
-                    if (!_volumeProvider.IsVolumeStillMountedAndMatching(vol))
+                    return volumeDisconnectResult!;
+                }
+
+                if (preStageFingerprints != null &&
+                    !ThumbCacheFingerprintsMatch(preStageFingerprints, CaptureThumbCacheFingerprints(_explorerCacheDirectory)))
+                {
+                    // Live thumbcache_*.db mutated during live staging: close Explorer cleanly and re-stage so we never swap stale files.
+                    progress?.Report((74, "Cache changed during live eviction; closing Explorer to re-stage..."));
+                    explorerClosed = true;
+                    await _closeExplorerAsync().ConfigureAwait(false);
+                    RecreateCleanWorkDirectory(stagingDir);
+                    RecreateCleanWorkDirectory(rollbackDir);
+
+                    if (!TryStageValidateAndSnapshot(
+                            options,
+                            analysis.TotalCacheBytes,
+                            explorerClosed,
+                            hashesToRemove,
+                            stagingDir,
+                            rollbackDir,
+                            codecProgress,
+                            progress,
+                            cancellationToken,
+                            out stageRes,
+                            out stagedFileNames,
+                            out rollbackFileNames,
+                            out stageFailureResult))
                     {
-                        return new OrphanCleanResult
-                        {
-                            Ok = false,
-                            ExplorerWasRestarted = explorerClosed,
-                            Mode = options.Mode,
-                            IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
-                            BeforeBytes = analysis.TotalCacheBytes,
-                            FailureReason = $"Volume '{vol.Label ?? vol.DriveLetter ?? vol.VolumeId}' disconnected right before swap; aborted fail-closed."
-                        };
+                        return stageFailureResult!;
+                    }
+
+                    if (!VerifyOrphanContributingVolumesMounted(orphanContributingVols, options, explorerClosed, analysis.TotalCacheBytes, "after live mutation re-stage", out volumeDisconnectResult))
+                    {
+                        return volumeDisconnectResult!;
                     }
                 }
 
@@ -1504,37 +1536,66 @@ namespace WinThumbsPreloader.Services
                 bool rolledBack = false;
                 string? swapError = null;
 
-                try
+                if (!TrySwapStagedFiles(stagingDir, _explorerCacheDirectory, stagedFileNames, out List<string> partiallyWrittenFiles, out Exception? swapEx))
                 {
-                    SwapStagedFilesIntoTarget(stagingDir, _explorerCacheDirectory, stagedFileNames);
-                    swapSucceeded = true;
-                }
-                catch (Exception ex) when (
-                    (ex is IOException || ex is UnauthorizedAccessException) &&
-                    options.Mode == OrphanCleanupMode.LogicalOnly &&
-                    !explorerClosed)
-                {
-                    // Live LogicalOnly hit active handle/mapped-file lock: stop Explorer cleanly first, restore/retry safely.
-                    progress?.Report((75, "Releasing Explorer locks for logical eviction..."));
-                    explorerClosed = true;
-                    await _closeExplorerAsync().ConfigureAwait(false);
-                    RestoreRollbackFiles(rollbackDir, _explorerCacheDirectory, rollbackFileNames);
+                    if ((swapEx is IOException || swapEx is UnauthorizedAccessException) &&
+                        options.Mode == OrphanCleanupMode.LogicalOnly &&
+                        !explorerClosed)
+                    {
+                        // Live LogicalOnly hit active handle/mapped-file lock: stop Explorer cleanly first, restore only
+                        // partially overwritten target files (preserving any concurrent writes flushed before exit), then re-stage.
+                        progress?.Report((75, "Releasing Explorer locks and re-staging logical eviction..."));
+                        explorerClosed = true;
+                        await _closeExplorerAsync().ConfigureAwait(false);
+                        if (partiallyWrittenFiles.Count > 0)
+                        {
+                            RestoreRollbackFiles(rollbackDir, _explorerCacheDirectory, partiallyWrittenFiles);
+                        }
+                        RecreateCleanWorkDirectory(stagingDir);
+                        RecreateCleanWorkDirectory(rollbackDir);
 
-                    try
-                    {
-                        SwapStagedFilesIntoTarget(stagingDir, _explorerCacheDirectory, stagedFileNames);
-                        swapSucceeded = true;
+                        if (!TryStageValidateAndSnapshot(
+                                options,
+                                analysis.TotalCacheBytes,
+                                explorerClosed,
+                                hashesToRemove,
+                                stagingDir,
+                                rollbackDir,
+                                codecProgress,
+                                progress,
+                                cancellationToken,
+                                out stageRes,
+                                out stagedFileNames,
+                                out rollbackFileNames,
+                                out stageFailureResult))
+                        {
+                            return stageFailureResult!;
+                        }
+
+                        if (!VerifyOrphanContributingVolumesMounted(orphanContributingVols, options, explorerClosed, analysis.TotalCacheBytes, "after Explorer close re-stage", out volumeDisconnectResult))
+                        {
+                            return volumeDisconnectResult!;
+                        }
+
+                        if (TrySwapStagedFiles(stagingDir, _explorerCacheDirectory, stagedFileNames, out _, out Exception? retryEx))
+                        {
+                            swapSucceeded = true;
+                        }
+                        else
+                        {
+                            swapError = retryEx?.Message;
+                            rolledBack = RestoreRollbackFiles(rollbackDir, _explorerCacheDirectory, rollbackFileNames);
+                        }
                     }
-                    catch (Exception retryEx)
+                    else
                     {
-                        swapError = retryEx.Message;
+                        swapError = swapEx?.Message;
                         rolledBack = RestoreRollbackFiles(rollbackDir, _explorerCacheDirectory, rollbackFileNames);
                     }
                 }
-                catch (Exception ex)
+                else
                 {
-                    swapError = ex.Message;
-                    rolledBack = RestoreRollbackFiles(rollbackDir, _explorerCacheDirectory, rollbackFileNames);
+                    swapSucceeded = true;
                 }
 
                 if (explorerClosed && !explorerRestarted)
@@ -1602,10 +1663,10 @@ namespace WinThumbsPreloader.Services
                     }
                 }
 
-                if (backupLockAcquired)
+                if (maintenanceLock != null)
                 {
-                    CacheBackupLock.Release();
-                    backupLockAcquired = false;
+                    maintenanceLock.Dispose();
+                    maintenanceLock = null;
                 }
 
                 long afterBytes = CacheForm.SumDbFilesSize(_explorerCacheDirectory, out _);
@@ -1651,11 +1712,6 @@ namespace WinThumbsPreloader.Services
                     try { await _restartExplorerAsync().ConfigureAwait(false); } catch { }
                 }
 
-                if (backupLockAcquired)
-                {
-                    try { CacheBackupLock.Release(); } catch { }
-                }
-
                 if (maintenanceLock != null)
                 {
                     try { maintenanceLock.Dispose(); } catch { }
@@ -1667,20 +1723,208 @@ namespace WinThumbsPreloader.Services
             }
         }
 
-        private void SwapStagedFilesIntoTarget(string stagingDir, string targetDir, IReadOnlyList<string> fileNames)
+        private bool TryStageValidateAndSnapshot(
+            OrphanCleanOptions options,
+            long beforeBytes,
+            bool explorerClosed,
+            IReadOnlySet<ulong> hashesToRemove,
+            string stagingDir,
+            string rollbackDir,
+            IProgress<int> codecProgress,
+            IProgress<(int Percent, string Phase)>? progress,
+            CancellationToken cancellationToken,
+            out ThumbCacheCompactResult stageRes,
+            out List<string> stagedFileNames,
+            out List<string> rollbackFileNames,
+            out OrphanCleanResult? failureResult)
         {
-            if (_swapFileHookForTesting != null)
+            stageRes = options.Mode == OrphanCleanupMode.Compact
+                ? ThumbCacheBinaryCodec.CompactDirectory(_explorerCacheDirectory, stagingDir, hashesToRemove, codecProgress, cancellationToken)
+                : ThumbCacheBinaryCodec.LogicalEvictInStaging(_explorerCacheDirectory, stagingDir, hashesToRemove, codecProgress, cancellationToken);
+
+            if (!stageRes.Ok)
             {
-                _swapFileHookForTesting(stagingDir, targetDir, fileNames);
-                return;
+                stagedFileNames = new List<string>();
+                rollbackFileNames = new List<string>();
+                failureResult = new OrphanCleanResult
+                {
+                    Ok = false,
+                    ExplorerWasRestarted = explorerClosed,
+                    Mode = options.Mode,
+                    IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
+                    BeforeBytes = beforeBytes,
+                    FailureReason = stageRes.FailureReason
+                };
+                return false;
             }
 
-            foreach (string fileName in fileNames)
+            ThumbCacheInventory stagedValidation = ThumbCacheBinaryCodec.InspectDirectory(
+                stagingDir,
+                strictBlockWalk: true,
+                cancellationToken);
+            if (!stagedValidation.Valid)
             {
-                string src = Path.Combine(stagingDir, fileName);
-                string dst = Path.Combine(targetDir, fileName);
-                PathSecurity.EnsureSafeFileForWrite(dst);
-                CacheForm.CopyFileToDestinationSharedReadWrite(src, dst);
+                stagedFileNames = new List<string>();
+                rollbackFileNames = new List<string>();
+                failureResult = new OrphanCleanResult
+                {
+                    Ok = false,
+                    ExplorerWasRestarted = explorerClosed,
+                    Mode = options.Mode,
+                    IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
+                    BeforeBytes = beforeBytes,
+                    FailureReason = "Staged output failed structural validation: " + stagedValidation.FailureReason
+                };
+                return false;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            progress?.Report((60, "Creating rollback snapshot..."));
+            stagedFileNames = stageRes.ModifiedFileNames.Count > 0
+                ? OrderThumbCacheFileNamesIdxLast(stageRes.ModifiedFileNames.Where(n => File.Exists(Path.Combine(stagingDir, n))))
+                : OrderThumbCacheFileNamesIdxLast(Directory.GetFiles(stagingDir, "thumbcache_*.db").Select(Path.GetFileName)!);
+
+            rollbackFileNames = OrderThumbCacheFileNamesIdxLast(SnapshotExistingThumbCacheFiles(_explorerCacheDirectory, rollbackDir));
+            failureResult = null;
+            return true;
+        }
+
+        private bool VerifyOrphanContributingVolumesMounted(
+            IReadOnlyList<VolumeDescriptor> orphanContributingVols,
+            OrphanCleanOptions options,
+            bool explorerClosed,
+            long beforeBytes,
+            string stageContext,
+            out OrphanCleanResult? failureResult)
+        {
+            foreach (VolumeDescriptor vol in orphanContributingVols)
+            {
+                if (!_volumeProvider.IsVolumeStillMountedAndMatching(vol))
+                {
+                    failureResult = new OrphanCleanResult
+                    {
+                        Ok = false,
+                        ExplorerWasRestarted = explorerClosed,
+                        Mode = options.Mode,
+                        IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
+                        BeforeBytes = beforeBytes,
+                        FailureReason = $"Volume '{vol.Label ?? vol.DriveLetter ?? vol.VolumeId}' disconnected {stageContext}; aborted fail-closed."
+                    };
+                    return false;
+                }
+            }
+
+            failureResult = null;
+            return true;
+        }
+
+        private static Dictionary<string, (long Length, DateTime LastWriteUtc)> CaptureThumbCacheFingerprints(string directory)
+        {
+            var map = new Dictionary<string, (long Length, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+                return map;
+
+            try
+            {
+                foreach (string filePath in Directory.GetFiles(directory, "thumbcache_*.db"))
+                {
+                    if (PathSecurity.IsReparsePoint(filePath))
+                        continue;
+
+                    string? name = Path.GetFileName(filePath);
+                    if (string.IsNullOrEmpty(name))
+                        continue;
+
+                    var fi = new FileInfo(filePath);
+                    if (fi.Exists)
+                        map[name] = (fi.Length, fi.LastWriteTimeUtc);
+                }
+            }
+            catch
+            {
+                // Best-effort fingerprint snapshot; mismatch will safely trigger re-stage under closed Explorer.
+            }
+
+            return map;
+        }
+
+        private static bool ThumbCacheFingerprintsMatch(
+            Dictionary<string, (long Length, DateTime LastWriteUtc)> before,
+            Dictionary<string, (long Length, DateTime LastWriteUtc)> after)
+        {
+            if (before.Count != after.Count)
+                return false;
+
+            foreach (var kvp in before)
+            {
+                if (!after.TryGetValue(kvp.Key, out var current))
+                    return false;
+
+                if (current.Length != kvp.Value.Length || current.LastWriteUtc != kvp.Value.LastWriteUtc)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static void RecreateCleanWorkDirectory(string dir)
+        {
+            TryDeleteDirectorySafe(dir);
+            Directory.CreateDirectory(dir);
+        }
+
+        private bool TrySwapStagedFiles(
+            string stagingDir,
+            string targetDir,
+            IReadOnlyList<string> fileNames,
+            out List<string> modifiedFiles,
+            out Exception? error)
+        {
+            modifiedFiles = new List<string>();
+            error = null;
+
+            if (_swapFileHookForTesting != null)
+            {
+                Dictionary<string, (long Length, DateTime LastWriteUtc)> beforeHook = CaptureThumbCacheFingerprints(targetDir);
+                try
+                {
+                    _swapFileHookForTesting(stagingDir, targetDir, fileNames);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                    Dictionary<string, (long Length, DateTime LastWriteUtc)> afterHook = CaptureThumbCacheFingerprints(targetDir);
+                    foreach (string name in fileNames)
+                    {
+                        bool existedBefore = beforeHook.TryGetValue(name, out var prev);
+                        bool existsAfter = afterHook.TryGetValue(name, out var curr);
+                        if (existedBefore != existsAfter || (existedBefore && (prev.Length != curr.Length || prev.LastWriteUtc != curr.LastWriteUtc)))
+                        {
+                            modifiedFiles.Add(name);
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            try
+            {
+                foreach (string fileName in fileNames)
+                {
+                    string src = Path.Combine(stagingDir, fileName);
+                    string dst = Path.Combine(targetDir, fileName);
+                    PathSecurity.EnsureSafeFileForWrite(dst);
+                    CacheForm.CopyFileToDestinationSharedReadWrite(src, dst);
+                    modifiedFiles.Add(fileName);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+                return false;
             }
         }
 
