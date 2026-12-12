@@ -40,6 +40,7 @@ namespace WinThumbsPreloader.Services
         public const string TrustedOrigin = "https://app.winthumbspreloader.local";
         public const int MaxIpcMessageBytes = 262_144; // 256 KB
         public const int MaxJsonDepth = 16;
+        public const int MaxPathArrayItems = 2048;
 
         internal static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -385,6 +386,7 @@ namespace WinThumbsPreloader.Services
 
                 case "preload.start":
                 {
+                    EnsurePayloadArraysWithinBound(payload, hasPayload);
                     var req = DeserializePayload<PreloadRunRequest>(payload, hasPayload) ?? new PreloadRunRequest();
                     bool skipInvalid = GetBool(payload, hasPayload, "skipInvalid", false);
                     return await Task.Run(() => _preloadService.StartPreload(req, skipInvalid), cancellationToken)
@@ -393,6 +395,7 @@ namespace WinThumbsPreloader.Services
 
                 case "preload.savePreset":
                 {
+                    EnsurePayloadArraysWithinBound(payload, hasPayload);
                     var preset = DeserializePayload<WinThumbsPreloader.Forms.BulkPreloaderForm.BulkPreset>(payload, hasPayload)
                         ?? new WinThumbsPreloader.Forms.BulkPreloaderForm.BulkPreset();
                     return await Task.Run(() => _preloadService.SavePreset(preset), cancellationToken)
@@ -422,36 +425,18 @@ namespace WinThumbsPreloader.Services
                     return await Task.Run(() => _cacheService.GetSnapshot(), cancellationToken).ConfigureAwait(false);
 
                 case "cache.backup":
-                {
-                    try
-                    {
-                        var progress = new Progress<int>(p => _ = EmitEventSafeAsync("cache:progress", new { operation = "backup", percent = p, done = false }));
-                        var res = await _cacheService.BackupAsync(progress, cancellationToken).ConfigureAwait(false);
-                        if (res.Snapshot != null)
-                            await EmitEventSafeAsync("cache:telemetry", res.Snapshot).ConfigureAwait(false);
-                        return res;
-                    }
-                    finally
-                    {
-                        await EmitEventSafeAsync("cache:progress", new { operation = "backup", percent = 100, done = true }).ConfigureAwait(false);
-                    }
-                }
+                    return await ExecuteProgressOperationAsync(
+                        "backup",
+                        progress => _cacheService.BackupAsync(progress, cancellationToken),
+                        res => res.Snapshot).ConfigureAwait(false);
 
                 case "cache.restore":
                 {
                     bool force = GetBool(payload, hasPayload, "force", false);
-                    try
-                    {
-                        var progress = new Progress<int>(p => _ = EmitEventSafeAsync("cache:progress", new { operation = "restore", percent = p, done = false }));
-                        var res = await _cacheService.RestoreAsync(force, progress).ConfigureAwait(false);
-                        if (res.Snapshot != null)
-                            await EmitEventSafeAsync("cache:telemetry", res.Snapshot).ConfigureAwait(false);
-                        return res;
-                    }
-                    finally
-                    {
-                        await EmitEventSafeAsync("cache:progress", new { operation = "restore", percent = 100, done = true }).ConfigureAwait(false);
-                    }
+                    return await ExecuteProgressOperationAsync(
+                        "restore",
+                        progress => _cacheService.RestoreAsync(force, progress),
+                        res => res.Snapshot).ConfigureAwait(false);
                 }
 
                 case "cache.clearBackup":
@@ -627,6 +612,7 @@ namespace WinThumbsPreloader.Services
 
                 case "schedule.saveTask":
                 {
+                    EnsurePayloadArraysWithinBound(payload, hasPayload);
                     var req = DeserializePayload<ScheduleSaveRequest>(payload, hasPayload) ?? new ScheduleSaveRequest();
                     return await Task.Run(() => _scheduleService.SaveTask(req), cancellationToken).ConfigureAwait(false);
                 }
@@ -691,7 +677,7 @@ namespace WinThumbsPreloader.Services
                 case "optimizer.apply":
                 {
                     OptimizerProfileDto profile = hasPayload && payload.TryGetProperty("profile", out JsonElement profileEl) && profileEl.ValueKind == JsonValueKind.Object
-                        ? (JsonSerializer.Deserialize<OptimizerProfileDto>(profileEl.GetRawText(), JsonOptions) ?? new OptimizerProfileDto())
+                        ? (DeserializeElement<OptimizerProfileDto>(profileEl) ?? new OptimizerProfileDto())
                         : (DeserializePayload<OptimizerProfileDto>(payload, hasPayload) ?? new OptimizerProfileDto());
                     bool elevateViaUac = GetBool(payload, hasPayload, "elevateViaUac", false);
                     return await Task.Run(() => _optimizerService.Apply(profile, elevateViaUac), cancellationToken)
@@ -812,6 +798,54 @@ namespace WinThumbsPreloader.Services
             return action(_ownerProvider?.Invoke());
         }
 
+        internal async Task<TResult> ExecuteProgressOperationAsync<TResult>(
+            string operation,
+            Func<IProgress<int>, Task<TResult>> work,
+            Func<TResult, object?>? getTelemetry = null)
+        {
+            object gate = new();
+            bool completed = false;
+            var inFlightEmits = new List<Task>();
+
+            var progress = new Progress<int>(percent =>
+            {
+                lock (gate)
+                {
+                    if (completed)
+                        return;
+
+                    inFlightEmits.Add(EmitEventSafeAsync(
+                        "cache:progress",
+                        new { operation, percent, done = false }));
+                }
+            });
+
+            try
+            {
+                TResult res = await work(progress).ConfigureAwait(false);
+                object? telemetry = getTelemetry?.Invoke(res);
+                if (telemetry != null)
+                    await EmitEventSafeAsync("cache:telemetry", telemetry).ConfigureAwait(false);
+                return res;
+            }
+            finally
+            {
+                Task[] pending;
+                lock (gate)
+                {
+                    completed = true;
+                    pending = inFlightEmits.ToArray();
+                }
+
+                if (pending.Length > 0)
+                    await Task.WhenAll(pending).ConfigureAwait(false);
+
+                await EmitEventSafeAsync(
+                    "cache:progress",
+                    new { operation, percent = 100, done = true }).ConfigureAwait(false);
+            }
+        }
+
         private async Task EmitEventSafeAsync(string eventName, object? payload)
         {
             if (_emitEventAsync == null)
@@ -833,7 +867,38 @@ namespace WinThumbsPreloader.Services
             if (!hasPayload)
                 return default;
 
-            return JsonSerializer.Deserialize<T>(payload.GetRawText(), JsonOptions);
+            return DeserializeElement<T>(payload);
+        }
+
+        private static T? DeserializeElement<T>(JsonElement element)
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<T>(element.GetRawText(), JsonOptions);
+            }
+            catch (JsonException ex)
+            {
+                throw new IpcCommandException("invalid_payload", "Malformed IPC payload: " + ex.Message);
+            }
+        }
+
+        private static void EnsurePayloadArraysWithinBound(
+            JsonElement payload,
+            bool hasPayload,
+            int maxItems = MaxPathArrayItems)
+        {
+            if (!hasPayload || payload.ValueKind != JsonValueKind.Object)
+                return;
+
+            foreach (JsonProperty prop in payload.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() > maxItems)
+                {
+                    throw new IpcCommandException(
+                        "invalid_payload",
+                        $"Property '{prop.Name}' exceeds maximum length ({maxItems}).");
+                }
+            }
         }
 
         private static string GetString(JsonElement payload, bool hasPayload, string propertyName, string fallback)
@@ -887,13 +952,24 @@ namespace WinThumbsPreloader.Services
             return fallback;
         }
 
-        private static string[] GetStringArray(JsonElement payload, bool hasPayload, string propertyName)
+        private static string[] GetStringArray(
+            JsonElement payload,
+            bool hasPayload,
+            string propertyName,
+            int maxItems = MaxPathArrayItems)
         {
             if (!hasPayload ||
                 !payload.TryGetProperty(propertyName, out JsonElement prop) ||
                 prop.ValueKind != JsonValueKind.Array)
             {
                 return Array.Empty<string>();
+            }
+
+            if (prop.GetArrayLength() > maxItems)
+            {
+                throw new IpcCommandException(
+                    "invalid_payload",
+                    $"Property '{propertyName}' exceeds maximum length ({maxItems}).");
             }
 
             var list = new List<string>();
@@ -931,13 +1007,24 @@ namespace WinThumbsPreloader.Services
             throw new IpcCommandException("invalid_payload", $"Property '{propertyName}' must be a boolean.");
         }
 
-        private static string[] GetStrictStringArray(JsonElement payload, bool hasPayload, string propertyName)
+        private static string[] GetStrictStringArray(
+            JsonElement payload,
+            bool hasPayload,
+            string propertyName,
+            int maxItems = MaxPathArrayItems)
         {
             if (!hasPayload || !payload.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind == JsonValueKind.Null)
                 return Array.Empty<string>();
 
             if (prop.ValueKind != JsonValueKind.Array)
                 throw new IpcCommandException("invalid_payload", $"Property '{propertyName}' must be an array of strings or null.");
+
+            if (prop.GetArrayLength() > maxItems)
+            {
+                throw new IpcCommandException(
+                    "invalid_payload",
+                    $"Property '{propertyName}' exceeds maximum length ({maxItems}).");
+            }
 
             var list = new List<string>();
             foreach (JsonElement item in prop.EnumerateArray())

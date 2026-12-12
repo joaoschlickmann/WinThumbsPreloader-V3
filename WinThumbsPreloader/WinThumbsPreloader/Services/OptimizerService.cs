@@ -328,12 +328,17 @@ namespace WinThumbsPreloader.Services
         }
 
         public OptimizerActionResult UnregisterContextMenu()
+            => UnregisterContextMenuCore(() => WindowsOptimizer.UnregisterExplorerContextMenu());
+
+        internal OptimizerActionResult UnregisterContextMenuCore(Func<bool> unregisterAction)
         {
-            bool ok = WindowsOptimizer.UnregisterExplorerContextMenu();
+            bool ok = unregisterAction();
             return new OptimizerActionResult
             {
                 Ok = ok,
-                Message = "WinThumbsPreloader right-click context menu has been removed.",
+                Message = ok
+                    ? "WinThumbsPreloader right-click context menu has been removed."
+                    : "Failed to remove Explorer context menu.",
                 State = GetState()
             };
         }

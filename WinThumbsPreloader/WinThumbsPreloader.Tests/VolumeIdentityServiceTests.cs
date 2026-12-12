@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using WinThumbsPreloader.Services;
 using Xunit;
 using Xunit.Abstractions;
@@ -226,6 +227,125 @@ namespace WinThumbsPreloader.Tests
             Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(0xFFFFFFFFu, 48, 16384u));
             Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(400u, 48, 16384u));
             Assert.False(WinThumbsPreloader.Services.VolumeIdentityService.IsWNetEnumerationRangeSafe(1u, 0, 16384u));
+        }
+
+        [Fact]
+        public void ResolvePathToVolume_UsesFastPathForOnlineLocalSnapshotVolumeWithoutWin32Calls()
+        {
+            string presetsOverride = Path.Combine(_tempDir, "fastpath-presets.json");
+            int probeCalls = 0;
+            var svc = new VolumeIdentityService(
+                networkProbeTimeoutMs: 200,
+                presetsFilePathOverride: presetsOverride,
+                pathReachabilityProbe: (_, _) =>
+                {
+                    Interlocked.Increment(ref probeCalls);
+                    return (false, 3);
+                },
+                mappedDriveUncResolver: _ => (false, null));
+
+            // Q:\ is not mounted locally; without snapshot fast-path, ResolvePathToVolume falls back to OfflineDisconnected.
+            var snapshot = new[]
+            {
+                new VolumeDescriptor
+                {
+                    VolumeId = @"vol:\\?\VOLUME{FASTPATH-1111-2222-3333-444444444444}\",
+                    Kind = VolumeKind.FixedLocal,
+                    Status = VolumeProbeStatus.Online,
+                    CurrentMountRoot = @"Q:\",
+                    DriveLetter = "Q:"
+                }
+            };
+
+            ResolvedVolumePath? resolved = svc.ResolvePathToVolume(@"Q:\Photos\2026\a.jpg", snapshot);
+            Assert.NotNull(resolved);
+            Assert.Equal(VolumeProbeStatus.Online, resolved!.Volume.Status);
+            Assert.Equal(snapshot[0].VolumeId, resolved.Volume.VolumeId);
+            Assert.Equal(@"Photos\2026\a.jpg", resolved.RelativePath);
+            Assert.Equal(0, probeCalls);
+
+            // When a nested mount point exists under Q:\, fast-path must NOT swallow Q:\Mount\... blindly
+            var nestedSnapshot = new[]
+            {
+                snapshot[0],
+                new VolumeDescriptor
+                {
+                    VolumeId = @"vol:\\?\VOLUME{NESTED-1111-2222-3333-444444444444}\",
+                    Kind = VolumeKind.FixedLocal,
+                    Status = VolumeProbeStatus.Online,
+                    CurrentMountRoot = @"Q:\Mount\"
+                }
+            };
+
+            ResolvedVolumePath? nestedResolved = svc.ResolvePathToVolume(@"Q:\Mount\sub.jpg", nestedSnapshot);
+            Assert.NotNull(nestedResolved);
+            Assert.Equal(nestedSnapshot[1].VolumeId, nestedResolved!.Volume.VolumeId);
+            Assert.Equal("sub.jpg", nestedResolved.RelativePath);
+        }
+
+        [Fact]
+        public void IsVolumeStillMountedAndMatching_MappedDriveWithRemappedUncRoot_ReturnsFalse()
+        {
+            string presetsOverride = Path.Combine(_tempDir, "remapped-presets.json");
+            var svc = new VolumeIdentityService(
+                networkProbeTimeoutMs: 200,
+                presetsFilePathOverride: presetsOverride,
+                pathReachabilityProbe: (path, _) =>
+                {
+                    // Mapped drive letter Z:\ is still reachable, so naive attribute check alone would say true!
+                    return (string.Equals(path, @"Z:\", StringComparison.OrdinalIgnoreCase), 0);
+                },
+                mappedDriveUncResolver: path =>
+                    path.StartsWith(@"Z:", StringComparison.OrdinalIgnoreCase)
+                        ? (true, @"\\other-nas\different-share")
+                        : (false, null));
+
+            var originalMappedVol = new VolumeDescriptor
+            {
+                VolumeId = @"unc:\\primary-nas\photos",
+                Kind = VolumeKind.NetworkShare,
+                Status = VolumeProbeStatus.Online,
+                UncRoot = @"\\primary-nas\photos",
+                CurrentMountRoot = @"Z:\",
+                DriveLetter = "Z:"
+            };
+
+            Assert.False(svc.IsVolumeStillMountedAndMatching(originalMappedVol));
+        }
+
+        [Fact]
+        public void GetProtectedOfflineHints_DeduplicatesRepeatedUncRootsBeforeProbing()
+        {
+            string presetsFile = Path.Combine(_tempDir, "dedup-presets.json");
+            File.WriteAllText(
+                presetsFile,
+                """
+                [
+                  {"Name":"Set A","Paths":["\\\\192.0.2.250\\ShareOne\\Dir1","\\\\192.0.2.250\\ShareOne\\Dir2","\\\\192.0.2.250\\ShareOne\\Dir3"]},
+                  {"Name":"Set B","Paths":["\\\\192.0.2.250\\ShareOne\\Dir4","\\\\192.0.2.249\\ShareTwo\\Dir1"]}
+                ]
+                """);
+
+            int shareOneProbes = 0;
+            int shareTwoProbes = 0;
+            var svc = new VolumeIdentityService(
+                networkProbeTimeoutMs: 200,
+                presetsFilePathOverride: presetsFile,
+                pathReachabilityProbe: (path, _) =>
+                {
+                    if (path.Contains("192.0.2.250", StringComparison.Ordinal))
+                        Interlocked.Increment(ref shareOneProbes);
+                    else if (path.Contains("192.0.2.249", StringComparison.Ordinal))
+                        Interlocked.Increment(ref shareTwoProbes);
+                    return (false, 53);
+                },
+                mappedDriveUncResolver: _ => (false, null));
+
+            IReadOnlyList<ProtectedVolumeHint> hints = svc.GetProtectedOfflineHints(Array.Empty<VolumeDescriptor>());
+            Assert.Contains(hints, h => h.VolumeId == @"unc:\\192.0.2.250\shareone");
+            Assert.Contains(hints, h => h.VolumeId == @"unc:\\192.0.2.249\sharetwo");
+            Assert.Equal(1, shareOneProbes);
+            Assert.Equal(1, shareTwoProbes);
         }
     }
 }

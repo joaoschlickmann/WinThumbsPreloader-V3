@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
@@ -118,13 +119,26 @@ namespace WinThumbsPreloader.Services
 
         private readonly int _networkProbeTimeoutMs;
         private readonly string? _presetsFilePathOverride;
+        private readonly Func<string, int, (bool Success, int Win32Error)>? _pathReachabilityProbeOverride;
+        private readonly Func<string, (bool Success, string? UncPath)>? _mappedDriveUncResolverOverride;
 
         public VolumeIdentityService(
             int networkProbeTimeoutMs = DefaultNetworkProbeTimeoutMs,
             string? presetsFilePathOverride = null)
+            : this(networkProbeTimeoutMs, presetsFilePathOverride, null, null)
+        {
+        }
+
+        internal VolumeIdentityService(
+            int networkProbeTimeoutMs,
+            string? presetsFilePathOverride,
+            Func<string, int, (bool Success, int Win32Error)>? pathReachabilityProbe,
+            Func<string, (bool Success, string? UncPath)>? mappedDriveUncResolver)
         {
             _networkProbeTimeoutMs = Math.Clamp(networkProbeTimeoutMs, 100, 15000);
             _presetsFilePathOverride = presetsFilePathOverride;
+            _pathReachabilityProbeOverride = pathReachabilityProbe;
+            _mappedDriveUncResolverOverride = mappedDriveUncResolver;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -645,18 +659,41 @@ namespace WinThumbsPreloader.Services
             if (discoveredShares.Count == 0)
                 return;
 
-            // Probe all unique network shares concurrently with bounded timeout so offline servers fail closed quickly
+            // Probe all unique network shares concurrently with bounded concurrency and timeout (single Task level)
             var shareItems = discoveredShares.Values.ToArray();
             var probeTasks = new Task<(string UncRoot, string? DriveLetter, VolumeProbeStatus Status, string? ErrorReason)>[shareItems.Length];
+            using var gate = new SemaphoreSlim(4, 4);
 
             for (int i = 0; i < shareItems.Length; i++)
             {
                 var item = shareItems[i];
-                probeTasks[i] = Task.Run(() =>
+                probeTasks[i] = ProbeDiscoveredShareAsync(item, gate, cancellationToken);
+            }
+
+            try
+            {
+                Task.WhenAll(probeTasks).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Inspect individual completed/faulted tasks below and fail closed on any faulted probe
+            }
+
+            async Task<(string UncRoot, string? DriveLetter, VolumeProbeStatus Status, string? ErrorReason)> ProbeDiscoveredShareAsync(
+                (string DisplayUncRoot, string? DriveLetter, bool? RememberedConnectedHint, string? ProviderError) item,
+                SemaphoreSlim concurrencyGate,
+                CancellationToken ct)
+            {
+                await concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    ct.ThrowIfCancellationRequested();
                     string probeTarget = EnsureTrailingBackslash(item.DisplayUncRoot);
-                    bool online = IsPathReachableWithinTimeout(probeTarget, _networkProbeTimeoutMs, out int err);
+                    (bool online, int err) = await ProbePathReachableAsync(probeTarget, _networkProbeTimeoutMs, ct).ConfigureAwait(false);
                     if (online)
                     {
                         return (item.DisplayUncRoot, item.DriveLetter, VolumeProbeStatus.Online, (string?)null);
@@ -673,20 +710,11 @@ namespace WinThumbsPreloader.Services
                             : new Win32Exception(err != 0 ? err : 53 /* ERROR_BAD_NETPATH */).Message);
 
                     return (item.DisplayUncRoot, item.DriveLetter, status, (string?)reason);
-                }, cancellationToken);
-            }
-
-            try
-            {
-                Task.WhenAll(probeTasks).GetAwaiter().GetResult();
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                // Inspect individual completed/faulted tasks below and fail closed on any faulted probe
+                }
+                finally
+                {
+                    concurrencyGate.Release();
+                }
             }
 
             for (int i = 0; i < shareItems.Length; i++)
@@ -799,8 +827,43 @@ namespace WinThumbsPreloader.Services
                 string driveLetter = $"{char.ToUpperInvariant(normalized[0])}:";
                 string driveRoot = $"{driveLetter}\\";
 
+                // Fast-path: when drive X:\ matches an online local volume in snapshot with no nested mount points under X:\,
+                // resolve directly from snapshot without per-file Win32/WNet/Registry calls.
+                bool hasNestedMountPoint = false;
+                VolumeDescriptor? fastDriveMatch = null;
+                foreach (VolumeDescriptor v in volumes)
+                {
+                    if (v.Status != VolumeProbeStatus.Online || string.IsNullOrEmpty(v.CurrentMountRoot))
+                        continue;
+
+                    string candidateMountRoot = EnsureTrailingBackslash(v.CurrentMountRoot);
+                    if (candidateMountRoot.StartsWith(driveRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (candidateMountRoot.Length > driveRoot.Length)
+                        {
+                            hasNestedMountPoint = true;
+                            break;
+                        }
+
+                        if (v.Kind != VolumeKind.NetworkShare && fastDriveMatch == null)
+                        {
+                            fastDriveMatch = v;
+                        }
+                    }
+                }
+
+                if (!hasNestedMountPoint && fastDriveMatch != null)
+                {
+                    return new ResolvedVolumePath
+                    {
+                        Volume = fastDriveMatch,
+                        RelativePath = ExtractRelativePath(normalized, driveRoot),
+                        FullPath = normalized
+                    };
+                }
+
                 // Check mapped network drive first (WNetGetConnection + HKCU\Network) in case normalized returned drive letter
-                if (NetworkPathResolver.TryResolveMappedDriveToUnc(driveRoot, out string? mappedUnc) &&
+                if (TryResolveMappedDriveUnc(driveRoot, out string? mappedUnc) &&
                     TryNormalizeUncRoot(mappedUnc, out string? mappedUncRoot))
                 {
                     string mappedId = BuildVolumeIdForUncRoot(mappedUncRoot);
@@ -948,7 +1011,21 @@ namespace WinThumbsPreloader.Services
 
             if (volume.Kind == VolumeKind.NetworkShare || root.StartsWith(@"\\", StringComparison.Ordinal))
             {
-                return IsPathReachableWithinTimeout(root, _networkProbeTimeoutMs, out _);
+                if (!IsPathReachableWithinTimeout(root, _networkProbeTimeoutMs, out _))
+                    return false;
+
+                if (root.Length >= 2 && root[1] == ':' && char.IsLetter(root[0]) &&
+                    !string.IsNullOrWhiteSpace(volume.UncRoot))
+                {
+                    if (!TryResolveMappedDriveUnc(root, out string? liveMappedUnc) ||
+                        !TryNormalizeUncRoot(liveMappedUnc, out string? liveUncRoot) ||
+                        !string.Equals(liveUncRoot.TrimEnd('\\'), volume.UncRoot.Trim().TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             }
 
             if (!string.IsNullOrWhiteSpace(volume.VolumeGuid))
@@ -1001,6 +1078,14 @@ namespace WinThumbsPreloader.Services
             try
             {
                 List<BulkPreloaderForm.BulkPreset> presets = PreloadService.LoadPresetsFromDisk(_presetsFilePathOverride);
+                var pendingUncRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var seenOtherTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var otherPresetPaths = new List<string>();
+                var onlineUncIds = new HashSet<string>(
+                    snapshot.Where(v => v.Status == VolumeProbeStatus.Online && v.Kind == VolumeKind.NetworkShare)
+                            .Select(v => v.VolumeId),
+                    StringComparer.OrdinalIgnoreCase);
+
                 foreach (BulkPreloaderForm.BulkPreset preset in presets)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1012,23 +1097,87 @@ namespace WinThumbsPreloader.Services
                         if (string.IsNullOrWhiteSpace(rawPath))
                             continue;
 
-                        ResolvedVolumePath? resolved = ResolvePathToVolume(rawPath, snapshot);
-                        if (resolved != null &&
-                            resolved.Volume.Status != VolumeProbeStatus.Online &&
-                            seenIds.Add(resolved.Volume.VolumeId))
+                        string normalizedPreset = NormalizePresetInput(rawPath);
+                        if (string.IsNullOrWhiteSpace(normalizedPreset))
+                            continue;
+
+                        if (TryNormalizeUncRoot(normalizedPreset, out string? uncRoot))
+                        {
+                            string uncId = BuildVolumeIdForUncRoot(uncRoot);
+                            if (!seenIds.Contains(uncId) && !onlineUncIds.Contains(uncId))
+                            {
+                                pendingUncRoots.TryAdd(uncId, uncRoot);
+                            }
+                            continue;
+                        }
+
+                        if (seenOtherTargets.Add(normalizedPreset))
+                        {
+                            otherPresetPaths.Add(normalizedPreset);
+                        }
+                    }
+                }
+
+                if (pendingUncRoots.Count > 0)
+                {
+                    using var gate = new SemaphoreSlim(4, 4);
+                    var probeTasks = pendingUncRoots.Select(async kvp =>
+                    {
+                        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            (bool online, int err) = await ProbePathReachableAsync(
+                                EnsureTrailingBackslash(kvp.Value),
+                                _networkProbeTimeoutMs,
+                                cancellationToken).ConfigureAwait(false);
+
+                            return (VolumeId: kvp.Key, UncRoot: kvp.Value, Online: online, Err: err);
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }).ToArray();
+
+                    var probedResults = Task.WhenAll(probeTasks).GetAwaiter().GetResult();
+                    foreach (var r in probedResults)
+                    {
+                        if (!r.Online && seenIds.Add(r.VolumeId))
                         {
                             hints.Add(new ProtectedVolumeHint
                             {
-                                VolumeId = resolved.Volume.VolumeId,
-                                DisplayName = resolved.Volume.UncRoot ?? resolved.Volume.Label ?? resolved.Volume.DriveLetter ?? rawPath,
-                                Kind = resolved.Volume.Kind,
-                                Status = resolved.Volume.Status,
-                                DriveLetter = resolved.Volume.DriveLetter,
-                                UncRoot = resolved.Volume.UncRoot,
+                                VolumeId = r.VolumeId,
+                                DisplayName = r.UncRoot,
+                                Kind = VolumeKind.NetworkShare,
+                                Status = r.Err == 1460 ? VolumeProbeStatus.OfflineError : VolumeProbeStatus.OfflineDisconnected,
+                                UncRoot = r.UncRoot,
                                 SourceHint = "BulkPreset",
-                                ErrorReason = resolved.Volume.ErrorReason
+                                ErrorReason = new Win32Exception(r.Err != 0 ? r.Err : 53).Message
                             });
                         }
+                    }
+                }
+
+                foreach (string presetPath in otherPresetPaths)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ResolvedVolumePath? resolved = ResolvePathToVolume(presetPath, snapshot);
+                    if (resolved != null &&
+                        resolved.Volume.Status != VolumeProbeStatus.Online &&
+                        seenIds.Add(resolved.Volume.VolumeId))
+                    {
+                        hints.Add(new ProtectedVolumeHint
+                        {
+                            VolumeId = resolved.Volume.VolumeId,
+                            DisplayName = resolved.Volume.UncRoot ?? resolved.Volume.Label ?? resolved.Volume.DriveLetter ?? presetPath,
+                            Kind = resolved.Volume.Kind,
+                            Status = resolved.Volume.Status,
+                            DriveLetter = resolved.Volume.DriveLetter,
+                            UncRoot = resolved.Volume.UncRoot,
+                            SourceHint = "BulkPreset",
+                            ErrorReason = resolved.Volume.ErrorReason
+                        });
                     }
                 }
             }
@@ -1046,11 +1195,23 @@ namespace WinThumbsPreloader.Services
 
         public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
         {
+            return IsPathReachableWithinTimeout(path, timeoutMs, CancellationToken.None, out win32Error);
+        }
+
+        internal bool IsPathReachableWithinTimeout(string path, int timeoutMs, CancellationToken cancellationToken, out int win32Error)
+        {
             win32Error = 0;
             if (string.IsNullOrWhiteSpace(path))
             {
                 win32Error = 3; // ERROR_PATH_NOT_FOUND
                 return false;
+            }
+
+            if (_pathReachabilityProbeOverride != null)
+            {
+                (bool ok, int err) = _pathReachabilityProbeOverride(path, timeoutMs);
+                win32Error = err;
+                return ok;
             }
 
             int boundedMs = Math.Clamp(timeoutMs, 50, 15000);
@@ -1059,11 +1220,11 @@ namespace WinThumbsPreloader.Services
                 uint attrs = GetFileAttributesW(path);
                 int lastErr = attrs == INVALID_FILE_ATTRIBUTES ? Marshal.GetLastWin32Error() : 0;
                 return (Success: attrs != INVALID_FILE_ATTRIBUTES, Err: lastErr);
-            });
+            }, CancellationToken.None);
 
             try
             {
-                if (!probeTask.Wait(boundedMs))
+                if (!probeTask.Wait(boundedMs, cancellationToken))
                 {
                     win32Error = 1460; // ERROR_TIMEOUT
                     return false;
@@ -1072,11 +1233,65 @@ namespace WinThumbsPreloader.Services
                 win32Error = probeTask.Result.Err;
                 return probeTask.Result.Success;
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch
             {
                 win32Error = 1460;
                 return false;
             }
+        }
+
+        private async Task<(bool Success, int Win32Error)> ProbePathReachableAsync(
+            string path,
+            int timeoutMs,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return (false, 3);
+
+            if (_pathReachabilityProbeOverride != null)
+                return _pathReachabilityProbeOverride(path, timeoutMs);
+
+            int boundedMs = Math.Clamp(timeoutMs, 50, 15000);
+            var probeTask = Task.Run(() =>
+            {
+                uint attrs = GetFileAttributesW(path);
+                int lastErr = attrs == INVALID_FILE_ATTRIBUTES ? Marshal.GetLastWin32Error() : 0;
+                return (Success: attrs != INVALID_FILE_ATTRIBUTES, Err: lastErr);
+            }, CancellationToken.None);
+
+            try
+            {
+                return await probeTask.WaitAsync(TimeSpan.FromMilliseconds(boundedMs), cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return (false, 1460);
+            }
+        }
+
+        private bool TryResolveMappedDriveUnc(string path, out string? uncPath)
+        {
+            if (_mappedDriveUncResolverOverride != null)
+            {
+                (bool ok, string? resolved) = _mappedDriveUncResolverOverride(path);
+                uncPath = resolved;
+                return ok && !string.IsNullOrWhiteSpace(resolved);
+            }
+
+            return NetworkPathResolver.TryResolveMappedDriveToUnc(path, out uncPath);
+        }
+
+        private static string NormalizePresetInput(string rawPath)
+        {
+            string candidate = Environment.ExpandEnvironmentVariables(rawPath.Trim().Trim('"')).Replace('/', '\\');
+            if (candidate.Length == 2 && char.IsLetter(candidate[0]) && candidate[1] == ':')
+                candidate += "\\";
+
+            return candidate;
         }
 
         private static string[] GetVolumeMountPoints(string volumeGuid)
@@ -1209,26 +1424,35 @@ namespace WinThumbsPreloader.Services
             mountRoot = string.Empty;
             volumeGuid = string.Empty;
 
-            char[] mountBuf = new char[32768];
-            if (!GetVolumePathNameW(fullPath, mountBuf, (uint)mountBuf.Length))
-                return false;
+            const int MaxMountPathChars = 32768;
+            char[] mountBuf = ArrayPool<char>.Shared.Rent(MaxMountPathChars);
+            char[] guidBuf = ArrayPool<char>.Shared.Rent(128);
+            try
+            {
+                if (!GetVolumePathNameW(fullPath, mountBuf, MaxMountPathChars))
+                    return false;
 
-            string candidateRoot = ExtractNullTerminatedString(mountBuf);
-            if (string.IsNullOrWhiteSpace(candidateRoot))
-                return false;
+                string candidateRoot = ExtractNullTerminatedString(mountBuf.AsSpan(0, MaxMountPathChars));
+                if (string.IsNullOrWhiteSpace(candidateRoot))
+                    return false;
 
-            candidateRoot = EnsureTrailingBackslash(candidateRoot);
-            char[] guidBuf = new char[128];
-            if (!GetVolumeNameForVolumeMountPointW(candidateRoot, guidBuf, (uint)guidBuf.Length))
-                return false;
+                candidateRoot = EnsureTrailingBackslash(candidateRoot);
+                if (!GetVolumeNameForVolumeMountPointW(candidateRoot, guidBuf, 128))
+                    return false;
 
-            string guid = ExtractNullTerminatedString(guidBuf);
-            if (string.IsNullOrWhiteSpace(guid))
-                return false;
+                string guid = ExtractNullTerminatedString(guidBuf.AsSpan(0, 128));
+                if (string.IsNullOrWhiteSpace(guid))
+                    return false;
 
-            mountRoot = candidateRoot;
-            volumeGuid = EnsureTrailingBackslash(guid);
-            return true;
+                mountRoot = candidateRoot;
+                volumeGuid = EnsureTrailingBackslash(guid);
+                return true;
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(mountBuf);
+                ArrayPool<char>.Shared.Return(guidBuf);
+            }
         }
 
         private static List<(string? LocalName, string? RemoteName)> EnumerateWNetRememberedShares()
@@ -1354,10 +1578,10 @@ namespace WinThumbsPreloader.Services
         private static string EnsureTrailingBackslash(string path) =>
             path.EndsWith("\\", StringComparison.Ordinal) ? path : path + "\\";
 
-        private static string ExtractNullTerminatedString(char[] buffer)
+        private static string ExtractNullTerminatedString(ReadOnlySpan<char> buffer)
         {
-            int idx = Array.IndexOf(buffer, '\0');
-            return idx >= 0 ? new string(buffer, 0, idx) : new string(buffer);
+            int idx = buffer.IndexOf('\0');
+            return idx >= 0 ? new string(buffer.Slice(0, idx)) : new string(buffer);
         }
     }
 }

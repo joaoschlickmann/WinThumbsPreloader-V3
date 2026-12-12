@@ -57,7 +57,7 @@ namespace WinThumbsPreloader
         private RegisteredWaitHandle _reopenCodecsWaitReg;
         private RegisteredWaitHandle _openBulkWaitReg;
         private RegisteredWaitHandle _shutdownWaitReg;
-        private bool _disposed;
+        private int _disposed;
 
         public bool IsPrimaryInstance => _ownsMutex;
         public string ScopeId => _scopeId;
@@ -302,7 +302,7 @@ namespace WinThumbsPreloader
                     _activateEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.ShowMainWindow);
                     },
                     null,
@@ -313,7 +313,7 @@ namespace WinThumbsPreloader
                     _reopenSettingsEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.ReopenSettings);
                     },
                     null,
@@ -324,7 +324,7 @@ namespace WinThumbsPreloader
                     _reopenOptimizerEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.ReopenOptimizer);
                     },
                     null,
@@ -335,7 +335,7 @@ namespace WinThumbsPreloader
                     _reopenCodecsEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.ReopenCodecs);
                     },
                     null,
@@ -346,7 +346,7 @@ namespace WinThumbsPreloader
                     _openBulkEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.OpenBulkPreloader);
                     },
                     null,
@@ -357,7 +357,7 @@ namespace WinThumbsPreloader
                     _shutdownEvent,
                     (_, timedOut) =>
                     {
-                        if (!timedOut && !_disposed)
+                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
                             _onActivate?.Invoke(SingleInstanceActivationKind.Shutdown);
                     },
                     null,
@@ -429,26 +429,34 @@ namespace WinThumbsPreloader
             }
         }
 
-        public void Dispose()
+        private static void UnregisterWaitHandle(ref RegisteredWaitHandle waitReg)
         {
-            if (_disposed)
+            RegisteredWaitHandle handle = Interlocked.Exchange(ref waitReg, null);
+            if (handle == null)
                 return;
 
-            _disposed = true;
+            try
+            {
+                using var waitDone = new ManualResetEvent(false);
+                if (handle.Unregister(waitDone))
+                {
+                    waitDone.WaitOne(TimeSpan.FromSeconds(2));
+                }
+            }
+            catch { }
+        }
 
-            try { _activateWaitReg?.Unregister(null); } catch { }
-            try { _reopenSettingsWaitReg?.Unregister(null); } catch { }
-            try { _reopenOptimizerWaitReg?.Unregister(null); } catch { }
-            try { _reopenCodecsWaitReg?.Unregister(null); } catch { }
-            try { _openBulkWaitReg?.Unregister(null); } catch { }
-            try { _shutdownWaitReg?.Unregister(null); } catch { }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            _activateWaitReg = null;
-            _reopenSettingsWaitReg = null;
-            _reopenOptimizerWaitReg = null;
-            _reopenCodecsWaitReg = null;
-            _openBulkWaitReg = null;
-            _shutdownWaitReg = null;
+            UnregisterWaitHandle(ref _activateWaitReg);
+            UnregisterWaitHandle(ref _reopenSettingsWaitReg);
+            UnregisterWaitHandle(ref _reopenOptimizerWaitReg);
+            UnregisterWaitHandle(ref _reopenCodecsWaitReg);
+            UnregisterWaitHandle(ref _openBulkWaitReg);
+            UnregisterWaitHandle(ref _shutdownWaitReg);
 
             try { _activateEvent?.Dispose(); } catch { }
             try { _reopenSettingsEvent?.Dispose(); } catch { }

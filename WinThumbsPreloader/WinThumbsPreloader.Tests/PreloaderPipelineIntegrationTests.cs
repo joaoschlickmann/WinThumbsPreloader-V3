@@ -503,5 +503,81 @@ namespace WinThumbsPreloader.Tests
                 Program.formOpen = origFormOpen;
             }
         }
+
+        [Fact]
+        public async Task ThumbnailPreloader_PreloadThumbnailWithScannedItem_ForwardsLastWriteUtcTicksToWriterQueue()
+        {
+            string filePath = CreateSampleBitmapFile("mtime_forward_sample.bmp");
+            long expectedTicks = new DateTime(2025, 08, 15, 10, 20, 30, DateTimeKind.Utc).Ticks;
+            File.SetLastWriteTimeUtc(filePath, new DateTime(expectedTicks, DateTimeKind.Utc));
+
+            string dbPath = Path.Combine(_tempDir, "mtime_catalog.db");
+            string presetsPath = Path.Combine(_tempDir, "mtime_presets.json");
+            File.WriteAllText(presetsPath, "[]");
+
+            var store = new WinThumbsPreloader.Services.ThumbnailCatalogStore(dbPath);
+            var volProvider = new WinThumbsPreloader.Services.VolumeIdentityService(
+                networkProbeTimeoutMs: 200,
+                presetsFilePathOverride: presetsPath);
+
+            using var queue = new WinThumbsPreloader.Services.ThumbnailCatalogWriterQueue(
+                store,
+                volProvider,
+                WinThumbsPreloader.Services.ThumbnailCatalogWriterQueue.DefaultCapacity,
+                coalesceWindowMs: 50);
+            ThumbnailPreloader.CatalogWriterQueueOverride = queue;
+            ThumbnailPreloader.EnablePassiveCatalogCapture = true;
+
+            // Deliberately pass distinct sentinel LastWriteUtcTicks on ScannedItem; if ThumbnailPreloader
+            // drops it and passes 0, WriterQueue would read disk mtime (or miss caller ticks). Wait — use disk ticks + 12345 as distinct sentinel!
+            long sentinelTicks = expectedTicks + 12345L;
+
+            try
+            {
+                var item = new ScannedItem(
+                    filePath,
+                    _tempDir,
+                    Path.GetFileName(filePath),
+                    IsDirectory: false,
+                    IsNetworkPath: false,
+                    FileAttributes.Normal,
+                    LastWriteUtcTicks: sentinelTicks);
+
+                ulong expectedHash = 0;
+                var staDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var sta = new Thread(() =>
+                {
+                    try
+                    {
+                        Assert.True(WinThumbsPreloader.Services.ThumbnailIdResolver.TryGetThumbnailCacheId(filePath, out expectedHash));
+                        ThumbnailPreloader.PreloadThumbnail(in item, [256]);
+                        staDone.TrySetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        staDone.TrySetException(ex);
+                    }
+                    finally
+                    {
+                        ThumbnailPreloader.CleanupCurrentThreadComObjects();
+                    }
+                });
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.Start();
+
+                await staDone.Task;
+                await queue.FlushAsync();
+
+                Assert.NotEqual(0UL, expectedHash);
+                var entries = store.GetEntriesForHashes(new[] { expectedHash });
+                Assert.True(entries.ContainsKey(expectedHash));
+                Assert.Contains(entries[expectedHash], e => e.LastWriteUtcTicks == sentinelTicks);
+            }
+            finally
+            {
+                ThumbnailPreloader.CatalogWriterQueueOverride = null;
+                try { store.CheckpointTruncate(); } catch { }
+            }
+        }
     }
 }

@@ -129,5 +129,24 @@ namespace WinThumbsPreloader.Tests
             Assert.False(NetworkPathResolver.IsSafeUniversalNameBufferSize(-1));
             Assert.False(NetworkPathResolver.IsSafeUniversalNameBufferSize(65537));
         }
+
+        [Theory]
+        [InlineData(@"\\server\share\folder", true)]
+        [InlineData(@"\\?\UNC\server\share\folder", true)]
+        [InlineData(@"\\?\C:\Photos", false)]
+        [InlineData(@"\\.\PhysicalDrive0", false)]
+        [InlineData(@"\\.\pipe\test", false)]
+        public void IsUncPath_DistinguishesUncFromExtendedLocalAndDevicePaths(string path, bool expected)
+        {
+            Assert.Equal(expected, NetworkPathResolver.IsUncPath(path));
+        }
+
+        [Theory]
+        [InlineData(@"\\.\PhysicalDrive0")]
+        [InlineData(@"\\.\C:")]
+        public void NormalizeAndResolvePath_WithDeviceNamespacePath_ReturnsNull(string devicePath)
+        {
+            Assert.Null(NetworkPathResolver.NormalizeAndResolvePath(devicePath));
+        }
     }
 }

@@ -276,5 +276,68 @@ namespace WinThumbsPreloader.Tests
             Assert.Single(status.ActiveRuns);
             Assert.True(status.ActiveRuns[0].IsScheduled);
         }
+
+        [Fact]
+        public void ReadActiveRuns_TransientSharingViolation_DoesNotDeleteLockedRunFile()
+        {
+            string statusDir = Path.Combine(_tempDir, "LockedRunFile");
+            Directory.CreateDirectory(statusDir);
+
+            string runFile = Path.Combine(statusDir, $"run-{Environment.ProcessId}.json");
+            var activeRun = new PreloadRunSnapshot
+            {
+                ProcessId = Environment.ProcessId,
+                RunId = "locked-run",
+                State = "Processing",
+                DiscoveredItems = 10,
+                ProcessedItems = 5,
+                UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O")
+            };
+            File.WriteAllBytes(runFile, JsonSerializer.SerializeToUtf8Bytes(activeRun, PreloadProgressTracker.JsonOptions));
+
+            using (var exclusiveLock = new FileStream(runFile, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete))
+            {
+                IReadOnlyList<PreloadRunSnapshot> active = PreloadProgressTracker.ReadActiveRuns(statusDir);
+                Assert.Empty(active);
+            }
+
+            Assert.True(File.Exists(runFile), "Transient lock/IO read failure must not delete another process's run-*.json file.");
+        }
+
+        [Fact]
+        public async Task PreloadRunReporter_ConcurrentPublishAndComplete_NeverLeavesRunFileBehind()
+        {
+            string statusDir = Path.Combine(_tempDir, "ConcurrentComplete");
+            Directory.CreateDirectory(statusDir);
+            string expectedRunFile = Path.Combine(statusDir, PreloadProgressTracker.GetRunFileName(Environment.ProcessId));
+
+            for (int iteration = 0; iteration < 25; iteration++)
+            {
+                using PreloadRunReporter reporter = PreloadRunReporter.Start(
+                    new[] { _tempDir },
+                    isSilent: true,
+                    isScheduled: false,
+                    statusDirectoryOverride: statusDir,
+                    updateIntervalMs: 100);
+
+                using var startGate = new ManualResetEventSlim(false);
+                Task publishStorm = Task.Run(() =>
+                {
+                    startGate.Wait();
+                    for (int i = 0; i < 40; i++)
+                    {
+                        reporter.PublishProgress();
+                    }
+                });
+
+                startGate.Set();
+                reporter.Complete("Done");
+                await publishStorm;
+
+                // Post-Complete PublishProgress must also be a strict no-op
+                reporter.PublishProgress();
+                Assert.False(File.Exists(expectedRunFile), $"Run file remained after Complete on iteration {iteration}.");
+            }
+        }
     }
 }

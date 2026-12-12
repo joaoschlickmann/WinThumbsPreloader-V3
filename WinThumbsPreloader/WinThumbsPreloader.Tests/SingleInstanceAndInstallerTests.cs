@@ -286,7 +286,7 @@ namespace WinThumbsPreloader.Tests
             Assert.Contains(@"{app}\wwwroot", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Microsoft.Web.WebView2.Core.dll", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Microsoft.Web.WebView2.WinForms.dll", issContent, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("Microsoft.Web.WebView2.Wpf.dll", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"Source: ""{#MyAppReleaseDirectory}\Microsoft.Web.WebView2.Wpf.dll""", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("WebView2Loader.dll", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(@"runtimes\win-x64\native\WebView2Loader.dll", issContent, StringComparison.OrdinalIgnoreCase);
 
@@ -408,6 +408,44 @@ namespace WinThumbsPreloader.Tests
                 Settings.Default.Admin = prevAdmin;
                 Settings.Default.ThumbsResetAlert = prevAlert;
                 Settings.Default.Save();
+            }
+        }
+
+        [Fact]
+        public void ProgressDialog_ClampsNegativeValuesAndDisposeFalseSkipsComCleanUp()
+        {
+            using var dialog = new ProgressDialog();
+            dialog.SetProgress(-25, -10);
+            (uint completed, uint total) = dialog.GetClampedProgressForTests();
+            Assert.Equal(0u, completed);
+            Assert.Equal(0u, total);
+
+            // Simulating GC finalizer thread Dispose(false) must not invoke CleanUp
+            MethodInfo? disposeMethod = typeof(ProgressDialog).GetMethod(
+                "Dispose",
+                BindingFlags.Instance | BindingFlags.NonPublic,
+                null,
+                [typeof(bool)],
+                null);
+            Assert.NotNull(disposeMethod);
+            Exception? ex = Record.Exception(() => disposeMethod!.Invoke(dialog, [false]));
+            Assert.Null(ex);
+        }
+
+        [Fact]
+        public void SingleInstanceCoordinator_RapidSignalAndDispose_CompletesCleanly()
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                string scopeId = "WTP_RapidDispose_" + Guid.NewGuid().ToString("N");
+                using var gate = new ManualResetEventSlim(false);
+                var coord = SingleInstanceCoordinator.TryAcquire(scopeId, _ => gate.Set());
+                Assert.NotNull(coord);
+
+                SingleInstanceCoordinator.SignalExistingInstance(SingleInstanceActivationKind.ShowMainWindow, scopeId);
+                gate.Wait(TimeSpan.FromSeconds(2));
+                coord.Dispose();
+                coord.Dispose(); // idempotent
             }
         }
     }

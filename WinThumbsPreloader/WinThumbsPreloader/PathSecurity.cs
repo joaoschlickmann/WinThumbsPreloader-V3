@@ -465,5 +465,22 @@ namespace WinThumbsPreloader
 
             return normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
+
+        public static bool ValidateScheduledTaskExecutablePath(string? exePath)
+        {
+            if (string.IsNullOrWhiteSpace(exePath))
+                return false;
+
+            string trimmed = exePath.Trim().Trim('"');
+            if (!trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                !Path.IsPathFullyQualified(trimmed) ||
+                !File.Exists(trimmed) ||
+                HasReparsePointOrJunctionInPath(trimmed))
+            {
+                return false;
+            }
+
+            return true;
+        }
     }
 }

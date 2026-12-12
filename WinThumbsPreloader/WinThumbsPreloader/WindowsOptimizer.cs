@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.TaskScheduler;
 using WinThumbsPreloader.Properties;
 
 namespace WinThumbsPreloader
@@ -1125,29 +1126,9 @@ namespace WinThumbsPreloader
         {
             try
             {
-                string schtasksExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
-                if (!File.Exists(schtasksExe))
-                    return false;
-
-                using Process? proc = Process.Start(new ProcessStartInfo
-                {
-                    FileName = schtasksExe,
-                    Arguments = @"/Query /TN ""\Microsoft\Windows\DiskCleanup\SilentCleanup"" /FO CSV /NH",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                });
-
-                if (proc == null)
-                    return false;
-
-                string output = proc.StandardOutput.ReadToEnd();
-                proc.WaitForExit(3000);
-
-                return output.Contains("Disabled", StringComparison.OrdinalIgnoreCase)
-                    || output.Contains("Desativado", StringComparison.OrdinalIgnoreCase)
-                    || output.Contains("Desabilitado", StringComparison.OrdinalIgnoreCase);
+                using var ts = new TaskService();
+                using var task = ts.GetTask(@"\Microsoft\Windows\DiskCleanup\SilentCleanup");
+                return task != null && !task.Enabled;
             }
             catch
             {
@@ -1162,26 +1143,17 @@ namespace WinThumbsPreloader
 
             try
             {
-                string schtasksExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
-                if (!File.Exists(schtasksExe))
+                using var ts = new TaskService();
+                using var task = ts.GetTask(@"\Microsoft\Windows\DiskCleanup\SilentCleanup");
+                if (task == null)
                     return false;
 
-                string flag = disable ? "/Disable" : "/Enable";
-                using Process? proc = Process.Start(new ProcessStartInfo
-                {
-                    FileName = schtasksExe,
-                    Arguments = $@"/Change /TN ""\Microsoft\Windows\DiskCleanup\SilentCleanup"" {flag}",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                });
+                bool desiredEnabled = !disable;
+                if (task.Enabled == desiredEnabled)
+                    return true;
 
-                if (proc == null)
-                    return false;
-
-                proc.WaitForExit(4000);
-                return proc.ExitCode == 0;
+                task.Enabled = desiredEnabled;
+                return task.Enabled == desiredEnabled;
             }
             catch
             {

@@ -84,7 +84,6 @@ Source: "{#MyCodecsDir}\PDFIUM-LICENSE.txt"; DestDir: "{app}\Codecs"; Flags: ign
 ; WebView2 bindings and embedded WebUI static assets
 Source: "{#MyAppReleaseDirectory}\Microsoft.Web.WebView2.Core.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\Microsoft.Web.WebView2.WinForms.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyAppReleaseDirectory}\Microsoft.Web.WebView2.Wpf.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppReleaseDirectory}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#MyAppReleaseDirectory}\runtimes\win-x64\native\WebView2Loader.dll"; DestDir: "{app}\runtimes\win-x64\native"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#MyWebUiDir}\*"; DestDir: "{app}\wwwroot"; Flags: ignoreversion recursesubdirs createallsubdirs

@@ -480,6 +480,15 @@ namespace WinThumbsPreloader.Services
                     triggerStart = triggerStart.AddDays(1);
 
                 string exePath = Environment.ProcessPath ?? System.Windows.Forms.Application.ExecutablePath;
+                if (!PathSecurity.ValidateScheduledTaskExecutablePath(exePath))
+                {
+                    return new ScheduleActionResult
+                    {
+                        Ok = false,
+                        Message = "Refusing to register scheduled task: executable path failed safety checks."
+                    };
+                }
+
                 string description = string.IsNullOrWhiteSpace(request.Description)
                     ? DefaultTaskDescription
                     : request.Description.Trim();
@@ -632,7 +641,7 @@ namespace WinThumbsPreloader.Services
             {
                 if (!taskSchedulerFound)
                 {
-                    Process.Start(new ProcessStartInfo
+                    using var proc = Process.Start(new ProcessStartInfo
                     {
                         FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "taskschd.msc"),
                         UseShellExecute = true

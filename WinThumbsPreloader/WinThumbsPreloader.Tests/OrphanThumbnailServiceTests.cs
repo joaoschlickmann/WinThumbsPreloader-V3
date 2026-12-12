@@ -725,5 +725,107 @@ namespace WinThumbsPreloader.Tests
             OrphanJobStatus status2 = await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("completed", status2.State);
         }
+
+        [Fact]
+        public async Task AnalyzeAsync_Win32ErrorFileNotFoundAndEndOfPass1VolumeDisconnect_PromoteFailClosed()
+        {
+            const ulong hMissingOnDisconnected = 0x8001UL;
+            const ulong hModifiedVanishedOnDisconnect = 0x8002UL;
+            WriteSyntheticThumbCache(_cacheDir,
+                (hMissingOnDisconnected, 128, 1),
+                (hModifiedVanishedOnDisconnect, 128, 2));
+
+            var usbVolA = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{80010001-1111-2222-3333-444444444444}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"K:\",
+                DriveLetter = "K:"
+            };
+
+            var usbVolB = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{80020002-1111-2222-3333-444444444444}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"L:\",
+                DriveLetter = "L:"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { usbVolA, usbVolB }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hMissingOnDisconnected, VolumeId = usbVolA.VolumeId, RelativePath = @"Pics\a.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hModifiedVanishedOnDisconnect, VolumeId = usbVolB.VolumeId, RelativePath = @"Pics\b.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider
+            {
+                IsMountedAndMatchingPredicate = v => false
+            };
+            volumes.Volumes.Add(usbVolA);
+            volumes.Volumes.Add(usbVolB);
+
+            var probe = new FakeFileMetadataProbe();
+            // VolA returns ERROR_FILE_NOT_FOUND (2), not only 3
+            probe.SetResult(@"K:\Pics\a.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+            // VolB exists on initial basic probe with changed mtime, then vanishes (NotFound) on liveId probe
+            probe.SetHandler(@"L:\Pics\b.jpg", wantLiveId => wantLiveId
+                ? new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 }
+                : new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 + 9999 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+            Assert.Equal(2, report.ProtectedOfflineCount);
+            Assert.Contains(report.Volumes, v => v.VolumeId == usbVolA.VolumeId && v.PromotedFailClosed);
+            Assert.Contains(report.Volumes, v => v.VolumeId == usbVolB.VolumeId && v.PromotedFailClosed);
+        }
+
+        [Fact]
+        public async Task WindowsFileMetadataProbe_ReusesSingleStaWorkerThreadAcrossSessionAndHandlesLongPaths()
+        {
+            string longSub = Path.Combine(_tempDir, new string('a', 110), new string('b', 110), new string('c', 50));
+            Directory.CreateDirectory(longSub);
+
+            var files = new List<string>();
+            byte[] bmpBytes;
+            using (var bmp = new System.Drawing.Bitmap(32, 32))
+            using (var ms = new MemoryStream())
+            {
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Bmp);
+                bmpBytes = ms.ToArray();
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                string filePath = Path.Combine(longSub, $"sample_{i}.bmp");
+                File.WriteAllBytes(filePath, bmpBytes);
+                files.Add(filePath);
+            }
+
+            Assert.True(files[0].Length >= 260, $"Expected >=260 char path, got {files[0].Length}");
+
+            var probe = new WindowsFileMetadataProbe();
+            using IFileMetadataProbeSession session = probe.BeginSession();
+
+            FileProbeResult[] results = await Task.Run(() =>
+            {
+                return files.Select(f => session.Probe(f, expectDirectory: false, computeLiveCacheId: true)).ToArray();
+            });
+
+            Assert.All(results, r =>
+            {
+                Assert.Equal(FileProbeOutcome.Exists, r.Outcome);
+                Assert.True(r.LastWriteUtcTicks > 0);
+            });
+
+            var typedSession = Assert.IsType<WindowsFileMetadataProbe.Session>(session);
+            Assert.Equal(1, typedSession.SpawnedStaThreadCount);
+        }
     }
 }

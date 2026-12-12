@@ -221,15 +221,26 @@ namespace WinThumbsPreloader.Services
                     }
 
                     bool isDriveRoot = IsDriveRootPath(root);
+                    var resolvedDirCache = new ConcurrentDictionary<string, Lazy<(VolumeDescriptor Volume, string ParentRelativePath)?>>(
+                        StringComparer.OrdinalIgnoreCase);
 
                     // Pre-warm timestamp index for the primary root volume before scanning
                     string? rootCanonical = canonicalDirCache.GetOrAdd(root, static p => TryResolveCatalogPathForVolume(p));
                     if (!string.IsNullOrWhiteSpace(rootCanonical))
                     {
-                        ResolvedVolumePath? rootVol = _volumeProvider.ResolvePathToVolume(rootCanonical, snapshot);
-                        if (rootVol != null && !string.IsNullOrWhiteSpace(rootVol.Volume.VolumeId))
+                        var rootEntry = resolvedDirCache.GetOrAdd(
+                            rootCanonical,
+                            dir => new Lazy<(VolumeDescriptor Volume, string ParentRelativePath)?>(() =>
+                            {
+                                ResolvedVolumePath? rVol = _volumeProvider.ResolvePathToVolume(dir, snapshot);
+                                return rVol != null && !string.IsNullOrWhiteSpace(rVol.Volume.VolumeId)
+                                    ? (rVol.Volume, rVol.RelativePath.TrimEnd('\\'))
+                                    : null;
+                            }, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+                        if (rootEntry.HasValue)
                         {
-                            _ = GetExistingTimestampsForVolume(rootVol.Volume.VolumeId);
+                            _ = GetExistingTimestampsForVolume(rootEntry.Value.Volume.VolumeId);
                         }
                     }
 
@@ -332,6 +343,7 @@ namespace WinThumbsPreloader.Services
                             writeChannel.Writer,
                             snapshot,
                             canonicalDirCache,
+                            resolvedDirCache,
                             GetExistingTimestampsForVolume,
                             touchedVolumes,
                             itemPath =>
@@ -519,6 +531,7 @@ namespace WinThumbsPreloader.Services
             ChannelWriter<QueuedCatalogWrite> writeWriter,
             IReadOnlyList<VolumeDescriptor> snapshot,
             ConcurrentDictionary<string, string?> canonicalDirCache,
+            ConcurrentDictionary<string, Lazy<(VolumeDescriptor Volume, string ParentRelativePath)?>> resolvedDirCache,
             Func<string, Dictionary<string, long>> getExistingTimestampsForVolume,
             ConcurrentDictionary<string, byte> touchedVolumes,
             Action<string> onScannedItem,
@@ -556,45 +569,65 @@ namespace WinThumbsPreloader.Services
                             if (HasCloudPlaceholderOrReparseAttribute(item.Attributes))
                                 continue;
 
-                            string? pathForVolume;
+                            VolumeDescriptor? vol;
+                            string relativePath;
+
+                            (VolumeDescriptor Volume, string ParentRelativePath)? ResolveDirectoryCached(string canonicalDir)
+                            {
+                                return resolvedDirCache.GetOrAdd(
+                                    canonicalDir,
+                                    dir => new Lazy<(VolumeDescriptor Volume, string ParentRelativePath)?>(() =>
+                                    {
+                                        ResolvedVolumePath? resolvedDir = _volumeProvider.ResolvePathToVolume(dir, snapshot);
+                                        if (resolvedDir == null || string.IsNullOrWhiteSpace(resolvedDir.Volume.VolumeId))
+                                            return null;
+
+                                        return (resolvedDir.Volume, resolvedDir.RelativePath.TrimEnd('\\'));
+                                    }, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+                            }
+
                             if (item.IsDirectory)
                             {
-                                pathForVolume = canonicalDirCache.GetOrAdd(
+                                string? pathForVolume = canonicalDirCache.GetOrAdd(
                                     item.FullPath,
                                     static p => TryResolveCatalogPathForVolume(p));
+                                if (string.IsNullOrWhiteSpace(pathForVolume))
+                                    continue;
+
+                                var resolvedDir = ResolveDirectoryCached(pathForVolume);
+                                if (resolvedDir == null)
+                                    continue;
+
+                                vol = resolvedDir.Value.Volume;
+                                relativePath = resolvedDir.Value.ParentRelativePath;
                             }
                             else
                             {
-                                string? parentDir = item.ParentDirectory ?? Path.GetDirectoryName(item.FullPath);
+                                string? parentDir = !string.IsNullOrEmpty(item.ParentDirectory)
+                                    ? item.ParentDirectory
+                                    : Path.GetDirectoryName(item.FullPath);
                                 string? canonicalParent = !string.IsNullOrEmpty(parentDir)
                                     ? canonicalDirCache.GetOrAdd(parentDir, static p => TryResolveCatalogPathForVolume(p))
                                     : null;
 
-                                if (canonicalParent == null)
-                                {
-                                    pathForVolume = null;
-                                }
-                                else if (string.Equals(canonicalParent, parentDir, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    pathForVolume = item.FullPath;
-                                }
-                                else
-                                {
-                                    string leaf = !string.IsNullOrEmpty(item.RelativeName)
-                                        ? item.RelativeName
-                                        : Path.GetFileName(item.FullPath);
-                                    pathForVolume = Path.Combine(canonicalParent, leaf);
-                                }
+                                if (string.IsNullOrWhiteSpace(canonicalParent))
+                                    continue;
+
+                                var cachedDir = ResolveDirectoryCached(canonicalParent);
+                                if (cachedDir == null)
+                                    continue;
+
+                                vol = cachedDir.Value.Volume;
+                                string leaf = !string.IsNullOrEmpty(item.RelativeName)
+                                    ? item.RelativeName
+                                    : Path.GetFileName(item.FullPath);
+                                if (string.IsNullOrEmpty(leaf))
+                                    continue;
+
+                                string parentRel = cachedDir.Value.ParentRelativePath;
+                                relativePath = string.IsNullOrEmpty(parentRel) ? leaf : $"{parentRel}\\{leaf}";
                             }
 
-                            if (string.IsNullOrWhiteSpace(pathForVolume))
-                                continue;
-
-                            ResolvedVolumePath? resolved = _volumeProvider.ResolvePathToVolume(pathForVolume, snapshot);
-                            if (resolved == null || string.IsNullOrWhiteSpace(resolved.Volume.VolumeId))
-                                continue;
-
-                            VolumeDescriptor vol = resolved.Volume;
                             long writeTicks = item.LastWriteUtcTicks > 0
                                 ? item.LastWriteUtcTicks
                                 : ReadLastWriteUtcTicks(item.FullPath, item.IsDirectory);
@@ -602,7 +635,7 @@ namespace WinThumbsPreloader.Services
                             if (!item.IsDirectory)
                             {
                                 Dictionary<string, long> existing = getExistingTimestampsForVolume(vol.VolumeId);
-                                if (existing.TryGetValue(resolved.RelativePath, out long prevTicks) && prevTicks == writeTicks)
+                                if (existing.TryGetValue(relativePath, out long prevTicks) && prevTicks == writeTicks)
                                 {
                                     touchedVolumes.TryAdd(vol.VolumeId, 0);
                                     onSkippedUnchanged();
@@ -624,7 +657,7 @@ namespace WinThumbsPreloader.Services
                             {
                                 CacheHash = cacheHash,
                                 VolumeId = vol.VolumeId,
-                                RelativePath = resolved.RelativePath,
+                                RelativePath = relativePath,
                                 IsDirectory = item.IsDirectory,
                                 LastWriteUtcTicks = writeTicks,
                                 LastSeenUtcTicks = DateTime.UtcNow.Ticks

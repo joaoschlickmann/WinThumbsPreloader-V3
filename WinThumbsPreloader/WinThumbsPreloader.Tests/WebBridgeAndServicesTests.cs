@@ -719,5 +719,149 @@ namespace WinThumbsPreloader.Tests
             Assert.False(deleteRes.Ok);
             Assert.Contains("reparse", deleteRes.Message, StringComparison.OrdinalIgnoreCase);
         }
+
+        [Theory]
+        [InlineData("schedule.saveTask", """{"hour":"not-a-number"}""")]
+        [InlineData("preload.start", """{"recursive":"wrong"}""")]
+        [InlineData("optimizer.apply", """{"profile":{"iconCacheSizeKb":"bad"}}""")]
+        public async Task WebBridge_MalformedTypedPayload_ReturnsInvalidPayload(string cmd, string payloadJson)
+        {
+            WebBridge bridge = CreateBridge();
+            string raw = $"{{\"id\":\"mal\",\"cmd\":\"{cmd}\",\"payload\":{payloadJson}}}";
+            string resp = await bridge.HandleMessageJsonAsync(raw, WebBridge.TrustedOrigin + "/index.html");
+
+            using JsonDocument doc = JsonDocument.Parse(resp);
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("invalid_payload", doc.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+
+        [Theory]
+        [InlineData("preload.exportPaths", "paths")]
+        [InlineData("preload.start", "paths")]
+        [InlineData("preload.savePreset", "paths")]
+        [InlineData("schedule.saveTask", "customPaths")]
+        [InlineData("schedule.saveTask", "drives")]
+        public async Task WebBridge_ExcessiveStringArrayLength_ReturnsInvalidPayload(string cmd, string arrayProp)
+        {
+            var bridge = new WebBridge(
+                new CacheService(),
+                new PreloadService(),
+                new ScheduleService(),
+                new SettingsService(),
+                new OptimizerService(),
+                new CodecsService(),
+                new UpdateService(),
+                uiInvokeAsync: _ => Task.FromResult<object?>(null));
+
+            string itemsJson = string.Join(",", Enumerable.Repeat("\"Z:\\\\Invalid\"", 2049));
+            string raw = $"{{\"id\":\"arr\",\"cmd\":\"{cmd}\",\"payload\":{{\"{arrayProp}\":[{itemsJson}]}}}}";
+            string resp = await bridge.HandleMessageJsonAsync(raw, WebBridge.TrustedOrigin + "/index.html");
+
+            using JsonDocument doc = JsonDocument.Parse(resp);
+            Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("invalid_payload", doc.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+
+        [Fact]
+        public async Task WebBridge_ExecuteProgressOperationAsync_SuppressesProgressAfterCompletion()
+        {
+            var events = new List<string>();
+            var eventsSync = new object();
+            var bridge = new WebBridge(
+                new CacheService(),
+                new PreloadService(),
+                new ScheduleService(),
+                new SettingsService(),
+                new OptimizerService(),
+                new CodecsService(),
+                new UpdateService(),
+                emitEventAsync: json =>
+                {
+                    lock (eventsSync)
+                    {
+                        events.Add(json);
+                    }
+                    return Task.CompletedTask;
+                });
+
+            IProgress<int>? capturedProgress = null;
+            await bridge.ExecuteProgressOperationAsync<string>(
+                "backup",
+                progress =>
+                {
+                    capturedProgress = progress;
+                    progress.Report(25);
+                    return Task.FromResult("ok");
+                });
+
+            // Simulate a late asynchronous Progress<int> tick firing after operation completion.
+            Assert.NotNull(capturedProgress);
+            capturedProgress!.Report(99);
+            await Task.Delay(50);
+
+            int doneTrueIndex = -1;
+            int doneFalseAfterCompletion = 0;
+            lock (eventsSync)
+            {
+                for (int i = 0; i < events.Count; i++)
+                {
+                    using JsonDocument doc = JsonDocument.Parse(events[i]);
+                    if (doc.RootElement.GetProperty("event").GetString() != "cache:progress")
+                        continue;
+
+                    bool done = doc.RootElement.GetProperty("payload").GetProperty("done").GetBoolean();
+                    if (done)
+                    {
+                        doneTrueIndex = i;
+                    }
+                    else if (doneTrueIndex >= 0)
+                    {
+                        doneFalseAfterCompletion++;
+                    }
+                }
+            }
+
+            Assert.True(doneTrueIndex >= 0, "Expected terminal done:true cache:progress event.");
+            Assert.Equal(0, doneFalseAfterCompletion);
+        }
+
+        [Fact]
+        public void OptimizerService_UnregisterContextMenu_ReportsFailureMessageWhenRegistryDeleteFails()
+        {
+            var svc = new OptimizerService();
+            OptimizerActionResult failRes = svc.UnregisterContextMenuCore(() => false);
+            Assert.False(failRes.Ok);
+            Assert.DoesNotContain("has been removed", failRes.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Failed", failRes.Message, StringComparison.OrdinalIgnoreCase);
+
+            OptimizerActionResult okRes = svc.UnregisterContextMenuCore(() => true);
+            Assert.True(okRes.Ok);
+            Assert.Contains("has been removed", okRes.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void PathSecurity_ValidateScheduledTaskExecutablePath_RejectsEmptyNonExeAndJunction()
+        {
+            Assert.False(PathSecurity.ValidateScheduledTaskExecutablePath(null));
+            Assert.False(PathSecurity.ValidateScheduledTaskExecutablePath("   "));
+
+            string txtFile = Path.Combine(_tempDir, "not_an_exe.txt");
+            File.WriteAllText(txtFile, "dummy");
+            Assert.False(PathSecurity.ValidateScheduledTaskExecutablePath(txtFile));
+
+            string realDir = Path.Combine(_tempDir, "RealExeDir");
+            Directory.CreateDirectory(realDir);
+            string realExe = Path.Combine(realDir, "app.exe");
+            File.WriteAllBytes(realExe, new byte[] { 0x4D, 0x5A });
+            Assert.True(PathSecurity.ValidateScheduledTaskExecutablePath(realExe));
+
+            string missingExe = Path.Combine(realDir, "missing.exe");
+            Assert.False(PathSecurity.ValidateScheduledTaskExecutablePath(missingExe));
+
+            string junctionDir = Path.Combine(_tempDir, "JunctionExeDir");
+            CreateNtfsJunction(junctionDir, realDir);
+            string junctionExe = Path.Combine(junctionDir, "app.exe");
+            Assert.False(PathSecurity.ValidateScheduledTaskExecutablePath(junctionExe));
+        }
     }
 }

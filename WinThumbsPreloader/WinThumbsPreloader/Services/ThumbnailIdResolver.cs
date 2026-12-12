@@ -162,6 +162,14 @@ namespace WinThumbsPreloader.Services
             private readonly Queue<string> _parentInsertionOrder = new();
             private bool _disposed;
 
+            public ShellIdSession()
+            {
+                if (System.Threading.Thread.CurrentThread.GetApartmentState() != System.Threading.ApartmentState.STA)
+                {
+                    throw new InvalidOperationException("ShellIdSession must be constructed on an STA thread.");
+                }
+            }
+
             public bool TryGetThumbnailCacheIdFast(
                 string fullPath,
                 string? parentDirectory,

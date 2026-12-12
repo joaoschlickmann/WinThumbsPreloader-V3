@@ -55,6 +55,9 @@ namespace WinThumbsPreloader
                 p += "\\";
             }
 
+            if (p.StartsWith(@"\\.\", StringComparison.Ordinal))
+                return null;
+
             // Trim trailing slash on UNC paths except when it's just \\server\share\
             if (IsUncPath(p))
             {
@@ -94,7 +97,19 @@ namespace WinThumbsPreloader
             if (string.IsNullOrWhiteSpace(path))
                 return false;
 
-            return path.StartsWith(@"\\", StringComparison.Ordinal);
+            if (!path.StartsWith(@"\\", StringComparison.Ordinal))
+                return false;
+
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                path.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return true;
         }
 
         public static bool IsNetworkOrMappedPath(string? path)

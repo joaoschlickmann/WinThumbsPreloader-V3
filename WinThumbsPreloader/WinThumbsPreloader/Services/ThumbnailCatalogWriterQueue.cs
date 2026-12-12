@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -16,7 +15,7 @@ namespace WinThumbsPreloader.Services
         ulong CacheHash,
         bool IsDirectory,
         long LastWriteUtcTicks,
-        long EnqueuedSeq);
+        long EnqueuedSeq = 0);
 
     /// <summary>
     /// Bounded asynchronous writer queue that batches passive thumbnail cache observations
@@ -27,7 +26,13 @@ namespace WinThumbsPreloader.Services
     {
         public const int DefaultCapacity = 8192;
         public const int DefaultBatchSize = 500;
-        private static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(500);
+        public const int DefaultCoalesceWindowMs = 500;
+        private const int SessionIdleDisposeMs = 2000;
+
+        private readonly record struct QueueCommand(
+            CatalogObservation Observation,
+            bool HasObservation,
+            TaskCompletionSource<bool>? FlushBarrier);
 
         private static readonly Lazy<ThumbnailCatalogWriterQueue> LazyDefault =
             new Lazy<ThumbnailCatalogWriterQueue>(() => new ThumbnailCatalogWriterQueue(
@@ -46,32 +51,43 @@ namespace WinThumbsPreloader.Services
 
         private readonly ThumbnailCatalogStore _store;
         private readonly IVolumeIdentityProvider _volumeProvider;
-        private readonly Channel<CatalogObservation> _channel;
-        private readonly ConcurrentQueue<(long TargetSeq, TaskCompletionSource Waiter)> _flushWaiters = new();
-        private readonly SemaphoreSlim _wakeSignal = new(0, 1);
+        private readonly int _capacity;
+        private readonly int _coalesceWindowMs;
+        private readonly Channel<QueueCommand> _channel;
         private readonly object _volumeCacheSync = new();
-        private readonly CancellationTokenSource _disposeCts = new();
+        private readonly object _lifecycleSync = new();
         private readonly Task _consumerTask;
 
         private IReadOnlyList<VolumeDescriptor>? _cachedSnapshot;
         private long _cachedSnapshotTickMs;
-        private long _enqueuedSeq;
-        private long _committedSeq;
-        private int _inFlightEnqueues;
+        private int _queuedObservations;
+        private long _committedBatchCount;
         private int _disposed;
+
+        internal long CommittedBatchCount => Volatile.Read(ref _committedBatchCount);
 
         public ThumbnailCatalogWriterQueue(
             ThumbnailCatalogStore store,
             IVolumeIdentityProvider volumeProvider,
             int capacity = DefaultCapacity)
+            : this(store, volumeProvider, capacity, DefaultCoalesceWindowMs)
+        {
+        }
+
+        internal ThumbnailCatalogWriterQueue(
+            ThumbnailCatalogStore store,
+            IVolumeIdentityProvider volumeProvider,
+            int capacity,
+            int coalesceWindowMs)
         {
             _store = store ?? throw new ArgumentNullException(nameof(store));
             _volumeProvider = volumeProvider ?? throw new ArgumentNullException(nameof(volumeProvider));
-            _channel = Channel.CreateBounded<CatalogObservation>(new BoundedChannelOptions(Math.Max(64, capacity))
+            _capacity = Math.Max(64, capacity);
+            _coalesceWindowMs = Math.Clamp(coalesceWindowMs, 10, 5000);
+            _channel = Channel.CreateUnbounded<QueueCommand>(new UnboundedChannelOptions
             {
                 SingleReader = true,
-                SingleWriter = false,
-                FullMode = BoundedChannelFullMode.DropOldest
+                SingleWriter = false
             });
 
             _consumerTask = Task.Run(ConsumeLoopAsync);
@@ -86,18 +102,21 @@ namespace WinThumbsPreloader.Services
                 return;
             }
 
-            Interlocked.Increment(ref _inFlightEnqueues);
-            try
+            if (Volatile.Read(ref _queuedObservations) >= _capacity)
+                return;
+
+            lock (_lifecycleSync)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                if (_disposed != 0)
                     return;
 
-                long seq = Interlocked.Increment(ref _enqueuedSeq);
-                _channel.Writer.TryWrite(new CatalogObservation(fullPath, cacheHash, isDirectory, lastWriteUtcTicks, seq));
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _inFlightEnqueues);
+                if (_channel.Writer.TryWrite(new QueueCommand(
+                    new CatalogObservation(fullPath, cacheHash, isDirectory, lastWriteUtcTicks),
+                    HasObservation: true,
+                    FlushBarrier: null)))
+                {
+                    Interlocked.Increment(ref _queuedObservations);
+                }
             }
         }
 
@@ -106,30 +125,24 @@ namespace WinThumbsPreloader.Services
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-            long targetSeq = Interlocked.Read(ref _enqueuedSeq);
-            if (Interlocked.Read(ref _committedSeq) >= targetSeq &&
-                _channel.Reader.Count == 0 &&
-                Volatile.Read(ref _inFlightEnqueues) == 0)
+            var barrier = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool written = false;
+
+            lock (_lifecycleSync)
             {
+                if (_disposed != 0)
+                    return;
+
+                written = _channel.Writer.TryWrite(new QueueCommand(default, HasObservation: false, FlushBarrier: barrier));
+            }
+
+            if (!written)
                 return;
-            }
 
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _flushWaiters.Enqueue((targetSeq, tcs));
-            TryPulseWakeSignal();
-
-            using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
-            using var reg = linked.Token.Register(() => tcs.TrySetCanceled(linked.Token));
-
-            await tcs.Task.ConfigureAwait(false);
-        }
-
-        private void TryPulseWakeSignal()
-        {
-            if (_wakeSignal.CurrentCount == 0)
-            {
-                try { _wakeSignal.Release(); } catch (SemaphoreFullException) { }
-            }
+            if (cancellationToken.CanBeCanceled)
+                await barrier.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            else
+                await barrier.Task.ConfigureAwait(false);
         }
 
         public void InvalidateVolumeCache()
@@ -144,72 +157,136 @@ namespace WinThumbsPreloader.Services
         private async Task ConsumeLoopAsync()
         {
             var batch = new List<CatalogObservation>(DefaultBatchSize);
-            bool batchCommitted = true;
-            CancellationToken ct = _disposeCts.Token;
+            var barriers = new List<TaskCompletionSource<bool>>();
+            ThumbnailCatalogStore.BulkUpsertSession? session = null;
+
+            void CommitAndReleaseBarriers()
+            {
+                try
+                {
+                    if (batch.Count > 0)
+                    {
+                        FlushBatch(batch, ref session, CancellationToken.None);
+                        batch.Clear();
+                    }
+                }
+                finally
+                {
+                    if (barriers.Count > 0)
+                    {
+                        foreach (TaskCompletionSource<bool> barrier in barriers)
+                        {
+                            barrier.TrySetResult(true);
+                        }
+                        barriers.Clear();
+                    }
+                }
+            }
 
             try
             {
-                while (!ct.IsCancellationRequested)
+                while (true)
                 {
                     batch.Clear();
-                    batchCommitted = true;
+                    barriers.Clear();
 
-                    if (!_channel.Reader.TryRead(out CatalogObservation first))
+                    if (!_channel.Reader.TryRead(out QueueCommand first))
                     {
-                        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        Task waitReadTask = _channel.Reader.WaitToReadAsync(waitCts.Token).AsTask();
-                        Task waitWakeTask = _wakeSignal.WaitAsync(waitCts.Token);
-
-                        await Task.WhenAny(waitReadTask, waitWakeTask).ConfigureAwait(false);
-                        waitCts.Cancel();
-
-                        if (ct.IsCancellationRequested)
-                            break;
-
-                        if (!_channel.Reader.TryRead(out first))
+                        bool hasMore;
+                        if (session != null)
                         {
-                            if (_channel.Reader.Count == 0 && Volatile.Read(ref _inFlightEnqueues) == 0)
+                            using var idleCts = new CancellationTokenSource(SessionIdleDisposeMs);
+                            try
                             {
-                                long curSeq = Interlocked.Read(ref _enqueuedSeq);
-                                Interlocked.Exchange(ref _committedSeq, curSeq);
-                                CompleteEligibleWaiters(curSeq);
+                                hasMore = await _channel.Reader.WaitToReadAsync(idleCts.Token).ConfigureAwait(false);
                             }
-                            continue;
-                        }
-                    }
-
-                    batchCommitted = false;
-                    batch.Add(first);
-                    long deadlineTick = Environment.TickCount64 + (long)FlushInterval.TotalMilliseconds;
-
-                    while (batch.Count < DefaultBatchSize && Environment.TickCount64 < deadlineTick)
-                    {
-                        if (_channel.Reader.TryRead(out CatalogObservation next))
-                        {
-                            batch.Add(next);
+                            catch (OperationCanceledException)
+                            {
+                                DisposeSessionSafe(ref session);
+                                continue;
+                            }
                         }
                         else
                         {
+                            hasMore = await _channel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+                        }
+
+                        if (!hasMore)
+                            break;
+
+                        if (!_channel.Reader.TryRead(out first))
+                            continue;
+                    }
+
+                    if (first.FlushBarrier != null)
+                    {
+                        barriers.Add(first.FlushBarrier);
+                        while (_channel.Reader.TryRead(out QueueCommand extra))
+                        {
+                            if (extra.FlushBarrier != null)
+                            {
+                                barriers.Add(extra.FlushBarrier);
+                            }
+                            else if (extra.HasObservation)
+                            {
+                                Interlocked.Decrement(ref _queuedObservations);
+                                batch.Add(extra.Observation);
+                                if (batch.Count >= DefaultBatchSize)
+                                    break;
+                            }
+                        }
+
+                        CommitAndReleaseBarriers();
+                        continue;
+                    }
+
+                    if (!first.HasObservation)
+                        continue;
+
+                    Interlocked.Decrement(ref _queuedObservations);
+                    batch.Add(first.Observation);
+
+                    long deadlineTick = Environment.TickCount64 + _coalesceWindowMs;
+                    while (batch.Count < DefaultBatchSize && barriers.Count == 0)
+                    {
+                        while (batch.Count < DefaultBatchSize && _channel.Reader.TryRead(out QueueCommand next))
+                        {
+                            if (next.FlushBarrier != null)
+                            {
+                                barriers.Add(next.FlushBarrier);
+                                break;
+                            }
+
+                            if (next.HasObservation)
+                            {
+                                Interlocked.Decrement(ref _queuedObservations);
+                                batch.Add(next.Observation);
+                            }
+                        }
+
+                        if (batch.Count >= DefaultBatchSize || barriers.Count > 0)
+                            break;
+
+                        long remainingMs = deadlineTick - Environment.TickCount64;
+                        if (remainingMs <= 0)
+                            break;
+
+                        using var coalesceCts = new CancellationTokenSource((int)remainingMs);
+                        try
+                        {
+                            bool hasMoreInWindow = await _channel.Reader.WaitToReadAsync(coalesceCts.Token).ConfigureAwait(false);
+                            if (!hasMoreInWindow)
+                                break;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // Coalescing window elapsed cleanly
                             break;
                         }
                     }
 
-                    FlushBatch(batch, CancellationToken.None);
-                    batchCommitted = true;
-
-                    long maxSeqInBatch = batch[batch.Count - 1].EnqueuedSeq;
-                    if (_channel.Reader.Count == 0 && Volatile.Read(ref _inFlightEnqueues) == 0)
-                    {
-                        long curSeq = Interlocked.Read(ref _enqueuedSeq);
-                        maxSeqInBatch = Math.Max(maxSeqInBatch, curSeq);
-                    }
-                    Interlocked.Exchange(ref _committedSeq, maxSeqInBatch);
-                    CompleteEligibleWaiters(maxSeqInBatch);
+                    CommitAndReleaseBarriers();
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // Graceful shutdown
             }
             catch (Exception ex)
             {
@@ -217,38 +294,44 @@ namespace WinThumbsPreloader.Services
             }
             finally
             {
-                // Drain remaining buffered and any dequeued-but-uncommitted observations on shutdown
                 try
                 {
-                    if (!batchCommitted && batch.Count > 0)
+                    while (_channel.Reader.TryRead(out QueueCommand leftover))
                     {
-                        FlushBatch(batch, CancellationToken.None);
-                    }
-
-                    batch.Clear();
-                    while (_channel.Reader.TryRead(out CatalogObservation leftover))
-                    {
-                        batch.Add(leftover);
-                        if (batch.Count >= DefaultBatchSize)
+                        if (leftover.FlushBarrier != null)
                         {
-                            FlushBatch(batch, CancellationToken.None);
-                            batch.Clear();
+                            barriers.Add(leftover.FlushBarrier);
+                        }
+                        else if (leftover.HasObservation)
+                        {
+                            Interlocked.Decrement(ref _queuedObservations);
+                            batch.Add(leftover.Observation);
+                            if (batch.Count >= DefaultBatchSize)
+                            {
+                                CommitAndReleaseBarriers();
+                            }
                         }
                     }
-                    if (batch.Count > 0)
-                    {
-                        FlushBatch(batch, CancellationToken.None);
-                    }
+
+                    CommitAndReleaseBarriers();
                 }
                 catch { }
-
-                long finalSeq = Interlocked.Read(ref _enqueuedSeq);
-                Interlocked.Exchange(ref _committedSeq, finalSeq);
-                CompleteEligibleWaiters(finalSeq);
+                finally
+                {
+                    foreach (TaskCompletionSource<bool> barrier in barriers)
+                    {
+                        barrier.TrySetResult(true);
+                    }
+                    barriers.Clear();
+                    DisposeSessionSafe(ref session);
+                }
             }
         }
 
-        private void FlushBatch(List<CatalogObservation> batch, CancellationToken cancellationToken)
+        private void FlushBatch(
+            List<CatalogObservation> batch,
+            ref ThumbnailCatalogStore.BulkUpsertSession? session,
+            CancellationToken cancellationToken)
         {
             if (batch.Count == 0)
                 return;
@@ -294,17 +377,30 @@ namespace WinThumbsPreloader.Services
             {
                 try
                 {
-                    _store.UpsertVolumesAndEntriesBatch(uniqueVolumes.Values.ToArray(), upserts.Values.ToArray(), cancellationToken: cancellationToken);
+                    session ??= _store.BeginBulkUpsertSession();
+                    session.CommitBatch(uniqueVolumes.Values.ToArray(), upserts.Values.ToArray(), cancellationToken: cancellationToken);
+                    Interlocked.Increment(ref _committedBatchCount);
                 }
                 catch (OperationCanceledException)
                 {
+                    DisposeSessionSafe(ref session);
                     throw;
                 }
                 catch (Exception ex)
                 {
+                    DisposeSessionSafe(ref session);
                     Logger.WriteLine("ThumbnailCatalogWriterQueue batch commit failed: " + ex.Message, Logger.LoggingFrequency.DebugLogging);
                 }
             }
+        }
+
+        private static void DisposeSessionSafe(ref ThumbnailCatalogStore.BulkUpsertSession? session)
+        {
+            if (session == null)
+                return;
+
+            try { session.Dispose(); } catch { }
+            session = null;
         }
 
         private IReadOnlyList<VolumeDescriptor> GetOrRefreshVolumeSnapshot(CancellationToken cancellationToken)
@@ -339,41 +435,21 @@ namespace WinThumbsPreloader.Services
             }
         }
 
-        private void CompleteEligibleWaiters(long committedSeq)
-        {
-            var deferred = new List<(long TargetSeq, TaskCompletionSource Waiter)>();
-            while (_flushWaiters.TryDequeue(out var item))
-            {
-                if (item.TargetSeq <= committedSeq)
-                {
-                    item.Waiter.TrySetResult();
-                }
-                else
-                {
-                    deferred.Add(item);
-                }
-            }
-
-            foreach (var d in deferred)
-            {
-                _flushWaiters.Enqueue(d);
-            }
-        }
-
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
+            lock (_lifecycleSync)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                    return;
 
-            _channel.Writer.TryComplete();
-            _disposeCts.Cancel();
+                _channel.Writer.TryComplete();
+            }
+
             try
             {
                 _consumerTask.Wait(TimeSpan.FromSeconds(5));
             }
             catch { }
-            _disposeCts.Dispose();
-            _wakeSignal.Dispose();
         }
     }
 }

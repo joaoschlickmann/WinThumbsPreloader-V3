@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -36,9 +37,24 @@ namespace WinThumbsPreloader.Services
         public ulong? LiveCacheId { get; init; }
     }
 
+    public interface IFileMetadataProbeSession : IDisposable
+    {
+        FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId);
+    }
+
     public interface IFileMetadataProbe
     {
         FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId);
+        IFileMetadataProbeSession BeginSession() => new PassthroughProbeSession(this);
+    }
+
+    internal sealed class PassthroughProbeSession : IFileMetadataProbeSession
+    {
+        private readonly IFileMetadataProbe _probe;
+        public PassthroughProbeSession(IFileMetadataProbe probe) => _probe = probe;
+        public FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId) =>
+            _probe.Probe(fullPath, expectDirectory, computeLiveCacheId);
+        public void Dispose() { }
     }
 
     [SupportedOSPlatform("windows")]
@@ -54,7 +70,18 @@ namespace WinThumbsPreloader.Services
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetFileAttributesW(string lpFileName);
 
+        public IFileMetadataProbeSession BeginSession() => new Session(this);
+
         public FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId)
+        {
+            return ProbeCore(fullPath, expectDirectory, computeLiveCacheId, staWorker: null);
+        }
+
+        private FileProbeResult ProbeCore(
+            string fullPath,
+            bool expectDirectory,
+            bool computeLiveCacheId,
+            StaShellIdWorker? staWorker)
         {
             if (string.IsNullOrWhiteSpace(fullPath))
             {
@@ -63,7 +90,8 @@ namespace WinThumbsPreloader.Services
 
             try
             {
-                uint rawAttrs = GetFileAttributesW(fullPath);
+                string win32Path = ToWin32ExtendedPath(fullPath);
+                uint rawAttrs = GetFileAttributesW(win32Path);
                 if (rawAttrs == INVALID_FILE_ATTRIBUTES)
                 {
                     int err = Marshal.GetLastWin32Error();
@@ -105,8 +133,8 @@ namespace WinThumbsPreloader.Services
                 try
                 {
                     mtimeTicks = (attrs & FileAttributes.Directory) != 0
-                        ? Directory.GetLastWriteTimeUtc(fullPath).Ticks
-                        : File.GetLastWriteTimeUtc(fullPath).Ticks;
+                        ? Directory.GetLastWriteTimeUtc(win32Path).Ticks
+                        : File.GetLastWriteTimeUtc(win32Path).Ticks;
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
@@ -120,7 +148,9 @@ namespace WinThumbsPreloader.Services
                 ulong? liveId = null;
                 if (computeLiveCacheId && !isCloudPlaceholder)
                 {
-                    liveId = TryReadLiveCacheIdOnSta(fullPath);
+                    liveId = staWorker != null
+                        ? staWorker.QueryLiveCacheId(fullPath)
+                        : TryReadLiveCacheIdOnSta(fullPath);
                 }
 
                 return new FileProbeResult
@@ -138,6 +168,17 @@ namespace WinThumbsPreloader.Services
                     Win32Error = ex.HResult
                 };
             }
+        }
+
+        private static string ToWin32ExtendedPath(string fullPath)
+        {
+            if (fullPath.Length < 260 || fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+                return fullPath;
+
+            if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+                return @"\\?\UNC\" + fullPath.Substring(2);
+
+            return @"\\?\" + fullPath;
         }
 
         private static ulong? TryReadLiveCacheIdOnSta(string fullPath)
@@ -171,6 +212,160 @@ namespace WinThumbsPreloader.Services
             t.Join();
 
             return ok && result != 0 ? result : null;
+        }
+
+        internal sealed class Session : IFileMetadataProbeSession
+        {
+            private readonly WindowsFileMetadataProbe _owner;
+            private readonly StaShellIdWorker _worker = new();
+
+            internal int SpawnedStaThreadCount => _worker.SpawnedStaThreadCount;
+
+            public Session(WindowsFileMetadataProbe owner) => _owner = owner;
+
+            public FileProbeResult Probe(string fullPath, bool expectDirectory, bool computeLiveCacheId) =>
+                _owner.ProbeCore(fullPath, expectDirectory, computeLiveCacheId, _worker);
+
+            public void Dispose() => _worker.Dispose();
+        }
+
+        private sealed class StaShellIdWorker : IDisposable
+        {
+            private sealed class RequestItem
+            {
+                public readonly string FullPath;
+                public readonly bool AllowSlow;
+                public readonly ManualResetEventSlim Done = new(false);
+                public ulong? Result;
+
+                public RequestItem(string fullPath, bool allowSlow)
+                {
+                    FullPath = fullPath;
+                    AllowSlow = allowSlow;
+                }
+            }
+
+            private readonly object _sync = new();
+            private BlockingCollection<RequestItem>? _queue;
+            private Thread? _staThread;
+            private int _spawnedCount;
+            private bool _disposed;
+
+            public int SpawnedStaThreadCount => Volatile.Read(ref _spawnedCount);
+
+            public ulong? QueryLiveCacheId(string fullPath)
+            {
+                bool allowSlow = !fullPath.StartsWith(@"\\", StringComparison.Ordinal);
+                if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+                {
+                    return ThumbnailIdResolver.TryGetThumbnailCacheId(fullPath, out ulong result, allowSlowFallback: allowSlow) && result != 0
+                        ? result
+                        : null;
+                }
+
+                BlockingCollection<RequestItem> queue = EnsureStarted();
+                var req = new RequestItem(fullPath, allowSlow);
+                try
+                {
+                    if (!queue.TryAdd(req))
+                        return null;
+
+                    req.Done.Wait();
+                    return req.Result;
+                }
+                catch (InvalidOperationException)
+                {
+                    return null;
+                }
+                finally
+                {
+                    req.Done.Dispose();
+                }
+            }
+
+            private BlockingCollection<RequestItem> EnsureStarted()
+            {
+                lock (_sync)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (_queue != null)
+                        return _queue;
+
+                    var q = new BlockingCollection<RequestItem>();
+                    var thread = new Thread(() =>
+                    {
+                        using var shellSession = new ThumbnailIdResolver.ShellIdSession();
+                        try
+                        {
+                            foreach (RequestItem req in q.GetConsumingEnumerable())
+                            {
+                                ulong? resolved = null;
+                                try
+                                {
+                                    string? parentDir = Path.GetDirectoryName(req.FullPath);
+                                    string? relName = Path.GetFileName(req.FullPath);
+                                    bool ok = shellSession.TryGetThumbnailCacheIdFast(req.FullPath, parentDir, relName, out ulong val);
+                                    if (!ok && req.AllowSlow)
+                                    {
+                                        ok = ThumbnailIdResolver.TryGetThumbnailCacheId(req.FullPath, out val, allowSlowFallback: true);
+                                    }
+
+                                    if (ok && val != 0)
+                                        resolved = val;
+                                }
+                                catch
+                                {
+                                    resolved = null;
+                                }
+                                finally
+                                {
+                                    req.Result = resolved;
+                                    try { req.Done.Set(); } catch { }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            ThumbnailPreloader.CleanupCurrentThreadComObjects();
+                        }
+                    })
+                    {
+                        IsBackground = true,
+                        Name = "WTP-OrphanStaProbe"
+                    };
+
+                    thread.SetApartmentState(ApartmentState.STA);
+                    _queue = q;
+                    _staThread = thread;
+                    Interlocked.Increment(ref _spawnedCount);
+                    thread.Start();
+                    return q;
+                }
+            }
+
+            public void Dispose()
+            {
+                BlockingCollection<RequestItem>? queue;
+                Thread? thread;
+                lock (_sync)
+                {
+                    if (_disposed)
+                        return;
+
+                    _disposed = true;
+                    queue = _queue;
+                    thread = _staThread;
+                    _queue = null;
+                    _staThread = null;
+                }
+
+                if (queue != null)
+                {
+                    try { queue.CompleteAdding(); } catch { }
+                    try { thread?.Join(2000); } catch { }
+                    try { queue.Dispose(); } catch { }
+                }
+            }
         }
     }
 
@@ -983,84 +1178,135 @@ namespace WinThumbsPreloader.Services
 
             var promotedFailClosedVolumes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var probeCache = new Dictionary<(string VolumeId, string RelPath, bool ExpectDir, bool NeedLiveId), FileProbeResult>();
+            var candidateOrphanVolumes = new Dictionary<string, VolumeDescriptor>(StringComparer.OrdinalIgnoreCase);
+            var lastRevalidateTickByVol = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+            bool RevalidateVolumeIfNeeded(VolumeDescriptor vol, bool forceImmediate)
+            {
+                long nowTick = Environment.TickCount64;
+                if (!forceImmediate &&
+                    lastRevalidateTickByVol.TryGetValue(vol.VolumeId, out long prevTick) &&
+                    (nowTick - prevTick) < 250)
+                {
+                    return true;
+                }
+
+                lastRevalidateTickByVol[vol.VolumeId] = nowTick;
+                return _volumeProvider.IsVolumeStillMountedAndMatching(vol);
+            }
 
             // Pass 1: Probe every cataloged candidate residing on currently online, non-pinned volumes.
-            // Any transient error promotes that entire volume to ProtectedOffline (fail-closed).
+            // Any transient error or volume identity/mount loss promotes that entire volume to ProtectedOffline (fail-closed).
             int hashIdx = 0;
             int totalHashCount = Math.Max(1, entriesByHash.Count);
 
-            foreach (var kvp in entriesByHash)
+            using (IFileMetadataProbeSession probeSession = _fileProbe.BeginSession())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                hashIdx++;
-                if (hashIdx % 250 == 0)
+                foreach (var kvp in entriesByHash)
                 {
-                    int pct = 35 + (hashIdx * 40) / totalHashCount;
-                    progress?.Report((Math.Clamp(pct, 35, 75), "Verifying cataloged files..."));
-                }
-
-                foreach (CatalogEntryRecord entry in kvp.Value)
-                {
-                    if (promotedFailClosedVolumes.ContainsKey(entry.VolumeId))
-                        continue;
-
-                    catalogVolById.TryGetValue(entry.VolumeId, out CatalogVolumeRecord? catVol);
-                    liveById.TryGetValue(entry.VolumeId, out VolumeDescriptor? liveVol);
-
-                    if ((catVol != null && catVol.IsPinned) ||
-                        liveVol == null ||
-                        liveVol.Status != VolumeProbeStatus.Online)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    hashIdx++;
+                    if (hashIdx % 250 == 0)
                     {
-                        continue;
+                        int pct = 35 + (hashIdx * 40) / totalHashCount;
+                        progress?.Report((Math.Clamp(pct, 35, 75), "Verifying cataloged files..."));
                     }
 
-                    string? fullPath = _volumeProvider.ResolveRelativePathOnMountedVolume(liveVol, entry.RelativePath);
-                    if (fullPath == null)
+                    foreach (CatalogEntryRecord entry in kvp.Value)
                     {
-                        promotedFailClosedVolumes[entry.VolumeId] = "Unable to safely map path onto mounted volume.";
-                        continue;
-                    }
+                        if (promotedFailClosedVolumes.ContainsKey(entry.VolumeId))
+                            continue;
 
-                    var basicKey = (entry.VolumeId, entry.RelativePath, entry.IsDirectory, false);
-                    if (!probeCache.TryGetValue(basicKey, out FileProbeResult? basicProbe))
-                    {
-                        basicProbe = _fileProbe.Probe(fullPath, entry.IsDirectory, computeLiveCacheId: false);
-                        probeCache[basicKey] = basicProbe;
-                    }
+                        catalogVolById.TryGetValue(entry.VolumeId, out CatalogVolumeRecord? catVol);
+                        liveById.TryGetValue(entry.VolumeId, out VolumeDescriptor? liveVol);
 
-                    if (basicProbe.Outcome == FileProbeOutcome.TransientError)
-                    {
-                        promotedFailClosedVolumes[entry.VolumeId] =
-                            $"Fail-closed after error {basicProbe.Win32Error}: {FormatErrorDescription(basicProbe.Win32Error)}";
-                        continue;
-                    }
-
-                    if (basicProbe.Outcome == FileProbeOutcome.NotFound &&
-                        basicProbe.Win32Error == 3 &&
-                        !_volumeProvider.IsVolumeStillMountedAndMatching(liveVol))
-                    {
-                        promotedFailClosedVolumes[entry.VolumeId] =
-                            "Volume disconnected or changed identity during analysis; promoted fail-closed.";
-                        continue;
-                    }
-
-                    // If file still exists and LastWriteTimeUtc changed since cataloged, query live PKEY_ThumbnailCacheId
-                    if (basicProbe.Outcome == FileProbeOutcome.Exists &&
-                        basicProbe.LastWriteUtcTicks != entry.LastWriteUtcTicks)
-                    {
-                        var liveIdKey = (entry.VolumeId, entry.RelativePath, entry.IsDirectory, true);
-                        if (!probeCache.TryGetValue(liveIdKey, out FileProbeResult? liveIdProbe))
+                        if ((catVol != null && catVol.IsPinned) ||
+                            liveVol == null ||
+                            liveVol.Status != VolumeProbeStatus.Online)
                         {
-                            liveIdProbe = _fileProbe.Probe(fullPath, entry.IsDirectory, computeLiveCacheId: true);
-                            probeCache[liveIdKey] = liveIdProbe;
+                            continue;
                         }
 
-                        if (liveIdProbe.Outcome == FileProbeOutcome.TransientError)
+                        string? fullPath = _volumeProvider.ResolveRelativePathOnMountedVolume(liveVol, entry.RelativePath);
+                        if (fullPath == null)
+                        {
+                            promotedFailClosedVolumes[entry.VolumeId] = "Unable to safely map path onto mounted volume.";
+                            continue;
+                        }
+
+                        var basicKey = (entry.VolumeId, entry.RelativePath, entry.IsDirectory, false);
+                        if (!probeCache.TryGetValue(basicKey, out FileProbeResult? basicProbe))
+                        {
+                            basicProbe = probeSession.Probe(fullPath, entry.IsDirectory, computeLiveCacheId: false);
+                            probeCache[basicKey] = basicProbe;
+                        }
+
+                        if (basicProbe.Outcome == FileProbeOutcome.TransientError)
                         {
                             promotedFailClosedVolumes[entry.VolumeId] =
-                                $"Fail-closed after property read error {liveIdProbe.Win32Error}.";
+                                $"Fail-closed after error {basicProbe.Win32Error}: {FormatErrorDescription(basicProbe.Win32Error)}";
+                            continue;
+                        }
+
+                        if (basicProbe.Outcome == FileProbeOutcome.NotFound)
+                        {
+                            candidateOrphanVolumes[entry.VolumeId] = liveVol;
+                            if ((basicProbe.Win32Error == 2 || basicProbe.Win32Error == 3) &&
+                                !RevalidateVolumeIfNeeded(liveVol, forceImmediate: basicProbe.Win32Error == 3))
+                            {
+                                promotedFailClosedVolumes[entry.VolumeId] =
+                                    "Volume disconnected or changed identity during analysis; promoted fail-closed.";
+                            }
+                            continue;
+                        }
+
+                        // If file still exists and LastWriteTimeUtc changed since cataloged, query live PKEY_ThumbnailCacheId
+                        if (basicProbe.Outcome == FileProbeOutcome.Exists &&
+                            basicProbe.LastWriteUtcTicks != entry.LastWriteUtcTicks)
+                        {
+                            var liveIdKey = (entry.VolumeId, entry.RelativePath, entry.IsDirectory, true);
+                            if (!probeCache.TryGetValue(liveIdKey, out FileProbeResult? liveIdProbe))
+                            {
+                                liveIdProbe = probeSession.Probe(fullPath, entry.IsDirectory, computeLiveCacheId: true);
+                                probeCache[liveIdKey] = liveIdProbe;
+                            }
+
+                            if (liveIdProbe.Outcome == FileProbeOutcome.TransientError)
+                            {
+                                promotedFailClosedVolumes[entry.VolumeId] =
+                                    $"Fail-closed after property read error {liveIdProbe.Win32Error}.";
+                            }
+                            else if (liveIdProbe.Outcome == FileProbeOutcome.NotFound)
+                            {
+                                candidateOrphanVolumes[entry.VolumeId] = liveVol;
+                                if (!RevalidateVolumeIfNeeded(liveVol, forceImmediate: true))
+                                {
+                                    promotedFailClosedVolumes[entry.VolumeId] =
+                                        "Volume disconnected or changed identity during property verification; promoted fail-closed.";
+                                }
+                            }
+                            else if (liveIdProbe.Outcome == FileProbeOutcome.Exists &&
+                                     liveIdProbe.LiveCacheId.HasValue &&
+                                     liveIdProbe.LiveCacheId.Value != 0 &&
+                                     liveIdProbe.LiveCacheId.Value != kvp.Key)
+                            {
+                                candidateOrphanVolumes[entry.VolumeId] = liveVol;
+                            }
                         }
                     }
+                }
+            }
+
+            // Final end-of-Pass-1 identity check for every online volume that accumulated orphan candidates
+            foreach (var candidateKvp in candidateOrphanVolumes)
+            {
+                if (promotedFailClosedVolumes.ContainsKey(candidateKvp.Key))
+                    continue;
+
+                if (!_volumeProvider.IsVolumeStillMountedAndMatching(candidateKvp.Value))
+                {
+                    promotedFailClosedVolumes[candidateKvp.Key] =
+                        "Volume disconnected or changed identity before classification completed; promoted fail-closed.";
                 }
             }
 

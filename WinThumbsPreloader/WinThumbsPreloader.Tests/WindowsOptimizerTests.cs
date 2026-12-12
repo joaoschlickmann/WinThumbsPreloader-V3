@@ -295,5 +295,24 @@ namespace WinThumbsPreloader.Tests
                 Assert.False(WinThumbsPreloader.Services.ExplorerShellController.TryResolveSafeExplorerExecutable(junctionWinDir, out _));
             }
         }
+
+        [Fact]
+        public void WindowsOptimizer_UsesTaskSchedulerApiInsteadOfSpawningSchtasksExe()
+        {
+            DirectoryInfo? dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null && !File.Exists(Path.Combine(dir.FullName, "WinThumbsPreloader", "WinThumbsPreloader", "WindowsOptimizer.cs")))
+            {
+                dir = dir.Parent;
+            }
+
+            Assert.NotNull(dir);
+            string optimizerCs = File.ReadAllText(Path.Combine(dir!.FullName, "WinThumbsPreloader", "WinThumbsPreloader", "WindowsOptimizer.cs"));
+            Assert.DoesNotContain("schtasks.exe", optimizerCs, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("TaskService", optimizerCs, StringComparison.Ordinal);
+
+            // Real read-only query of SilentCleanup task state must never throw even when un-elevated
+            Exception? ex = Record.Exception(() => _ = WindowsOptimizer.InspectSystemState());
+            Assert.Null(ex);
+        }
     }
 }

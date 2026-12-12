@@ -228,7 +228,7 @@ namespace WinThumbsPreloader.Services
                 }
 
                 WriteLine($"Launching Preloader for {validPaths.Count} path(s)", LoggingFrequency.GUILogging);
-                Process.Start(psi);
+                using var proc = Process.Start(psi);
 
                 return new PreloadStartResult
                 {

@@ -6,8 +6,6 @@
 /.vs
 /WinThumbsPreloader/WinThumbsPreloader/WinThumbsPreloader.csproj.user
 /InnoSetup/Output
-/WinThumbsPreloader/WinThumbsPreloader/WinThumbsPreloader.csproj.user
-/WinThumbsPreloader/WinThumbsPreloader/WinThumbsPreloader.csproj.user
 /InnoSetup/.vshistory/installer.iss
 
 ## Ignore Visual Studio temporary files, build results, and
@@ -408,7 +406,6 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
-/WinThumbsPreloader/.vs/WinThumbsPreloader/DesignTimeBuild/.dtbcache.v2
 /WinThumbsPreloader/.vs/WinThumbsPreloader/DesignTimeBuild/.dtbcache.v2
 
 # Graphify local output

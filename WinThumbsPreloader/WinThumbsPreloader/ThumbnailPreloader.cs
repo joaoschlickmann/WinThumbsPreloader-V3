@@ -47,6 +47,16 @@ namespace WinThumbsPreloader
             public IShellItem? LastItem;
             public readonly Dictionary<string, IShellItem> Items = new(StringComparer.OrdinalIgnoreCase);
             public readonly Queue<string> EvictionOrder = new();
+            public IntPtr WtsIdNativeBuffer;
+
+            ~ThreadParentCache()
+            {
+                IntPtr buf = Interlocked.Exchange(ref WtsIdNativeBuffer, IntPtr.Zero);
+                if (buf != IntPtr.Zero)
+                {
+                    try { Marshal.FreeHGlobal(buf); } catch { }
+                }
+            }
         }
 
         // Per-thread FIFO + 1-slot MRU cache of parent directory IShellItem instances
@@ -134,8 +144,16 @@ namespace WinThumbsPreloader
             if (tbCache == null)
                 return false;
 
-            byte[] idBytes = new byte[16];
-            GCHandle pin = GCHandle.Alloc(idBytes, GCHandleType.Pinned);
+            IntPtr wtsIdPtr = GetThreadLocalWtsIdBuffer();
+            bool ownsTempBuffer = false;
+            if (wtsIdPtr == IntPtr.Zero)
+            {
+                wtsIdPtr = Marshal.AllocHGlobal(16);
+                Marshal.WriteInt64(wtsIdPtr, 0, 0);
+                Marshal.WriteInt64(wtsIdPtr, 8, 0);
+                ownsTempBuffer = true;
+            }
+
             try
             {
                 int hr = tbCache.GetThumbnail(
@@ -144,11 +162,11 @@ namespace WinThumbsPreloader
                     WTS_FLAGS.WTS_INCACHEONLY,
                     IntPtr.Zero,
                     out WTS_CACHEFLAGS outFlags,
-                    pin.AddrOfPinnedObject());
+                    wtsIdPtr);
 
                 if (hr >= 0 && (outFlags & WTS_CACHEFLAGS.WTS_CACHED) != 0)
                 {
-                    wtsCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(idBytes);
+                    wtsCacheId = unchecked((ulong)Marshal.ReadInt64(wtsIdPtr));
                     return wtsCacheId != 0;
                 }
 
@@ -160,8 +178,27 @@ namespace WinThumbsPreloader
             }
             finally
             {
-                pin.Free();
+                if (ownsTempBuffer)
+                {
+                    Marshal.FreeHGlobal(wtsIdPtr);
+                }
             }
+        }
+
+        private static IntPtr GetThreadLocalWtsIdBuffer()
+        {
+            ThreadParentCache? state = ThreadLocalParentItems.Value;
+            if (state == null)
+                return IntPtr.Zero;
+
+            if (state.WtsIdNativeBuffer == IntPtr.Zero)
+            {
+                state.WtsIdNativeBuffer = Marshal.AllocHGlobal(16);
+            }
+
+            Marshal.WriteInt64(state.WtsIdNativeBuffer, 0, 0);
+            Marshal.WriteInt64(state.WtsIdNativeBuffer, 8, 0);
+            return state.WtsIdNativeBuffer;
         }
 
         private static readonly uint[] StandardThumbCacheBuckets = [16, 32, 48, 96, 256, 768, 1280, 1920, 2560];
@@ -250,6 +287,14 @@ namespace WinThumbsPreloader
                         }
                         state.Items.Clear();
                     }
+
+                    IntPtr buf = Interlocked.Exchange(ref state.WtsIdNativeBuffer, IntPtr.Zero);
+                    if (buf != IntPtr.Zero)
+                    {
+                        Marshal.WriteInt64(buf, 0, 0);
+                        Marshal.WriteInt64(buf, 8, 0);
+                        Marshal.FreeHGlobal(buf);
+                    }
                 }
 
                 if (ThreadLocalBaseItem.IsValueCreated)
@@ -292,7 +337,14 @@ namespace WinThumbsPreloader
                 IShellItem? dirItem = GetOrCreateParentShellItem(item.FullPath, item.ParentDirectory, item.RelativeName);
                 if (dirItem != null)
                 {
-                    ExtractSizesForShellItem(dirItem, item.FullPath, sizes, item.IsNetworkPath, isDirectory: true, catalogPath: item.FullPath);
+                    ExtractSizesForShellItem(
+                        dirItem,
+                        item.FullPath,
+                        sizes,
+                        item.IsNetworkPath,
+                        isDirectory: true,
+                        catalogPath: item.FullPath,
+                        lastWriteUtcTicks: item.LastWriteUtcTicks);
                     return;
                 }
             }
@@ -312,7 +364,7 @@ namespace WinThumbsPreloader
             // Fallback to full parsing name if relative resolution didn't succeed
             if (shellItem == null)
             {
-                if (!TryCreateShellItem(item.FullPath, out shellItem, out hrCreate) || shellItem == null)
+                if (!TryCreateShellItem(item.FullPath, out shellItem, out hrCreate, cachePidl: item.IsDirectory) || shellItem == null)
                 {
                     if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
                     {
@@ -325,7 +377,14 @@ namespace WinThumbsPreloader
 
             try
             {
-                ExtractSizesForShellItem(shellItem, item.FullPath, sizes, item.IsNetworkPath, isDirectory: item.IsDirectory, catalogPath: item.FullPath);
+                ExtractSizesForShellItem(
+                    shellItem,
+                    item.FullPath,
+                    sizes,
+                    item.IsNetworkPath,
+                    isDirectory: item.IsDirectory,
+                    catalogPath: item.FullPath,
+                    lastWriteUtcTicks: item.LastWriteUtcTicks);
             }
             finally
             {
@@ -406,14 +465,21 @@ namespace WinThumbsPreloader
             uint[] sizes,
             bool isNetworkPath,
             bool isDirectory = false,
-            string? catalogPath = null)
+            string? catalogPath = null,
+            long lastWriteUtcTicks = 0)
         {
             IThumbnailCache? tbCache = GetOrCreateThreadLocalCache();
             var writerQueue = !string.IsNullOrWhiteSpace(catalogPath) ? GetActiveCatalogWriterQueue() : null;
             ulong capturedCacheId = 0;
-            byte[]? wtsIdBuffer = writerQueue != null ? new byte[16] : null;
-            GCHandle wtsIdPin = wtsIdBuffer != null ? GCHandle.Alloc(wtsIdBuffer, GCHandleType.Pinned) : default;
-            IntPtr wtsIdPtr = wtsIdPin.IsAllocated ? wtsIdPin.AddrOfPinnedObject() : IntPtr.Zero;
+            IntPtr wtsIdPtr = writerQueue != null ? GetThreadLocalWtsIdBuffer() : IntPtr.Zero;
+            bool ownsTempWtsBuffer = false;
+            if (writerQueue != null && wtsIdPtr == IntPtr.Zero)
+            {
+                wtsIdPtr = Marshal.AllocHGlobal(16);
+                Marshal.WriteInt64(wtsIdPtr, 0, 0);
+                Marshal.WriteInt64(wtsIdPtr, 8, 0);
+                ownsTempWtsBuffer = true;
+            }
 
             try
             {
@@ -440,9 +506,9 @@ namespace WinThumbsPreloader
                             (outFlags & WTS_CACHEFLAGS.WTS_CACHED) != 0 &&
                             (outFlags & WTS_CACHEFLAGS.WTS_LOWQUALITY) == 0)
                         {
-                            if (capturedCacheId == 0 && wtsIdBuffer != null)
+                            if (capturedCacheId == 0 && idOutPtr != IntPtr.Zero)
                             {
-                                capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                                capturedCacheId = unchecked((ulong)Marshal.ReadInt64(idOutPtr));
                             }
                             Interlocked.Increment(ref CachedHitsCount);
                             continue;
@@ -465,9 +531,9 @@ namespace WinThumbsPreloader
                         if (hrInProc >= 0)
                         {
                             succeeded = true;
-                            if (capturedCacheId == 0 && wtsIdBuffer != null)
+                            if (capturedCacheId == 0 && idOutPtr != IntPtr.Zero)
                             {
-                                capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                                capturedCacheId = unchecked((ulong)Marshal.ReadInt64(idOutPtr));
                             }
                             Interlocked.Increment(ref ExtractedCount);
                         }
@@ -490,9 +556,9 @@ namespace WinThumbsPreloader
                             if (hrExtract >= 0)
                             {
                                 succeeded = true;
-                                if (capturedCacheId == 0 && wtsIdBuffer != null)
+                                if (capturedCacheId == 0 && idOutPtr != IntPtr.Zero)
                                 {
-                                    capturedCacheId = WinThumbsPreloader.Services.ThumbnailIdResolver.ExtractCacheIdFromWtsThumbnailId(wtsIdBuffer);
+                                    capturedCacheId = unchecked((ulong)Marshal.ReadInt64(idOutPtr));
                                 }
                                 Interlocked.Increment(ref ExtractedCount);
                             }
@@ -527,14 +593,14 @@ namespace WinThumbsPreloader
 
                 if (writerQueue != null && capturedCacheId != 0 && !string.IsNullOrWhiteSpace(catalogPath))
                 {
-                    writerQueue.Enqueue(catalogPath, capturedCacheId, isDirectory, 0);
+                    writerQueue.Enqueue(catalogPath, capturedCacheId, isDirectory, lastWriteUtcTicks);
                 }
             }
             finally
             {
-                if (wtsIdPin.IsAllocated)
+                if (ownsTempWtsBuffer)
                 {
-                    wtsIdPin.Free();
+                    Marshal.FreeHGlobal(wtsIdPtr);
                 }
             }
         }
@@ -590,12 +656,13 @@ namespace WinThumbsPreloader
             return false;
         }
 
-        private static bool TryCreateShellItem(string filePath, out IShellItem? shellItem, out int hr)
+        private static bool TryCreateShellItem(string filePath, out IShellItem? shellItem, out int hr, bool cachePidl = false)
         {
             shellItem = null;
             hr = 0;
 
-            if (SharedParentPidls.TryGetValue(filePath, out byte[]? cachedPidl) &&
+            if (cachePidl &&
+                SharedParentPidls.TryGetValue(filePath, out byte[]? cachedPidl) &&
                 SHCreateItemFromIDList(cachedPidl, IID_IShellItem, out shellItem) >= 0 &&
                 shellItem != null)
             {
@@ -616,7 +683,8 @@ namespace WinThumbsPreloader
                     }
                 }
 
-                if (SharedParentPidls.TryGetValue(filePath, out cachedPidl) &&
+                if (cachePidl &&
+                    SharedParentPidls.TryGetValue(filePath, out cachedPidl) &&
                     SHCreateItemFromIDList(cachedPidl, IID_IShellItem, out shellItem) >= 0 &&
                     shellItem != null)
                 {
@@ -624,7 +692,7 @@ namespace WinThumbsPreloader
                 }
 
                 hr = SHCreateItemFromParsingName(filePath, IntPtr.Zero, IID_IShellItem, out shellItem);
-                if (hr >= 0 && shellItem != null)
+                if (hr >= 0 && shellItem != null && cachePidl)
                 {
                     TryCacheSharedPidl(filePath, shellItem);
                 }
@@ -634,13 +702,16 @@ namespace WinThumbsPreloader
 
         private static void TryCacheSharedPidl(string path, IShellItem item)
         {
-            if (SharedParentPidls.ContainsKey(path))
+            if (SharedParentPidls.Count >= MaxSharedParentPidls || SharedParentPidls.ContainsKey(path))
                 return;
 
             if (SHGetIDListFromObject(item, out IntPtr pidl) >= 0 && pidl != IntPtr.Zero)
             {
                 try
                 {
+                    if (SharedParentPidls.Count >= MaxSharedParentPidls)
+                        return;
+
                     uint size = ILGetSize(pidl);
                     if (size > 0 && size <= 65536)
                     {
@@ -718,7 +789,7 @@ namespace WinThumbsPreloader
             // 5. Fallback to full path parse (with double-checked SharedParentPidls inside ShellParseLock)
             if (newItem == null)
             {
-                if (!TryCreateShellItem(parentPath, out newItem, out hr) || newItem == null)
+                if (!TryCreateShellItem(parentPath, out newItem, out hr, cachePidl: true) || newItem == null)
                 {
                     if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
                     {
@@ -778,7 +849,7 @@ namespace WinThumbsPreloader
                 try { Marshal.ReleaseComObject(currentItem); } catch { }
             }
 
-            if (!TryCreateShellItem(basePath, out IShellItem? newItem, out int hr))
+            if (!TryCreateShellItem(basePath, out IShellItem? newItem, out int hr, cachePidl: true))
             {
                 if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
                 {

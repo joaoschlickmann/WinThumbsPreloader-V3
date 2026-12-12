@@ -34,6 +34,7 @@ namespace WinThumbsPreloader
         private static readonly object _pendingActivationLock = new object();
         private static SingleInstanceActivationKind? _pendingExternalActivation;
         private static bool _uiStartupReady;
+        private static SynchronizationContext _uiSyncContext;
 
         private const int SW_RESTORE = 9;
         private const int SW_SHOW = 5;
@@ -122,45 +123,62 @@ namespace WinThumbsPreloader
 
             if (options.catalogDrives)
             {
-                WriteLine("Running connected drive cataloger via CLI.", LoggingFrequency.AllLogging);
-                var indexer = new ThumbnailCatalogIndexer();
-                IReadOnlyList<string> explicitRoots = options.paths != null && options.paths.Count > 0
-                    ? options.paths
-                    : null;
-                CatalogIndexResult idxRes = indexer.CatalogRootsAsync(explicitRoots).GetAwaiter().GetResult();
-                WriteLine($"CLI catalog result: Ok={idxRes.Ok}, Scanned={idxRes.ItemsScanned}, Cataloged={idxRes.ItemsCataloged}, Elapsed={idxRes.ElapsedMs}ms, Error={idxRes.FailureReason}", LoggingFrequency.AllLogging);
-                if (!idxRes.Ok)
+                try
                 {
-                    Environment.ExitCode = 1;
-                    return;
+                    WriteLine("Running connected drive cataloger via CLI.", LoggingFrequency.AllLogging);
+                    var indexer = new ThumbnailCatalogIndexer();
+                    IReadOnlyList<string> explicitRoots = options.paths != null && options.paths.Count > 0
+                        ? options.paths
+                        : null;
+                    CatalogIndexResult idxRes = indexer.CatalogRootsAsync(explicitRoots).GetAwaiter().GetResult();
+                    WriteLine($"CLI catalog result: Ok={idxRes.Ok}, Scanned={idxRes.ItemsScanned}, Cataloged={idxRes.ItemsCataloged}, Elapsed={idxRes.ElapsedMs}ms, Error={idxRes.FailureReason}", LoggingFrequency.AllLogging);
+                    if (!idxRes.Ok)
+                    {
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+                    if (!options.cleanOrphans)
+                    {
+                        Environment.ExitCode = 0;
+                        return;
+                    }
                 }
-                if (!options.cleanOrphans)
+                catch (Exception ex)
                 {
-                    Environment.ExitCode = 0;
+                    WriteLine("CLI catalog error: " + ex, LoggingFrequency.AllLogging);
+                    Environment.ExitCode = 1;
                     return;
                 }
             }
 
             if (options.cleanOrphans)
             {
-                WriteLine("Running fail-closed orphan thumbnail cleanup via CLI.", LoggingFrequency.AllLogging);
-                var orphanSvc = new OrphanThumbnailService();
-                if (options.dryRunOrphans)
+                try
                 {
-                    OrphanAnalysisReport report = orphanSvc.AnalyzeAsync().GetAwaiter().GetResult();
-                    WriteLine($"CLI orphan dry-run: Valid={report.Valid}, ConfirmedOrphans={report.ConfirmedOrphanCount} ({report.ConfirmedOrphanBytes} bytes), Slack={report.InternalSlackBytes} bytes, ProtectedOffline={report.ProtectedOfflineCount} ({report.ProtectedOfflineBytes} bytes), UnattributedLegacy={report.UnattributedLegacyCount} ({report.UnattributedLegacyBytes} bytes)", LoggingFrequency.AllLogging);
-                    Environment.ExitCode = report.Valid ? 0 : 1;
-                }
-                else
-                {
-                    OrphanCleanResult cleanRes = orphanSvc.ExecuteCleanAsync(new OrphanCleanOptions
+                    WriteLine("Running fail-closed orphan thumbnail cleanup via CLI.", LoggingFrequency.AllLogging);
+                    var orphanSvc = new OrphanThumbnailService();
+                    if (options.dryRunOrphans)
                     {
-                        Mode = options.logicalOnlyOrphans ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
-                        IncludeUnattributedLegacy = false,
-                        SyncBackupAfterClean = !options.noSyncBackupOrphans
-                    }).GetAwaiter().GetResult();
-                    WriteLine($"CLI orphan clean: Ok={cleanRes.Ok}, Removed={cleanRes.RemovedEntriesCount}, PreservedProtected={cleanRes.ProtectedEntriesPreservedCount}, Reclaimed={cleanRes.ReclaimedBytes}, RestartedExplorer={cleanRes.ExplorerWasRestarted}, BackupSynced={cleanRes.BackupSynced}, Error={cleanRes.FailureReason}", LoggingFrequency.AllLogging);
-                    Environment.ExitCode = cleanRes.Ok ? 0 : 1;
+                        OrphanAnalysisReport report = orphanSvc.AnalyzeAsync().GetAwaiter().GetResult();
+                        WriteLine($"CLI orphan dry-run: Valid={report.Valid}, ConfirmedOrphans={report.ConfirmedOrphanCount} ({report.ConfirmedOrphanBytes} bytes), Slack={report.InternalSlackBytes} bytes, ProtectedOffline={report.ProtectedOfflineCount} ({report.ProtectedOfflineBytes} bytes), UnattributedLegacy={report.UnattributedLegacyCount} ({report.UnattributedLegacyBytes} bytes)", LoggingFrequency.AllLogging);
+                        Environment.ExitCode = report.Valid ? 0 : 1;
+                    }
+                    else
+                    {
+                        OrphanCleanResult cleanRes = orphanSvc.ExecuteCleanAsync(new OrphanCleanOptions
+                        {
+                            Mode = options.logicalOnlyOrphans ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
+                            IncludeUnattributedLegacy = false,
+                            SyncBackupAfterClean = !options.noSyncBackupOrphans
+                        }).GetAwaiter().GetResult();
+                        WriteLine($"CLI orphan clean: Ok={cleanRes.Ok}, Removed={cleanRes.RemovedEntriesCount}, PreservedProtected={cleanRes.ProtectedEntriesPreservedCount}, Reclaimed={cleanRes.ReclaimedBytes}, RestartedExplorer={cleanRes.ExplorerWasRestarted}, BackupSynced={cleanRes.BackupSynced}, Error={cleanRes.FailureReason}", LoggingFrequency.AllLogging);
+                        Environment.ExitCode = cleanRes.Ok ? 0 : 1;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteLine("CLI orphan cleanup error: " + ex, LoggingFrequency.AllLogging);
+                    Environment.ExitCode = 1;
                 }
                 return;
             }
@@ -242,8 +260,23 @@ namespace WinThumbsPreloader
             InvokeOnUiThread(() => RestoreAndActivateExistingInstance(kind));
         }
 
+        private static void CaptureUiSynchronizationContext()
+        {
+            if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                return;
+
+            SynchronizationContext current = SynchronizationContext.Current;
+            if (current == null)
+            {
+                current = new WindowsFormsSynchronizationContext();
+                SynchronizationContext.SetSynchronizationContext(current);
+            }
+            Volatile.Write(ref _uiSyncContext, current);
+        }
+
         private static void FlushDeferredExternalActivation()
         {
+            CaptureUiSynchronizationContext();
             SingleInstanceActivationKind? pending;
             lock (_pendingActivationLock)
             {
@@ -261,6 +294,22 @@ namespace WinThumbsPreloader
 
         private static void InvokeOnUiThread(Action action)
         {
+            SynchronizationContext uiSync = Volatile.Read(ref _uiSyncContext);
+            if (uiSync != null)
+            {
+                if (ReferenceEquals(SynchronizationContext.Current, uiSync))
+                    action();
+                else
+                    uiSync.Post(_ => action(), null);
+                return;
+            }
+
+            if (TrayHost != null)
+            {
+                TrayHost.InvokeOnUiThread(action);
+                return;
+            }
+
             Form target = GetUiInvokeTargetForm();
             if (target != null && !target.IsDisposed && target.IsHandleCreated)
             {
@@ -275,13 +324,10 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            if (TrayHost != null)
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
             {
-                TrayHost.InvokeOnUiThread(action);
-                return;
+                action();
             }
-
-            action();
         }
 
         private static Form GetUiInvokeTargetForm()
@@ -295,10 +341,13 @@ namespace WinThumbsPreloader
             if (TrayCacheForm != null && !TrayCacheForm.IsDisposed && TrayCacheForm.IsHandleCreated)
                 return TrayCacheForm;
 
-            foreach (Form form in Application.OpenForms)
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
             {
-                if (form != null && !form.IsDisposed && form.IsHandleCreated)
-                    return form;
+                foreach (Form form in Application.OpenForms)
+                {
+                    if (form != null && !form.IsDisposed && form.IsHandleCreated)
+                        return form;
+                }
             }
 
             return null;
@@ -564,10 +613,10 @@ namespace WinThumbsPreloader
             return TrayHost;
         }
 
-        private static string ConsumeInitialShellView()
+        internal static string ConsumeInitialShellView()
         {
             if (AppOptions == null)
-                return "preload";
+                return "overview";
 
             if (AppOptions.reopenSettings)
             {
@@ -590,7 +639,7 @@ namespace WinThumbsPreloader
                 return "preload";
             }
 
-            return "preload";
+            return "overview";
         }
 
         private static void DisposeTrayHost()
@@ -674,6 +723,7 @@ namespace WinThumbsPreloader
 
         public static void ShowMainShell(string view = null)
         {
+            CaptureUiSynchronizationContext();
             if (MainShellForm.CanUseWebViewShell())
             {
                 TrayHost = EnsureTrayHost();
@@ -969,7 +1019,7 @@ namespace WinThumbsPreloader
             try
             {
                 WriteLine("Attempting to restart as administrator.", LoggingFrequency.GUILogging);
-                Process.Start(psi);
+                using var proc = Process.Start(psi);
                 ExitApplication(0);
                 return true;
             }
@@ -1080,12 +1130,16 @@ namespace WinThumbsPreloader
                 catch (Exception ex)
                 {
                     WriteLine("Unhandled preloader exception: " + ex, LoggingFrequency.PreloaderLogging);
+                    Environment.ExitCode = 1;
 
-                    MessageBox.Show(
-                        "An error occurred while preloading thumbnails.\n\n" + ex.Message,
-                        "Preloader Error",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
+                    if (ShouldShowUnhandledPreloaderDialog(_options))
+                    {
+                        MessageBox.Show(
+                            "An error occurred while preloading thumbnails.\n\n" + ex.Message,
+                            "Preloader Error",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                    }
                 }
                 finally
                 {
@@ -1100,5 +1154,8 @@ namespace WinThumbsPreloader
                 base.Dispose(disposing);
             }
         }
+
+        internal static bool ShouldShowUnhandledPreloaderDialog(Options options) =>
+            options != null && !options.silentMode && !options.isScheduled;
     }
 }

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Principal;
+using System.Threading;
 using System.Windows.Forms;
 using WinThumbsPreloader.Properties;
 
@@ -22,14 +23,24 @@ namespace WinThumbsPreloader
         private static readonly Lazy<string> RecommendedDefaultLogPath =
             new Lazy<string>(DetermineRecommendedDefaultLogPath);
 
+        private const long OpenFailureBackoffMs = 30_000;
+
         private static bool loggerInitialized;
         private static string logFilePath;
         private static string activeLogDirectory;
         private static StreamWriter logStreamWriter;
         private static FileStream logFileStream;
         private static DateTime lastMaintenanceUtc = DateTime.MinValue;
+        private static long _lastOpenFailureTickMs;
+        private static string _lastFailedDirectory;
+        private static int _openFailureAttempts;
+        private static int _logFrequency = (int)ReadLoggingFrequency();
 
-        public static LoggingFrequency currentLoggingFrequency = ReadLoggingFrequency();
+        public static LoggingFrequency currentLoggingFrequency
+        {
+            get => (LoggingFrequency)Volatile.Read(ref _logFrequency);
+            set => Volatile.Write(ref _logFrequency, (int)value);
+        }
 
         public enum LoggingFrequency
         {
@@ -78,7 +89,23 @@ namespace WinThumbsPreloader
 
         }
 
-        public static LoggingFrequency LogFrequency { get; set; } = currentLoggingFrequency;
+        public static LoggingFrequency LogFrequency
+        {
+            get => (LoggingFrequency)Volatile.Read(ref _logFrequency);
+            set => Volatile.Write(ref _logFrequency, (int)value);
+        }
+
+        internal static int OpenFailureAttemptsInWindowForTests => Volatile.Read(ref _openFailureAttempts);
+
+        internal static void ResetFailureBackoffForTests()
+        {
+            lock (SyncRoot)
+            {
+                _lastOpenFailureTickMs = 0;
+                _lastFailedDirectory = null;
+                Interlocked.Exchange(ref _openFailureAttempts, 0);
+            }
+        }
 
         public static string LastError { get; private set; } = string.Empty;
 
@@ -96,46 +123,57 @@ namespace WinThumbsPreloader
         {
             lock (SyncRoot)
             {
-                currentLoggingFrequency = ReadLoggingFrequency();
-                LogFrequency = currentLoggingFrequency;
-                LastError = string.Empty;
-
-                string requestedDirectory = GetConfiguredLogDirectoryNoLock();
-
-                if (!LoggingEnabledNoLock())
-                {
-                    CloseWriterNoLock();
-                    return;
-                }
-
-                if (string.IsNullOrWhiteSpace(requestedDirectory))
-                {
-                    CloseWriterNoLock();
-                    LastError = "Logging is enabled, but no logger folder has been selected.";
-                    return;
-                }
-
-                RunMaintenanceNoLock(requestedDirectory);
-
-                if (loggerInitialized && logStreamWriter != null && PathsEqual(activeLogDirectory, requestedDirectory))
-                {
-                    return;
-                }
-
-                CloseWriterNoLock();
-
-                if (!TryOpenNewLogFileNoLock(requestedDirectory, out Exception openException))
-                {
-                    LastError = $"Failed to open the selected log folder '{requestedDirectory}': " + openException.Message;
-
-                    Debug.WriteLine(LastError);
-                    return;
-                }
-
-                WriteRawNoLock("Logger initialized - InitializeLogger()");
-                WriteRawNoLock($"Logging frequency: {LogFrequency}");
-                WriteRawNoLock($"Logging to file: {logFilePath}");
+                InitializeLoggerCoreNoLock(resetFailureBackoff: true);
             }
+        }
+
+        private static void InitializeLoggerCoreNoLock(bool resetFailureBackoff)
+        {
+            if (resetFailureBackoff)
+            {
+                _lastOpenFailureTickMs = 0;
+                _lastFailedDirectory = null;
+                Interlocked.Exchange(ref _openFailureAttempts, 0);
+            }
+
+            LogFrequency = ReadLoggingFrequency();
+            LastError = string.Empty;
+
+            string requestedDirectory = GetConfiguredLogDirectoryNoLock();
+
+            if (!LoggingEnabledNoLock())
+            {
+                CloseWriterNoLock();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(requestedDirectory))
+            {
+                CloseWriterNoLock();
+                LastError = "Logging is enabled, but no logger folder has been selected.";
+                return;
+            }
+
+            RunMaintenanceNoLock(requestedDirectory);
+
+            if (loggerInitialized && logStreamWriter != null && PathsEqual(activeLogDirectory, requestedDirectory))
+            {
+                return;
+            }
+
+            CloseWriterNoLock();
+
+            if (!TryOpenNewLogFileNoLock(requestedDirectory, out Exception openException))
+            {
+                LastError = $"Failed to open the selected log folder '{requestedDirectory}': " + openException.Message;
+
+                Debug.WriteLine(LastError);
+                return;
+            }
+
+            WriteRawNoLock("Logger initialized - InitializeLogger()");
+            WriteRawNoLock($"Logging frequency: {LogFrequency}");
+            WriteRawNoLock($"Logging to file: {logFilePath}");
         }
 
         public static void WriteLine(string message, LoggingFrequency frequency)
@@ -181,9 +219,9 @@ namespace WinThumbsPreloader
 
                 if (pathMissing)
                 {
-                    currentLoggingFrequency = LoggingFrequency.NoLogging;
-
                     LogFrequency = LoggingFrequency.NoLogging;
+                    _lastOpenFailureTickMs = 0;
+                    _lastFailedDirectory = null;
 
                     LastError = string.Empty;
                     CloseWriterNoLock();
@@ -602,17 +640,15 @@ namespace WinThumbsPreloader
             return LogFrequency != LoggingFrequency.NoLogging;
         }
 
-        private static bool ShouldLog(LoggingFrequency frequency)
+        internal static bool ShouldLog(LoggingFrequency frequency)
         {
-            lock (SyncRoot)
-            {
-                return ShouldLogNoLock(frequency);
-            }
+            return ShouldLogNoLock(frequency);
         }
 
         private static bool ShouldLogNoLock(LoggingFrequency frequency)
         {
-            return LogFrequency switch
+            LoggingFrequency current = LogFrequency;
+            return current switch
             {
                 LoggingFrequency.NoLogging => false,
 
@@ -652,7 +688,16 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            InitializeLogger();
+            long lastFailTick = _lastOpenFailureTickMs;
+            if (lastFailTick != 0 &&
+                !string.IsNullOrWhiteSpace(_lastFailedDirectory) &&
+                PathsEqual(_lastFailedDirectory, desiredDirectory) &&
+                (Environment.TickCount64 - lastFailTick) < OpenFailureBackoffMs)
+            {
+                return;
+            }
+
+            InitializeLoggerCoreNoLock(resetFailureBackoff: false);
         }
 
         private static bool TryOpenNewLogFileNoLock(string directory, out Exception exception)
@@ -710,6 +755,8 @@ namespace WinThumbsPreloader
                         logFilePath = candidatePath;
                         activeLogDirectory = directory;
                         loggerInitialized = true;
+                        _lastOpenFailureTickMs = 0;
+                        _lastFailedDirectory = null;
                         return true;
                     }
                     catch (IOException) when (File.Exists(candidatePath))
@@ -726,6 +773,9 @@ namespace WinThumbsPreloader
             catch (Exception ex)
             {
                 exception = ex;
+                _lastOpenFailureTickMs = Environment.TickCount64;
+                _lastFailedDirectory = directory;
+                Interlocked.Increment(ref _openFailureAttempts);
                 CloseWriterNoLock();
                 return false;
             }

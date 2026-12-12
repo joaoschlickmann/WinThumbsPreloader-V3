@@ -167,7 +167,10 @@ namespace WinThumbsPreloader.Services
                     if (!PathSecurity.IsSafeRegularFileWithinLimit(filePath, MaxStatusFileBytes, out _))
                         continue;
 
-                    PreloadRunSnapshot? snapshot = ReadSnapshotShared(filePath);
+                    PreloadRunSnapshot? snapshot = ReadSnapshotShared(filePath, out bool transientReadError);
+                    if (transientReadError)
+                        continue;
+
                     if (snapshot == null || snapshot.ProcessId <= 0)
                     {
                         TryDeleteFileSafe(filePath);
@@ -281,7 +284,11 @@ namespace WinThumbsPreloader.Services
         }
 
         private static PreloadRunSnapshot? ReadSnapshotShared(string filePath)
+            => ReadSnapshotShared(filePath, out _);
+
+        private static PreloadRunSnapshot? ReadSnapshotShared(string filePath, out bool transientReadError)
         {
+            transientReadError = false;
             try
             {
                 using var fs = new FileStream(
@@ -294,6 +301,16 @@ namespace WinThumbsPreloader.Services
                     return null;
 
                 return JsonSerializer.Deserialize<PreloadRunSnapshot>(fs, JsonOptions);
+            }
+            catch (IOException)
+            {
+                transientReadError = true;
+                return null;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                transientReadError = true;
+                return null;
             }
             catch
             {
@@ -454,6 +471,7 @@ namespace WinThumbsPreloader.Services
         private int _cancelRequested;
         private int _completed;
         private int _disposed;
+        private readonly object _fileIoSync = new();
 
         public bool IsCancellationRequested => Volatile.Read(ref _cancelRequested) != 0;
 
@@ -541,14 +559,17 @@ namespace WinThumbsPreloader.Services
 
         public void PublishProgress()
         {
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _completed) != 0)
-                return;
+            lock (_fileIoSync)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _completed) != 0)
+                    return;
 
-            if (!PreloadProgressTracker.TryEnsureSafeStatusDirectory(_statusDir))
-                return;
+                if (!PreloadProgressTracker.TryEnsureSafeStatusDirectory(_statusDir))
+                    return;
 
-            PreloadRunSnapshot snapshot = BuildSnapshot(finalState: null, errorMessage: null);
-            WriteSnapshotAtomic(_runFilePath, snapshot);
+                PreloadRunSnapshot snapshot = BuildSnapshot(finalState: null, errorMessage: null);
+                WriteSnapshotAtomic(_runFilePath, snapshot);
+            }
         }
 
         public void Complete(string finalState, string? errorMessage = null)
@@ -558,15 +579,18 @@ namespace WinThumbsPreloader.Services
 
             StopBackgroundMechanisms();
 
-            if (PreloadProgressTracker.TryEnsureSafeStatusDirectory(_statusDir))
+            lock (_fileIoSync)
             {
-                if (_isScheduled || _isSilent)
+                if (PreloadProgressTracker.TryEnsureSafeStatusDirectory(_statusDir))
                 {
-                    PreloadRunSnapshot finalSnapshot = BuildSnapshot(finalState, errorMessage);
-                    WriteSnapshotAtomic(_lastRunFilePath, finalSnapshot);
-                }
+                    if (_isScheduled || _isSilent)
+                    {
+                        PreloadRunSnapshot finalSnapshot = BuildSnapshot(finalState, errorMessage);
+                        WriteSnapshotAtomic(_lastRunFilePath, finalSnapshot);
+                    }
 
-                PreloadProgressTracker.TryDeleteFileSafe(_runFilePath);
+                    PreloadProgressTracker.TryDeleteFileSafe(_runFilePath);
+                }
             }
         }
 
@@ -872,9 +896,12 @@ namespace WinThumbsPreloader.Services
 
             StopBackgroundMechanisms();
 
-            if (Volatile.Read(ref _completed) == 0)
+            lock (_fileIoSync)
             {
-                PreloadProgressTracker.TryDeleteFileSafe(_runFilePath);
+                if (Volatile.Read(ref _completed) == 0)
+                {
+                    PreloadProgressTracker.TryDeleteFileSafe(_runFilePath);
+                }
             }
         }
     }

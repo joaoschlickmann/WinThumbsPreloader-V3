@@ -653,6 +653,19 @@ namespace WinThumbsPreloader.Forms
         public void RequestExit()
         {
             _allowExplicitClose = true;
+            SynchronizationContext? uiContext = SynchronizationContext.Current;
+            if (uiContext != null)
+            {
+                uiContext.Post(_ => Program.ExitApplication(0), null);
+                return;
+            }
+
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke(new Action(() => Program.ExitApplication(0)));
+                return;
+            }
+
             Program.ExitApplication(0);
         }
 

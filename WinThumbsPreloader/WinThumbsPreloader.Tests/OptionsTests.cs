@@ -281,5 +281,34 @@ namespace WinThumbsPreloader.Tests
             Assert.False(upperOptions.badOrNoArguments);
             Assert.True(upperOptions.IsGuiLaunch);
         }
+
+        [Fact]
+        public void Program_ConsumeInitialShellView_ReturnsOverviewByDefaultAndReservesPreloadForBulkFlag()
+        {
+            Options? prev = Program.AppOptions;
+            try
+            {
+                Program.AppOptions = null;
+                Assert.Equal("overview", Program.ConsumeInitialShellView());
+
+                Program.AppOptions = new Options([]);
+                Assert.Equal("overview", Program.ConsumeInitialShellView());
+
+                Program.AppOptions = new Options(["-b"]);
+                Assert.Equal("preload", Program.ConsumeInitialShellView());
+                Assert.Equal("overview", Program.ConsumeInitialShellView());
+
+                Program.AppOptions = new Options(["-reopensettings"]);
+                Assert.Equal("settings", Program.ConsumeInitialShellView());
+
+                Assert.False(Program.ShouldShowUnhandledPreloaderDialog(new Options(["-s", _tempDir])));
+                Assert.False(Program.ShouldShowUnhandledPreloaderDialog(new Options(["-scheduled", _tempDir])));
+                Assert.True(Program.ShouldShowUnhandledPreloaderDialog(new Options([_tempDir])));
+            }
+            finally
+            {
+                Program.AppOptions = prev;
+            }
+        }
     }
 }

@@ -179,9 +179,7 @@ namespace WinThumbsPreloader.Services
                     triggerStart = triggerStart.AddDays(1);
 
                 string exePath = Environment.ProcessPath ?? Application.ExecutablePath;
-                if (string.IsNullOrWhiteSpace(exePath) ||
-                    !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-                    PathSecurity.HasReparsePointOrJunctionInPath(exePath))
+                if (!PathSecurity.ValidateScheduledTaskExecutablePath(exePath))
                 {
                     return new OrphanScheduleActionResult
                     {

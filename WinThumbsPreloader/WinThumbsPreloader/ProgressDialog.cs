@@ -337,9 +337,10 @@ namespace WinThumbsPreloader
                 {
                     _flags &= ~PROGDLG.MarqueeProgress;
                 }
-                if (_state != ProgressDialogState.Stopped && _progressBarHandler != IntPtr.Zero)
+                IntPtr pbHwnd = ResolveProgressBarHandle();
+                if (_state != ProgressDialogState.Stopped && pbHwnd != IntPtr.Zero)
                 {
-                    int style = (int)GetWindowLongPtr(_progressBarHandler, GWL.GWL_STYLE);
+                    int style = (int)GetWindowLongPtr(pbHwnd, GWL.GWL_STYLE);
                     if (value)
                     {
                         style |= (int)PBS.PBS_MARQUEE;
@@ -348,8 +349,8 @@ namespace WinThumbsPreloader
                     {
                         style &= ~(int)PBS.PBS_MARQUEE;
                     }
-                    SetWindowLongPtr(_progressBarHandler, GWL.GWL_STYLE, (IntPtr)style);
-                    SendMessage(_progressBarHandler, (int)PBM.PBM_SETMARQUEE, value ? 1 : 0, 0);
+                    SetWindowLongPtr(pbHwnd, GWL.GWL_STYLE, (IntPtr)style);
+                    SendMessage(pbHwnd, (int)PBM.PBM_SETMARQUEE, value ? 1 : 0, 0);
                 }
             }
         }
@@ -395,12 +396,16 @@ namespace WinThumbsPreloader
             container.Add(this);
         }
 
+        internal (uint Completed, uint Total) GetClampedProgressForTests() =>
+            ((uint)Math.Max(0, _value), (uint)Math.Max(0, _maximum));
+
         /// <summary>
         /// Updates the progress displayed on the dialog box.
         /// </summary>
         private void UpdateProgress()
         {
-            _nativeProgressDialog?.SetProgress((uint)_value, (uint)_maximum);
+            (uint completed, uint total) = GetClampedProgressForTests();
+            _nativeProgressDialog?.SetProgress(completed, total);
         }
 
         /// <summary>
@@ -425,43 +430,57 @@ namespace WinThumbsPreloader
             _nativeProgressDialog = (IProgressDialog)Activator.CreateInstance(_progressDialogType)!;
             _nativeProgressDialog!.SetCancelMsg(_cancelMessage, null);
             if (ShowTimeRemaining) _nativeProgressDialog.SetLine(3, "Estimating time remaining...", false, IntPtr.Zero);
-            // Temporary title for progressbar handler detection
-            string guidTitle = Guid.NewGuid().ToString();
-            _nativeProgressDialog.SetTitle(guidTitle);
-            _nativeProgressDialog.StartProgressDialog(handle, null, _flags, IntPtr.Zero);
-            // Workaround to manipulate progressbar style (strictly scoped to current process ID)
-            IntPtr handler = IntPtr.Zero;
-            uint currentPid = (uint)Environment.ProcessId;
-            for (int attempt = 0; attempt < 600; attempt++) // Timeout after 15 seconds
-            {
-                IntPtr candidate = IntPtr.Zero;
-                while (true)
-                {
-                    candidate = FindWindowEx(IntPtr.Zero, candidate, null, guidTitle);
-                    if (candidate == IntPtr.Zero)
-                        break;
-
-                    GetWindowThreadProcessId(candidate, out uint windowPid);
-                    if (windowPid == currentPid)
-                    {
-                        handler = candidate;
-                        break;
-                    }
-                }
-
-                if (handler != IntPtr.Zero) break;
-                Thread.Sleep(25);
-            }
-            handler = FindWindowEx(handler, IntPtr.Zero, "DirectUIHWND", null);
-            IntPtr childHandler = FindWindowEx(handler, IntPtr.Zero, "CtrlNotifySink", null);
-            childHandler = FindWindowEx(handler, childHandler, "CtrlNotifySink", null);
-            childHandler = FindWindowEx(handler, childHandler, "CtrlNotifySink", null);
-            _progressBarHandler = FindWindowEx(childHandler, IntPtr.Zero, "msctls_progress32", null);
-            // Real title
+            _progressBarHandler = IntPtr.Zero;
             _nativeProgressDialog.SetTitle(_title);
+            _nativeProgressDialog.StartProgressDialog(handle, null, _flags, IntPtr.Zero);
             _value = 0;
             _state = ProgressDialogState.Running;
             _nativeProgressDialog.Timer(PDTIMER.Reset, null);
+            if (Marquee)
+            {
+                Marquee = true;
+            }
+        }
+
+        private IntPtr ResolveProgressBarHandle()
+        {
+            if (_progressBarHandler != IntPtr.Zero)
+                return _progressBarHandler;
+
+            if (_state == ProgressDialogState.Stopped || string.IsNullOrEmpty(_title))
+                return IntPtr.Zero;
+
+            IntPtr handler = IntPtr.Zero;
+            uint currentPid = (uint)Environment.ProcessId;
+            IntPtr candidate = IntPtr.Zero;
+            while ((candidate = FindWindowEx(IntPtr.Zero, candidate, "#32770", _title)) != IntPtr.Zero)
+            {
+                GetWindowThreadProcessId(candidate, out uint windowPid);
+                if (windowPid == currentPid)
+                {
+                    handler = candidate;
+                    break;
+                }
+            }
+
+            if (handler == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            IntPtr directUi = FindWindowEx(handler, IntPtr.Zero, "DirectUIHWND", null);
+            if (directUi == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            IntPtr childHandler = FindWindowEx(directUi, IntPtr.Zero, "CtrlNotifySink", null);
+            if (childHandler != IntPtr.Zero)
+                childHandler = FindWindowEx(directUi, childHandler, "CtrlNotifySink", null);
+            if (childHandler != IntPtr.Zero)
+                childHandler = FindWindowEx(directUi, childHandler, "CtrlNotifySink", null);
+
+            if (childHandler == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            _progressBarHandler = FindWindowEx(childHandler, IntPtr.Zero, "msctls_progress32", null);
+            return _progressBarHandler;
         }
 
         /// <summary>
@@ -515,6 +534,7 @@ namespace WinThumbsPreloader
                 _nativeProgressDialog = null;
             }
 
+            _progressBarHandler = IntPtr.Zero;
             _state = ProgressDialogState.Stopped;
         }
 
@@ -524,7 +544,10 @@ namespace WinThumbsPreloader
         /// <param name="disposing"></param>
         protected override void Dispose(bool disposing)
         {
-            CleanUp();
+            if (disposing)
+            {
+                CleanUp();
+            }
             base.Dispose(disposing);
         }
 

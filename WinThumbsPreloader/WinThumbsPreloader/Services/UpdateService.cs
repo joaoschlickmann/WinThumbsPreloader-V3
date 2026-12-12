@@ -51,35 +51,34 @@ namespace WinThumbsPreloader.Services
             CancellationToken cancellationToken = default)
         {
             UpdateCheckResult? result = _latestVerifiedResult;
-            if (result == null || !result.IsUpdateAvailable)
-            {
-                result = await AutoUpdater.CheckForUpdatesAsync(cancellationToken).ConfigureAwait(false);
-                _latestVerifiedResult = result;
-            }
-
-            if (!result.IsUpdateAvailable)
-            {
-                return new UpdateInstallResult
-                {
-                    Ok = false,
-                    Message = "WinThumbsPreloader is already up to date."
-                };
-            }
-
-            if (!result.HasInstallerAsset)
-            {
-                OpenReleasePage(result.ReleasePageUrl);
-                return new UpdateInstallResult
-                {
-                    Ok = false,
-                    OpenedReleasePageFallback = true,
-                    ReleasePageUrl = result.ReleasePageUrl,
-                    Message = "No installer asset found; opened GitHub release page."
-                };
-            }
-
             try
             {
+                if (result == null || !result.IsUpdateAvailable)
+                {
+                    result = await AutoUpdater.CheckForUpdatesAsync(cancellationToken).ConfigureAwait(false);
+                    _latestVerifiedResult = result;
+                }
+
+                if (!result.IsUpdateAvailable)
+                {
+                    return new UpdateInstallResult
+                    {
+                        Ok = false,
+                        Message = "WinThumbsPreloader is already up to date."
+                    };
+                }
+
+                if (!result.HasInstallerAsset)
+                {
+                    OpenReleasePage(result.ReleasePageUrl);
+                    return new UpdateInstallResult
+                    {
+                        Ok = false,
+                        OpenedReleasePageFallback = true,
+                        ReleasePageUrl = result.ReleasePageUrl,
+                        Message = "No installer asset found; opened GitHub release page."
+                    };
+                }
                 onProgress?.Invoke(0, $"Downloading v{result.LatestVersion}... 0%");
                 var progress = new Progress<int>(percent =>
                 {
@@ -125,13 +124,17 @@ namespace WinThumbsPreloader.Services
                     Message = "Failed to launch the update installer."
                 };
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 WriteLine("Auto-update failed: " + ex.Message, LoggingFrequency.GUILogging);
                 return new UpdateInstallResult
                 {
                     Ok = false,
-                    ReleasePageUrl = result.ReleasePageUrl,
+                    ReleasePageUrl = result?.ReleasePageUrl ?? string.Empty,
                     Message = $"Failed to download or verify the automatic update: {ex.Message}"
                 };
             }
@@ -175,7 +178,7 @@ namespace WinThumbsPreloader.Services
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                using var proc = Process.Start(new ProcessStartInfo
                 {
                     FileName = target,
                     UseShellExecute = true

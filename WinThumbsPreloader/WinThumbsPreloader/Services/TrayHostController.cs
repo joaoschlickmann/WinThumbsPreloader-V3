@@ -57,6 +57,7 @@ namespace WinThumbsPreloader.Services
         private string? _balloonAction;
         private bool _disposed;
         private bool _updateTickBusy;
+        private int _isUpdating;
         private bool _autoBackupBusy;
         private bool _autoRestoreBusy;
         private bool _scheduleTickBusy;
@@ -169,10 +170,10 @@ namespace WinThumbsPreloader.Services
 
         public void InvokeOnUiThread(Action action)
         {
-            if (_disposed || action == null)
+            if (_disposed || action == null || _marshalControl is null || _marshalControl.IsDisposed || !_marshalControl.IsHandleCreated)
                 return;
 
-            if (_marshalControl.IsHandleCreated)
+            try
             {
                 if (_marshalControl.InvokeRequired)
                 {
@@ -183,9 +184,11 @@ namespace WinThumbsPreloader.Services
                     action();
                 }
             }
-            else
+            catch (ObjectDisposedException)
             {
-                action();
+            }
+            catch (InvalidOperationException)
+            {
             }
         }
 
@@ -563,14 +566,24 @@ namespace WinThumbsPreloader.Services
             if (_latestUpdate == null || !_latestUpdate.IsUpdateAvailable)
                 return;
 
-            var res = await _updateService.DownloadAndInstallAsync(
-                restartMinimized: _notifyIcon.Visible,
-                onProgress: null,
-                onWillExit: () => Program.ExitApplication(0));
+            if (System.Threading.Interlocked.CompareExchange(ref _isUpdating, 1, 0) != 0)
+                return;
 
-            if (!res.Ok && !res.Launched && _notifyIcon.Visible)
+            try
             {
-                _notifyIcon.ShowBalloonTip(5000, "WinThumbsPreloader Update", res.Message, ToolTipIcon.Warning);
+                var res = await _updateService.DownloadAndInstallAsync(
+                    restartMinimized: _notifyIcon.Visible,
+                    onProgress: null,
+                    onWillExit: () => Program.ExitApplication(0));
+
+                if (!res.Ok && !res.Launched && _notifyIcon.Visible)
+                {
+                    _notifyIcon.ShowBalloonTip(5000, "WinThumbsPreloader Update", res.Message, ToolTipIcon.Warning);
+                }
+            }
+            finally
+            {
+                System.Threading.Volatile.Write(ref _isUpdating, 0);
             }
         }
 

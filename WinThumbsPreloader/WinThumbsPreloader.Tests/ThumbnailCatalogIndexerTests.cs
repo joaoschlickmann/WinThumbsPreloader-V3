@@ -323,6 +323,19 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        public async Task ShellIdSession_ConstructedOnMtaThread_ThrowsInvalidOperationException()
+        {
+            await Task.Run(() =>
+            {
+                Assert.NotEqual(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+                Assert.Throws<InvalidOperationException>(() =>
+                {
+                    using var _ = new ThumbnailIdResolver.ShellIdSession();
+                });
+            });
+        }
+
+        [Fact]
         public async Task OrphanThumbnailService_CancelActiveJob_ImmediatelyMarksCancelingAndStopsIndexing()
         {
             string mediaRoot = Path.Combine(_tempDir, "CancelRoot");
@@ -466,9 +479,14 @@ namespace WinThumbsPreloader.Tests
         {
             string mediaRoot = Path.Combine(_tempDir, "WorkerFaultRoot");
             Directory.CreateDirectory(mediaRoot);
-            for (int i = 0; i < 40; i++)
+            for (int d = 0; d < 4; d++)
             {
-                CreateSamplePng(Path.Combine(mediaRoot, $"fault_{i:D3}.png"));
+                string subDir = Path.Combine(mediaRoot, $"dir_{d}");
+                Directory.CreateDirectory(subDir);
+                for (int i = 0; i < 10; i++)
+                {
+                    CreateSamplePng(Path.Combine(subDir, $"fault_{d}_{i:D2}.png"));
+                }
             }
 
             var store = new ThumbnailCatalogStore(_dbPath);
@@ -480,6 +498,113 @@ namespace WinThumbsPreloader.Tests
             Assert.False(res.Ok);
             Assert.False(res.Canceled);
             Assert.Contains("Simulated worker resolve fault", res.FailureReason ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task CatalogRootsAsync_CachesVolumeResolutionPerCanonicalParentDirectory()
+        {
+            string mediaRoot = Path.Combine(_tempDir, "CacheDirRoot");
+            string subA = Path.Combine(mediaRoot, "DirA");
+            string subB = Path.Combine(mediaRoot, "DirB");
+            Directory.CreateDirectory(subA);
+            Directory.CreateDirectory(subB);
+
+            for (int i = 0; i < 12; i++)
+            {
+                CreateSamplePng(Path.Combine(subA, $"a_{i:D2}.png"));
+                CreateSamplePng(Path.Combine(subB, $"b_{i:D2}.png"));
+            }
+
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var realProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            var countingProvider = new CountingResolveVolumeProvider(realProvider);
+            var indexer = new ThumbnailCatalogIndexer(store, countingProvider);
+
+            CatalogIndexResult res = await indexer.CatalogRootsAsync(new[] { mediaRoot });
+            Assert.True(res.Ok, res.FailureReason);
+            Assert.True(res.ItemsCataloged >= 24);
+            // At most 1 root pre-warm + DirA + DirB + any directory items (3-4 resolves total vs 24+ per-file calls)
+            Assert.True(countingProvider.ResolveCalls <= 4,
+                $"Expected per-directory cached volume resolution (<= 4 calls), got {countingProvider.ResolveCalls}.");
+        }
+
+        [Fact]
+        public async Task WriterQueue_CoalescesStaggeredObservationsIntoSingleBatchAndRespectsFifoFlush()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+
+            string p1 = Path.Combine(_tempDir, "coal1.png");
+            string p2 = Path.Combine(_tempDir, "coal2.png");
+            string p3 = Path.Combine(_tempDir, "coal3.png");
+            CreateSamplePng(p1);
+            CreateSamplePng(p2);
+            CreateSamplePng(p3);
+
+            long t1 = File.GetLastWriteTimeUtc(p1).Ticks;
+            using var queue = new ThumbnailCatalogWriterQueue(store, volProvider, ThumbnailCatalogWriterQueue.DefaultCapacity, coalesceWindowMs: 400);
+
+            queue.Enqueue(p1, 0xCC01010101010101UL, isDirectory: false, t1);
+            await Task.Delay(35);
+            queue.Enqueue(p2, 0xCC02020202020202UL, isDirectory: false, t1);
+            await Task.Delay(35);
+            queue.Enqueue(p3, 0xCC03030303030303UL, isDirectory: false, t1);
+
+            await queue.FlushAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, queue.CommittedBatchCount);
+            Dictionary<ulong, List<CatalogEntryRecord>> entries = store.GetEntriesForHashes(
+                new[] { 0xCC01010101010101UL, 0xCC02020202020202UL, 0xCC03030303030303UL });
+            Assert.Equal(3, entries.Count);
+        }
+
+        [Fact]
+        public async Task WriterQueue_ConcurrentFlushAndDispose_DoesNotThrowObjectDisposedException()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            string sample = Path.Combine(_tempDir, "race.png");
+            CreateSamplePng(sample);
+            long t0 = File.GetLastWriteTimeUtc(sample).Ticks;
+
+            for (int round = 0; round < 10; round++)
+            {
+                var queue = new ThumbnailCatalogWriterQueue(store, volProvider, ThumbnailCatalogWriterQueue.DefaultCapacity, coalesceWindowMs: 50);
+                for (int i = 0; i < 10; i++)
+                    queue.Enqueue(sample, 0xDD00000000000000UL + (ulong)(round * 10 + i), isDirectory: false, t0);
+
+                Task flushTask = Task.Run(() => queue.FlushAsync());
+                Task disposeTask = Task.Run(() => queue.Dispose());
+                await Task.WhenAll(flushTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        private sealed class CountingResolveVolumeProvider : IVolumeIdentityProvider
+        {
+            private readonly IVolumeIdentityProvider _inner;
+            private int _resolveCalls;
+
+            public int ResolveCalls => Volatile.Read(ref _resolveCalls);
+
+            public CountingResolveVolumeProvider(IVolumeIdentityProvider inner) => _inner = inner;
+
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default)
+                => _inner.GetVolumesSnapshot(cancellationToken);
+
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null)
+            {
+                Interlocked.Increment(ref _resolveCalls);
+                return _inner.ResolvePathToVolume(fullPath, snapshot);
+            }
+
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath)
+                => _inner.ResolveRelativePathOnMountedVolume(volume, relativePath);
+
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default)
+                => _inner.GetProtectedOfflineHints(cancellationToken);
+
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
+                => _inner.IsPathReachableWithinTimeout(path, timeoutMs, out win32Error);
         }
 
         private sealed class FaultAfterNResolvesVolumeProvider : IVolumeIdentityProvider
