@@ -310,5 +310,33 @@ namespace WinThumbsPreloader.Tests
                 Program.AppOptions = prev;
             }
         }
+
+        [Theory]
+        [InlineData("-dry-run")]
+        [InlineData("-compact")]
+        [InlineData("-logical-only")]
+        [InlineData("-no-sync-backup")]
+        public void Constructor_WithOrphanModifierWithoutCleanOrphans_RejectsAsBadOptions(string orphanModifierFlag)
+        {
+            var standalone = new Options([orphanModifierFlag]);
+            Assert.True(standalone.badOrNoArguments);
+            Assert.True(standalone.unknownFlagProvided);
+            Assert.False(standalone.IsGuiLaunch);
+
+            var withSilent = new Options([orphanModifierFlag, "-s"]);
+            Assert.True(withSilent.badOrNoArguments);
+            Assert.True(withSilent.unknownFlagProvided);
+            Assert.False(withSilent.IsGuiLaunch);
+
+            var withPath = new Options([orphanModifierFlag, _tempDir]);
+            Assert.True(withPath.badOrNoArguments);
+            Assert.True(withPath.unknownFlagProvided);
+            Assert.False(withPath.IsGuiLaunch);
+
+            var withCatalogOnly = new Options(["-catalog", orphanModifierFlag, "-s"]);
+            Assert.True(withCatalogOnly.badOrNoArguments);
+            Assert.True(withCatalogOnly.unknownFlagProvided);
+            Assert.False(withCatalogOnly.IsGuiLaunch);
+        }
     }
 }

@@ -23,7 +23,6 @@ namespace WinThumbsPreloader
     internal sealed class SingleInstanceCoordinator : IDisposable
     {
         public const string DefaultScopeId = "WinThumbsPreloader_SingleInstance_v3_CF49DD18-AA76-4E79-97C2-4FEAED1AED5F";
-
         private const uint EVENT_MODIFY_STATE = 0x0002;
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -38,25 +37,30 @@ namespace WinThumbsPreloader
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+        private sealed class RegisteredEventChannel
+        {
+            public EventWaitHandle EventHandle;
+            public RegisteredWaitHandle WaitRegistration;
+        }
+
+        private static readonly (SingleInstanceActivationKind Kind, string EventSuffix)[] ActivationChannels =
+        [
+            (SingleInstanceActivationKind.ShowMainWindow, "Activate"),
+            (SingleInstanceActivationKind.ReopenSettings, "ReopenSettings"),
+            (SingleInstanceActivationKind.ReopenOptimizer, "ReopenOptimizer"),
+            (SingleInstanceActivationKind.ReopenCodecs, "ReopenCodecs"),
+            (SingleInstanceActivationKind.OpenBulkPreloader, "OpenBulkPreloader"),
+            (SingleInstanceActivationKind.Shutdown, "Shutdown")
+        ];
+
         private static readonly object LocalScopesLock = new();
         private static readonly HashSet<string> ActiveLocalScopes = new(StringComparer.OrdinalIgnoreCase);
 
         private readonly string _scopeId;
         private readonly Action<SingleInstanceActivationKind> _onActivate;
+        private readonly List<RegisteredEventChannel> _registeredChannels = new(ActivationChannels.Length);
         private Mutex _mutex;
         private bool _ownsMutex;
-        private EventWaitHandle _activateEvent;
-        private EventWaitHandle _reopenSettingsEvent;
-        private EventWaitHandle _reopenOptimizerEvent;
-        private EventWaitHandle _reopenCodecsEvent;
-        private EventWaitHandle _openBulkEvent;
-        private EventWaitHandle _shutdownEvent;
-        private RegisteredWaitHandle _activateWaitReg;
-        private RegisteredWaitHandle _reopenSettingsWaitReg;
-        private RegisteredWaitHandle _reopenOptimizerWaitReg;
-        private RegisteredWaitHandle _reopenCodecsWaitReg;
-        private RegisteredWaitHandle _openBulkWaitReg;
-        private RegisteredWaitHandle _shutdownWaitReg;
         private int _disposed;
 
         public bool IsPrimaryInstance => _ownsMutex;
@@ -74,18 +78,21 @@ namespace WinThumbsPreloader
             _onActivate = onActivate;
 
             if (_ownsMutex)
-            {
                 InitializeWaitHandles();
-            }
         }
 
         private static string GetMutexName(string scopeId) => $"Local\\{scopeId}_Mutex";
-        private static string GetActivateEventName(string scopeId) => $"Local\\{scopeId}_Activate";
-        private static string GetReopenSettingsEventName(string scopeId) => $"Local\\{scopeId}_ReopenSettings";
-        private static string GetReopenOptimizerEventName(string scopeId) => $"Local\\{scopeId}_ReopenOptimizer";
-        private static string GetReopenCodecsEventName(string scopeId) => $"Local\\{scopeId}_ReopenCodecs";
-        private static string GetOpenBulkEventName(string scopeId) => $"Local\\{scopeId}_OpenBulkPreloader";
-        private static string GetShutdownEventName(string scopeId) => $"Local\\{scopeId}_Shutdown";
+
+        private static string GetEventName(SingleInstanceActivationKind kind, string scopeId)
+        {
+            foreach (var (channelKind, suffix) in ActivationChannels)
+            {
+                if (channelKind == kind)
+                    return $"Local\\{scopeId}_{suffix}";
+            }
+
+            return $"Local\\{scopeId}_Activate";
+        }
 
         public static string GetEffectiveScopeId(string scopeId = null)
         {
@@ -114,14 +121,9 @@ namespace WinThumbsPreloader
                 return false;
             }
 
-            for (int i = 0; i < trimmed.Length; i++)
+            foreach (char c in trimmed)
             {
-                char c = trimmed[i];
-                bool isAsciiAlphaNum =
-                    (c >= 'a' && c <= 'z') ||
-                    (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9');
-
+                bool isAsciiAlphaNum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
                 if (!isAsciiAlphaNum && c != '_' && c != '-')
                     return false;
             }
@@ -138,14 +140,10 @@ namespace WinThumbsPreloader
             lock (LocalScopesLock)
             {
                 if (ActiveLocalScopes.Contains(scopeId))
-                {
                     return null;
-                }
 
-                string mutexName = GetMutexName(scopeId);
-                Mutex mutex = CreatePermissiveMutex(mutexName, out _);
-
-                bool acquired = false;
+                Mutex mutex = CreatePermissiveMutex(GetMutexName(scopeId), out _);
+                bool acquired;
                 try
                 {
                     acquired = mutex.WaitOne(0, false);
@@ -181,11 +179,8 @@ namespace WinThumbsPreloader
             scopeId = GetEffectiveScopeId(scopeId);
             coordinator = TryAcquire(scopeId, onActivate);
             if (coordinator != null)
-            {
                 return true;
-            }
 
-            // Another GUI instance is already active in this user session.
             if (options != null && options.startMinimized)
             {
                 WriteLine("Existing GUI instance detected; ignoring duplicate -startminimized launch.", LoggingFrequency.GUILogging);
@@ -195,55 +190,32 @@ namespace WinThumbsPreloader
             SingleInstanceActivationKind kind = SingleInstanceActivationKind.ShowMainWindow;
             if (options != null)
             {
-                if (options.reopenSettings)
-                    kind = SingleInstanceActivationKind.ReopenSettings;
-                else if (options.reopenOptimizer)
-                    kind = SingleInstanceActivationKind.ReopenOptimizer;
-                else if (options.reopenCodecs)
-                    kind = SingleInstanceActivationKind.ReopenCodecs;
-                else if (options.openBulkPreloader)
-                    kind = SingleInstanceActivationKind.OpenBulkPreloader;
+                if (options.reopenSettings) kind = SingleInstanceActivationKind.ReopenSettings;
+                else if (options.reopenOptimizer) kind = SingleInstanceActivationKind.ReopenOptimizer;
+                else if (options.reopenCodecs) kind = SingleInstanceActivationKind.ReopenCodecs;
+                else if (options.openBulkPreloader) kind = SingleInstanceActivationKind.OpenBulkPreloader;
             }
 
             SignalExistingInstance(kind, scopeId);
             return false;
         }
 
-        public static bool SignalExistingInstance(
-            SingleInstanceActivationKind kind,
-            string scopeId = null)
+        public static bool SignalExistingInstance(SingleInstanceActivationKind kind, string scopeId = null)
         {
             scopeId = GetEffectiveScopeId(scopeId);
-
             if (kind != SingleInstanceActivationKind.Shutdown)
-            {
                 GrantForegroundPermissionToPeerInstances();
-            }
-
-            string eventName = kind switch
-            {
-                SingleInstanceActivationKind.ReopenSettings => GetReopenSettingsEventName(scopeId),
-                SingleInstanceActivationKind.ReopenOptimizer => GetReopenOptimizerEventName(scopeId),
-                SingleInstanceActivationKind.ReopenCodecs => GetReopenCodecsEventName(scopeId),
-                SingleInstanceActivationKind.OpenBulkPreloader => GetOpenBulkEventName(scopeId),
-                SingleInstanceActivationKind.Shutdown => GetShutdownEventName(scopeId),
-                _ => GetActivateEventName(scopeId)
-            };
 
             try
             {
-                IntPtr eventHandle = OpenEventW(EVENT_MODIFY_STATE, false, eventName);
+                IntPtr eventHandle = OpenEventW(EVENT_MODIFY_STATE, false, GetEventName(kind, scopeId));
                 if (eventHandle == IntPtr.Zero)
-                {
                     return false;
-                }
 
                 try
                 {
                     if (!SetEvent(eventHandle))
-                    {
                         return false;
-                    }
                 }
                 finally
                 {
@@ -276,93 +248,41 @@ namespace WinThumbsPreloader
                     }
                 }
             }
-            catch
-            {
-                // Best effort for Win32 foreground transfer
-            }
+            catch { }
         }
 
-        public static bool SignalShutdown(string scopeId = null)
-        {
-            return SignalExistingInstance(SingleInstanceActivationKind.Shutdown, scopeId);
-        }
+        public static bool SignalShutdown(string scopeId = null) =>
+            SignalExistingInstance(SingleInstanceActivationKind.Shutdown, scopeId);
 
         private void InitializeWaitHandles()
         {
             try
             {
-                _activateEvent = CreateOrOpenPermissiveEvent(GetActivateEventName(_scopeId));
-                _reopenSettingsEvent = CreateOrOpenPermissiveEvent(GetReopenSettingsEventName(_scopeId));
-                _reopenOptimizerEvent = CreateOrOpenPermissiveEvent(GetReopenOptimizerEventName(_scopeId));
-                _reopenCodecsEvent = CreateOrOpenPermissiveEvent(GetReopenCodecsEventName(_scopeId));
-                _openBulkEvent = CreateOrOpenPermissiveEvent(GetOpenBulkEventName(_scopeId));
-                _shutdownEvent = CreateOrOpenPermissiveEvent(GetShutdownEventName(_scopeId));
-
-                _activateWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _activateEvent,
-                    (_, timedOut) =>
+                foreach (var (kind, suffix) in ActivationChannels)
+                {
+                    EventWaitHandle evt = CreateOrOpenPermissiveEvent($"Local\\{_scopeId}_{suffix}");
+                    SingleInstanceActivationKind capturedKind = kind;
+                    try
                     {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.ShowMainWindow);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
+                        RegisteredWaitHandle reg = ThreadPool.RegisterWaitForSingleObject(
+                            evt,
+                            (_, timedOut) =>
+                            {
+                                if (!timedOut && Volatile.Read(ref _disposed) == 0)
+                                    _onActivate?.Invoke(capturedKind);
+                            },
+                            null,
+                            Timeout.Infinite,
+                            executeOnlyOnce: false);
 
-                _reopenSettingsWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _reopenSettingsEvent,
-                    (_, timedOut) =>
+                        _registeredChannels.Add(new RegisteredEventChannel { EventHandle = evt, WaitRegistration = reg });
+                    }
+                    catch
                     {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.ReopenSettings);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
-
-                _reopenOptimizerWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _reopenOptimizerEvent,
-                    (_, timedOut) =>
-                    {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.ReopenOptimizer);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
-
-                _reopenCodecsWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _reopenCodecsEvent,
-                    (_, timedOut) =>
-                    {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.ReopenCodecs);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
-
-                _openBulkWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _openBulkEvent,
-                    (_, timedOut) =>
-                    {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.OpenBulkPreloader);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
-
-                _shutdownWaitReg = ThreadPool.RegisterWaitForSingleObject(
-                    _shutdownEvent,
-                    (_, timedOut) =>
-                    {
-                        if (!timedOut && Volatile.Read(ref _disposed) == 0)
-                            _onActivate?.Invoke(SingleInstanceActivationKind.Shutdown);
-                    },
-                    null,
-                    Timeout.Infinite,
-                    executeOnlyOnce: false);
+                        try { evt.Dispose(); } catch { }
+                        throw;
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -370,25 +290,24 @@ namespace WinThumbsPreloader
             }
         }
 
+        private static void PopulateSecurityRules(Action<SecurityIdentifier, bool> addRule)
+        {
+            addRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), true);
+            addRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), true);
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            if (identity.User != null)
+                addRule(identity.User, false);
+        }
+
         private static Mutex CreatePermissiveMutex(string name, out bool createdNew)
         {
             try
             {
                 var security = new MutexSecurity();
-                var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                security.AddAccessRule(new MutexAccessRule(admins, MutexRights.FullControl, AccessControlType.Allow));
-                security.AddAccessRule(new MutexAccessRule(system, MutexRights.FullControl, AccessControlType.Allow));
-
-                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                if (identity.User != null)
-                {
-                    security.AddAccessRule(new MutexAccessRule(
-                        identity.User,
-                        MutexRights.Synchronize | MutexRights.Modify,
-                        AccessControlType.Allow));
-                }
-
+                PopulateSecurityRules((sid, full) => security.AddAccessRule(new MutexAccessRule(
+                    sid,
+                    full ? MutexRights.FullControl : MutexRights.Synchronize | MutexRights.Modify,
+                    AccessControlType.Allow)));
                 return MutexAcl.Create(initiallyOwned: false, name, out createdNew, security);
             }
             catch
@@ -402,26 +321,11 @@ namespace WinThumbsPreloader
             try
             {
                 var security = new EventWaitHandleSecurity();
-                var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                security.AddAccessRule(new EventWaitHandleAccessRule(admins, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-                security.AddAccessRule(new EventWaitHandleAccessRule(system, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-
-                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                if (identity.User != null)
-                {
-                    security.AddAccessRule(new EventWaitHandleAccessRule(
-                        identity.User,
-                        EventWaitHandleRights.Synchronize | EventWaitHandleRights.Modify,
-                        AccessControlType.Allow));
-                }
-
-                return EventWaitHandleAcl.Create(
-                    initialState: false,
-                    EventResetMode.AutoReset,
-                    name,
-                    out _,
-                    security);
+                PopulateSecurityRules((sid, full) => security.AddAccessRule(new EventWaitHandleAccessRule(
+                    sid,
+                    full ? EventWaitHandleRights.FullControl : EventWaitHandleRights.Synchronize | EventWaitHandleRights.Modify,
+                    AccessControlType.Allow)));
+                return EventWaitHandleAcl.Create(initialState: false, EventResetMode.AutoReset, name, out _, security);
             }
             catch
             {
@@ -439,9 +343,7 @@ namespace WinThumbsPreloader
             {
                 using var waitDone = new ManualResetEvent(false);
                 if (handle.Unregister(waitDone))
-                {
                     waitDone.WaitOne(TimeSpan.FromSeconds(2));
-                }
             }
             catch { }
         }
@@ -451,26 +353,15 @@ namespace WinThumbsPreloader
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            UnregisterWaitHandle(ref _activateWaitReg);
-            UnregisterWaitHandle(ref _reopenSettingsWaitReg);
-            UnregisterWaitHandle(ref _reopenOptimizerWaitReg);
-            UnregisterWaitHandle(ref _reopenCodecsWaitReg);
-            UnregisterWaitHandle(ref _openBulkWaitReg);
-            UnregisterWaitHandle(ref _shutdownWaitReg);
+            foreach (RegisteredEventChannel channel in _registeredChannels)
+                UnregisterWaitHandle(ref channel.WaitRegistration);
 
-            try { _activateEvent?.Dispose(); } catch { }
-            try { _reopenSettingsEvent?.Dispose(); } catch { }
-            try { _reopenOptimizerEvent?.Dispose(); } catch { }
-            try { _reopenCodecsEvent?.Dispose(); } catch { }
-            try { _openBulkEvent?.Dispose(); } catch { }
-            try { _shutdownEvent?.Dispose(); } catch { }
-
-            _activateEvent = null;
-            _reopenSettingsEvent = null;
-            _reopenOptimizerEvent = null;
-            _reopenCodecsEvent = null;
-            _openBulkEvent = null;
-            _shutdownEvent = null;
+            foreach (RegisteredEventChannel channel in _registeredChannels)
+            {
+                try { channel.EventHandle?.Dispose(); } catch { }
+                channel.EventHandle = null;
+            }
+            _registeredChannels.Clear();
 
             lock (LocalScopesLock)
             {

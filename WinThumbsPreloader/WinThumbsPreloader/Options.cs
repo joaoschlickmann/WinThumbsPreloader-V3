@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using static WinThumbsPreloader.Logger;
 
@@ -55,9 +56,9 @@ namespace WinThumbsPreloader
             WriteLine("Starting to parse arguments. - Options(string[] arguments)", LoggingFrequency.AllLogging);
 
             // Default options
-            badOrNoArguments = (arguments.Length == 0);
-            if (badOrNoArguments)
+            if (arguments == null || arguments.Length == 0)
             {
+                badOrNoArguments = true;
                 WriteLine("No arguments provided.", LoggingFrequency.AllLogging);
                 return;
             }
@@ -77,269 +78,77 @@ namespace WinThumbsPreloader
                 if (string.IsNullOrWhiteSpace(arg))
                 {
                     WriteLine("Empty argument provided.", LoggingFrequency.AllLogging);
-
                     badOrNoArguments = true;
                     return;
                 }
 
-                // Flags
-
+                // Terminal / mode-switching flags
                 if (arg.Equals("-startminimized", StringComparison.OrdinalIgnoreCase))
                 {
                     startMinimized = true;
                     break;
                 }
-                else if (arg.Equals("-reopensettings", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-reopensettings", StringComparison.OrdinalIgnoreCase))
                 {
                     reopenSettings = true;
                     break;
                 }
-                else if (arg.Equals("-reopenoptimizer", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-reopenoptimizer", StringComparison.OrdinalIgnoreCase))
                 {
                     reopenOptimizer = true;
                     break;
                 }
-                else if (arg.Equals("-reopencodecs", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-reopencodecs", StringComparison.OrdinalIgnoreCase))
                 {
                     reopenCodecs = true;
                     break;
                 }
-                else if (arg.Equals("-b", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-b", StringComparison.OrdinalIgnoreCase))
                 {
                     openBulkPreloader = true;
                     break;
                 }
-                else if (arg.Equals("-apply-codecs", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-apply-codecs", StringComparison.OrdinalIgnoreCase))
                 {
-                    applyCodecs = true;
-                    bool hasMask = false;
-
-                    for (int j = i + 1; j < arguments.Length; j++)
-                    {
-                        string subArg = arguments[j]?.Trim() ?? string.Empty;
-                        if (subArg.StartsWith("-codecs-mask:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            ReadOnlySpan<char> maskSpan = subArg.AsSpan("-codecs-mask:".Length).Trim();
-                            bool parsedMask = maskSpan.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                                ? int.TryParse(maskSpan.Slice(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out codecsMask)
-                                : int.TryParse(maskSpan, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out codecsMask);
-
-                            if (!parsedMask || codecsMask < 0 || codecsMask > CodecManager.AllCodecsMask)
-                            {
-                                applyCodecs = false;
-                                unknownFlagProvided = true;
-                                badOrNoArguments = true;
-                                return;
-                            }
-
-                            hasMask = true;
-                        }
-                        else
-                        {
-                            applyCodecs = false;
-                            unknownFlagProvided = true;
-                            badOrNoArguments = true;
-                            return;
-                        }
-                    }
-
-                    if (!hasMask)
-                    {
-                        applyCodecs = false;
-                        unknownFlagProvided = true;
-                        badOrNoArguments = true;
+                    if (!TryParseApplyCodecsArgs(arguments, i))
                         return;
-                    }
-
                     break;
                 }
-                else if (arg.Equals("-uninstall-codecs", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-uninstall-codecs", StringComparison.OrdinalIgnoreCase))
                 {
                     if (i + 1 < arguments.Length)
                     {
-                        unknownFlagProvided = true;
-                        badOrNoArguments = true;
+                        FailWithUnknownFlag();
                         return;
                     }
                     uninstallCodecs = true;
                     break;
                 }
-                else if (arg.Equals("-apply-optimizations", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-apply-optimizations", StringComparison.OrdinalIgnoreCase))
                 {
-                    applyOptimizations = true;
-
-                    for (int j = i + 1; j < arguments.Length; j++)
-                    {
-                        string subArg = arguments[j]?.Trim() ?? string.Empty;
-                        if (subArg.StartsWith("-profile-mask:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            ReadOnlySpan<char> maskSpan = subArg.AsSpan("-profile-mask:".Length).Trim();
-                            bool parsedMask = maskSpan.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                                ? int.TryParse(maskSpan.Slice(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out optimizationProfileMask)
-                                : int.TryParse(maskSpan, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out optimizationProfileMask);
-
-                            if (!parsedMask || optimizationProfileMask < 0 || optimizationProfileMask > 0xFFFF)
-                            {
-                                applyOptimizations = false;
-                                unknownFlagProvided = true;
-                                badOrNoArguments = true;
-                                return;
-                            }
-
-                            hasExplicitOptimizationProfile = true;
-                        }
-                        else if (subArg.StartsWith("-icon-cache-kb:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            ReadOnlySpan<char> kbSpan = subArg.AsSpan("-icon-cache-kb:".Length).Trim();
-                            if (!int.TryParse(kbSpan, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedKb) || parsedKb <= 0)
-                            {
-                                applyOptimizations = false;
-                                unknownFlagProvided = true;
-                                badOrNoArguments = true;
-                                return;
-                            }
-
-                            optimizationIconCacheKb = Math.Clamp(parsedKb, 1024, 65536);
-                        }
-                        else
-                        {
-                            applyOptimizations = false;
-                            unknownFlagProvided = true;
-                            badOrNoArguments = true;
-                            return;
-                        }
-                    }
-
+                    if (!TryParseApplyOptimizationsArgs(arguments, i))
+                        return;
                     break;
                 }
-                else if (arg.Equals("-restore-defaults", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-restore-defaults", StringComparison.OrdinalIgnoreCase))
                 {
                     restoreDefaults = true;
                     break;
                 }
-                else if (arg.Equals("-shutdown", StringComparison.OrdinalIgnoreCase))
+                if (arg.Equals("-shutdown", StringComparison.OrdinalIgnoreCase))
                 {
                     shutdownExisting = true;
                     break;
                 }
 
-                if (arg.Equals("-r", StringComparison.OrdinalIgnoreCase))
+                // Preloader / catalog / orphan modifier flags
+                if (TryParseStandardFlag(arg))
                 {
-                    includeNestedDirectories = true;
-                    continue;
-                }
-
-                if (arg.Equals("-s", StringComparison.OrdinalIgnoreCase))
-                {
-                    silentMode = true;
-                    continue;
-                }
-
-                if (arg.Equals("-scheduled", StringComparison.OrdinalIgnoreCase))
-                {
-                    isScheduled = true;
-                    continue;
-                }
-
-                if (arg.Equals("-catalog", StringComparison.OrdinalIgnoreCase))
-                {
-                    catalogDrives = true;
-                    continue;
-                }
-
-                if (arg.Equals("-clean-orphans", StringComparison.OrdinalIgnoreCase))
-                {
-                    cleanOrphans = true;
-                    continue;
-                }
-
-                if (arg.Equals("-dry-run", StringComparison.OrdinalIgnoreCase))
-                {
-                    dryRunOrphans = true;
-                    continue;
-                }
-
-                if (arg.Equals("-logical-only", StringComparison.OrdinalIgnoreCase))
-                {
-                    logicalOnlyOrphans = true;
-                    compactOrphans = false;
-                    continue;
-                }
-
-                if (arg.Equals("-compact", StringComparison.OrdinalIgnoreCase))
-                {
-                    compactOrphans = true;
-                    logicalOnlyOrphans = false;
-                    continue;
-                }
-
-                if (arg.Equals("-no-sync-backup", StringComparison.OrdinalIgnoreCase))
-                {
-                    noSyncBackupOrphans = true;
-                    continue;
-                }
-
-                // -m = multithread auto
-                if (arg.Equals("-m", StringComparison.OrdinalIgnoreCase))
-                {
-                    multiThreaded = true;
-                    threadCount = -1; // auto
-                    continue;
-                }
-
-                // -m:<n>
-                if (arg.StartsWith("-m:", StringComparison.OrdinalIgnoreCase))
-                {
-                    multiThreaded = true;
-
-                    ReadOnlySpan<char> span = arg.AsSpan(3);
-                    if (int.TryParse(span, out int n))
-                        threadCount = n;
-
-                    continue;
-                }
-
-                // -m<n>  (e.g., -m3, -m12...)
-                if (arg.StartsWith("-m", StringComparison.OrdinalIgnoreCase) && arg.Length > 2 && char.IsDigit(arg[2]))
-                {
-                    multiThreaded = true;
-
-                    ReadOnlySpan<char> span = arg.AsSpan(2);
-                    if (int.TryParse(span, out int n))
-                        threadCount = n;
-
-                    continue;
-                }
-
-                // -maxinstances:<n> or -p:<n>
-                if (arg.StartsWith("-maxinstances:", StringComparison.OrdinalIgnoreCase))
-                {
-                    ReadOnlySpan<char> span = arg.AsSpan("-maxinstances:".Length);
-                    if (int.TryParse(span, out int maxInst) && maxInst > 0)
-                        maxParallelInstances = maxInst;
-
-                    continue;
-                }
-
-                if (arg.StartsWith("-p:", StringComparison.OrdinalIgnoreCase))
-                {
-                    ReadOnlySpan<char> span = arg.AsSpan("-p:".Length);
-                    if (int.TryParse(span, out int maxInst) && maxInst > 0)
-                        maxParallelInstances = maxInst;
-
                     continue;
                 }
 
                 // Paths
-
-                if (TryAddPath(arg))
-                {
-                    continue;
-                }
-
-                // Legacy comma-separated paths fallback:
-                // allows C:\,D:\ but does not break real paths that contain commas.
-                if (TryAddCommaSeparatedPaths(arg))
+                if (TryAddPath(arg) || TryAddCommaSeparatedPaths(arg))
                 {
                     continue;
                 }
@@ -348,22 +157,197 @@ namespace WinThumbsPreloader
                 if (trimmedArg.StartsWith("-", StringComparison.Ordinal))
                 {
                     WriteLine("Unrecognized CLI flag: " + trimmedArg, LoggingFrequency.AllLogging);
-                    unknownFlagProvided = true;
-                    badOrNoArguments = true;
+                    FailWithUnknownFlag();
                     return;
                 }
 
                 WriteLine("Invalid path argument: " + arg, LoggingFrequency.AllLogging);
-
                 invalidPathProvided = true;
-                invalidPath = arg.Trim().Trim('"');
+                invalidPath = trimmedArg;
                 badOrNoArguments = true;
+                return;
+            }
+
+            bool hasOrphanModifier = dryRunOrphans || logicalOnlyOrphans || compactOrphans || noSyncBackupOrphans;
+            if (hasOrphanModifier && !cleanOrphans)
+            {
+                WriteLine("Orphan cleanup modifier flag provided without -clean-orphans.", LoggingFrequency.AllLogging);
+                dryRunOrphans = false;
+                logicalOnlyOrphans = false;
+                compactOrphans = false;
+                noSyncBackupOrphans = false;
+                FailWithUnknownFlag();
                 return;
             }
 
             if (paths.Count == 0 && !catalogDrives && !cleanOrphans && !openBulkPreloader)
                 badOrNoArguments = true;
         }
+
+        private bool TryParseApplyCodecsArgs(string[] arguments, int startIndex)
+        {
+            applyCodecs = true;
+            bool hasMask = false;
+
+            for (int j = startIndex + 1; j < arguments.Length; j++)
+            {
+                string subArg = arguments[j]?.Trim() ?? string.Empty;
+                if (subArg.StartsWith("-codecs-mask:", StringComparison.OrdinalIgnoreCase) &&
+                    TryParseIntMask(subArg.AsSpan("-codecs-mask:".Length), CodecManager.AllCodecsMask, out codecsMask))
+                {
+                    hasMask = true;
+                    continue;
+                }
+
+                applyCodecs = false;
+                return FailWithUnknownFlag();
+            }
+
+            if (!hasMask)
+            {
+                applyCodecs = false;
+                return FailWithUnknownFlag();
+            }
+
+            return true;
+        }
+
+        private bool TryParseApplyOptimizationsArgs(string[] arguments, int startIndex)
+        {
+            applyOptimizations = true;
+
+            for (int j = startIndex + 1; j < arguments.Length; j++)
+            {
+                string subArg = arguments[j]?.Trim() ?? string.Empty;
+                if (subArg.StartsWith("-profile-mask:", StringComparison.OrdinalIgnoreCase) &&
+                    TryParseIntMask(subArg.AsSpan("-profile-mask:".Length), 0xFFFF, out optimizationProfileMask))
+                {
+                    hasExplicitOptimizationProfile = true;
+                    continue;
+                }
+
+                if (subArg.StartsWith("-icon-cache-kb:", StringComparison.OrdinalIgnoreCase) &&
+                    TryParseInvariantInt(subArg.AsSpan("-icon-cache-kb:".Length), out int parsedKb) &&
+                    parsedKb > 0)
+                {
+                    optimizationIconCacheKb = Math.Clamp(parsedKb, 1024, 65536);
+                    continue;
+                }
+
+                applyOptimizations = false;
+                return FailWithUnknownFlag();
+            }
+
+            return true;
+        }
+
+        private bool TryParseStandardFlag(string arg)
+        {
+            if (arg.Equals("-r", StringComparison.OrdinalIgnoreCase))
+            {
+                includeNestedDirectories = true;
+                return true;
+            }
+            if (arg.Equals("-s", StringComparison.OrdinalIgnoreCase))
+            {
+                silentMode = true;
+                return true;
+            }
+            if (arg.Equals("-scheduled", StringComparison.OrdinalIgnoreCase))
+            {
+                isScheduled = true;
+                return true;
+            }
+            if (arg.Equals("-catalog", StringComparison.OrdinalIgnoreCase))
+            {
+                catalogDrives = true;
+                return true;
+            }
+            if (arg.Equals("-clean-orphans", StringComparison.OrdinalIgnoreCase))
+            {
+                cleanOrphans = true;
+                return true;
+            }
+            if (arg.Equals("-dry-run", StringComparison.OrdinalIgnoreCase))
+            {
+                dryRunOrphans = true;
+                return true;
+            }
+            if (arg.Equals("-logical-only", StringComparison.OrdinalIgnoreCase))
+            {
+                logicalOnlyOrphans = true;
+                compactOrphans = false;
+                return true;
+            }
+            if (arg.Equals("-compact", StringComparison.OrdinalIgnoreCase))
+            {
+                compactOrphans = true;
+                logicalOnlyOrphans = false;
+                return true;
+            }
+            if (arg.Equals("-no-sync-backup", StringComparison.OrdinalIgnoreCase))
+            {
+                noSyncBackupOrphans = true;
+                return true;
+            }
+            if (arg.Equals("-m", StringComparison.OrdinalIgnoreCase))
+            {
+                multiThreaded = true;
+                threadCount = -1; // auto
+                return true;
+            }
+            if (arg.StartsWith("-m:", StringComparison.OrdinalIgnoreCase))
+            {
+                multiThreaded = true;
+                if (TryParseInvariantInt(arg.AsSpan(3), out int n))
+                    threadCount = n;
+                return true;
+            }
+            if (arg.StartsWith("-m", StringComparison.OrdinalIgnoreCase) && arg.Length > 2 && char.IsDigit(arg[2]))
+            {
+                multiThreaded = true;
+                if (TryParseInvariantInt(arg.AsSpan(2), out int n))
+                    threadCount = n;
+                return true;
+            }
+
+            return TryParseMaxInstancesArg(arg);
+        }
+
+        private bool TryParseMaxInstancesArg(string arg)
+        {
+            ReadOnlySpan<char> valueSpan;
+            if (arg.StartsWith("-maxinstances:", StringComparison.OrdinalIgnoreCase))
+                valueSpan = arg.AsSpan("-maxinstances:".Length);
+            else if (arg.StartsWith("-p:", StringComparison.OrdinalIgnoreCase))
+                valueSpan = arg.AsSpan("-p:".Length);
+            else
+                return false;
+
+            if (TryParseInvariantInt(valueSpan, out int maxInst) && maxInst > 0)
+                maxParallelInstances = maxInst;
+
+            return true;
+        }
+
+        private bool FailWithUnknownFlag()
+        {
+            unknownFlagProvided = true;
+            badOrNoArguments = true;
+            return false;
+        }
+
+        private static bool TryParseIntMask(ReadOnlySpan<char> rawSpan, int maxValue, out int mask)
+        {
+            ReadOnlySpan<char> span = rawSpan.Trim();
+            bool parsed = span.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                ? int.TryParse(span.Slice(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out mask)
+                : int.TryParse(span, NumberStyles.Integer, CultureInfo.InvariantCulture, out mask);
+            return parsed && mask >= 0 && mask <= maxValue;
+        }
+
+        private static bool TryParseInvariantInt(ReadOnlySpan<char> rawSpan, out int value) =>
+            int.TryParse(rawSpan.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
 
         private bool TryAddPath(string rawPath)
         {

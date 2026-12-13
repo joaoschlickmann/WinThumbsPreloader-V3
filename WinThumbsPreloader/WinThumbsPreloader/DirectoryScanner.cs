@@ -30,6 +30,14 @@ namespace WinThumbsPreloader
     {
         public const int MaxDirectoryDepth = 128;
 
+        private readonly record struct PendingDirectory(
+            string FullPath,
+            string CanonicalKey,
+            string? ParentPath,
+            string? FolderName,
+            int Depth,
+            long LastWriteUtcTicks);
+
         public volatile bool cancelled = false;
         public int totalItemsCount = 0;
         public volatile bool scanCompleted = false;
@@ -81,13 +89,8 @@ namespace WinThumbsPreloader
             {
                 var exts = Settings.Default.ExtensionsText
                     .Split([',', ' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries)
-                    .Select(ext => ext.Trim())
-                    .Where(ext => ext.Length > 0)
-                    .Select(ext =>
-                    {
-                        ext = ext.TrimStart('.');
-                        return "." + ext.ToLowerInvariant();
-                    })
+                    .Select(ext => "." + ext.Trim().TrimStart('.').ToLowerInvariant())
+                    .Where(ext => ext.Length > 1)
                     .Distinct();
 
                 return new HashSet<string>(exts, StringComparer.OrdinalIgnoreCase);
@@ -113,17 +116,11 @@ namespace WinThumbsPreloader
             try
             {
                 if (!includeNestedDirectories)
-                {
                     ScanFirstLevelToChannel(writer, cancellationToken);
-                }
                 else if (multiThreaded)
-                {
                     ScanNestedParallelToChannel(writer, cancellationToken);
-                }
                 else
-                {
                     ScanNestedSequentialToChannel(writer, cancellationToken);
-                }
             }
             finally
             {
@@ -182,14 +179,10 @@ namespace WinThumbsPreloader
 
             var scannedList = new List<ScannedItem>();
             while (channel.Reader.TryRead(out ScannedItem item))
-            {
                 scannedList.Add(item);
-            }
 
             if (multiThreaded && includeNestedDirectories)
-            {
                 scannedList.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
-            }
 
             return scannedList.ToArray();
         }
@@ -197,28 +190,18 @@ namespace WinThumbsPreloader
         private bool ShouldIncludeFileName(ReadOnlySpan<char> fileName)
         {
             ReadOnlySpan<char> ext = Path.GetExtension(fileName);
-
-            return !ext.IsEmpty &&
-                   (thumbnailExtensions.Count == 0 || thumbnailExtensionsSpanLookup.Contains(ext));
+            return !ext.IsEmpty && (thumbnailExtensions.Count == 0 || thumbnailExtensionsSpanLookup.Contains(ext));
         }
 
         private bool DirectoryContainsMatchingFile(string directoryPath, EnumerationOptions enumOptions)
         {
-            var enumerable = new FileSystemEnumerable<bool>(
-                directoryPath,
-                static (ref FileSystemEntry _) => true,
-                enumOptions)
+            var enumerable = new FileSystemEnumerable<bool>(directoryPath, static (ref FileSystemEntry _) => true, enumOptions)
             {
                 ShouldIncludePredicate = matchFileOnlyPredicate
             };
 
             foreach (bool _ in enumerable)
-            {
-                if (cancelled)
-                    return false;
-
-                return true;
-            }
+                return !cancelled;
 
             return false;
         }
@@ -230,11 +213,7 @@ namespace WinThumbsPreloader
         {
             return new FileSystemEnumerable<(string Name, bool IsDirectory, FileAttributes Attributes, long LastWriteUtcTicks)>(
                 directoryPath,
-                static (ref FileSystemEntry entry) => (
-                    entry.FileName.ToString(),
-                    entry.IsDirectory,
-                    entry.Attributes,
-                    entry.LastWriteTimeUtc.UtcTicks),
+                static (ref FileSystemEntry entry) => (entry.FileName.ToString(), entry.IsDirectory, entry.Attributes, entry.LastWriteTimeUtc.UtcTicks),
                 enumOptions)
             {
                 ShouldIncludePredicate = includeDirectories ? includeDirsPredicate : filesOnlyPredicate
@@ -244,25 +223,17 @@ namespace WinThumbsPreloader
         private void ScanFirstLevelToChannel(ChannelWriter<ScannedItem> writer, CancellationToken cancellationToken)
         {
             WriteLine("Scanning items for only first level", LoggingFrequency.PreloaderLogging);
-
-            var enumOptions = new EnumerationOptions
-            {
-                IgnoreInaccessible = true,
-                AttributesToSkip = 0,
-                RecurseSubdirectories = false
-            };
+            var enumOptions = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0, RecurseSubdirectories = false };
 
             try
             {
                 string rootFullName = Path.GetFullPath(path);
-
                 foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(rootFullName, enumOptions, preloadFolderIcons))
                 {
                     if (cancelled || cancellationToken.IsCancellationRequested)
                         break;
 
                     string entryFullName = Path.Join(rootFullName, name);
-
                     if (isDirectory)
                     {
                         if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
@@ -277,9 +248,7 @@ namespace WinThumbsPreloader
                         try
                         {
                             if (DirectoryContainsMatchingFile(entryFullName, enumOptions))
-                            {
                                 TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, rootFullName, name, true, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken);
-                            }
                         }
                         catch (Exception e)
                         {
@@ -298,82 +267,95 @@ namespace WinThumbsPreloader
             }
         }
 
-        private void ScanNestedSequentialToChannel(ChannelWriter<ScannedItem> writer, CancellationToken cancellationToken)
+        private PendingDirectory CreateRootDirectory(out string rootFullName, out string rootCanonical)
         {
-            WriteLine("Scanning items for nested directories sequentially", LoggingFrequency.PreloaderLogging);
-
-            var enumOptions = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0 };
-            var queue = new Queue<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth, long LastWriteUtcTicks)>();
-            var visitedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            string rootFullName = Path.GetFullPath(path);
-            string rootCanonical = PathSecurity.TryGetCanonicalPathKey(rootFullName, out string? rk) && rk != null
+            rootFullName = Path.GetFullPath(path);
+            rootCanonical = PathSecurity.TryGetCanonicalPathKey(rootFullName, out string? rk) && rk != null
                 ? rk
                 : PathSecurity.NormalizePathKey(rootFullName);
 
-            visitedTargets.Add(PathSecurity.NormalizePathKey(rootFullName));
-            visitedTargets.Add(rootCanonical);
-            queue.Enqueue((rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0, 0));
+            return new PendingDirectory(rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0, 0);
+        }
+
+        private static string? TryResolveChildCanonicalKey(string parentCanonical, string entryFullName, string entryName, FileAttributes attributes)
+        {
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return PathSecurity.TryGetCanonicalPathKey(entryFullName, out string? resolvedKey) && !string.IsNullOrEmpty(resolvedKey)
+                    ? resolvedKey
+                    : null;
+            }
+
+            return PathSecurity.NormalizePathKey(Path.Join(parentCanonical, entryName));
+        }
+
+        private bool ProcessDirectoryEntries(
+            in PendingDirectory currentDir,
+            EnumerationOptions enumOptions,
+            ChannelWriter<ScannedItem> writer,
+            CancellationToken cancellationToken,
+            Func<bool> shouldAbort,
+            Func<string, bool> tryMarkVisited,
+            Action<PendingDirectory> enqueueSubdirectory)
+        {
+            bool directoryContainsThumbnail = false;
+
+            try
+            {
+                foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(currentDir.FullPath, enumOptions, includeDirectories: true))
+                {
+                    if (shouldAbort())
+                        return false;
+
+                    string entryFullName = Path.Join(currentDir.FullPath, name);
+                    if (isDirectory)
+                    {
+                        int nextDepth = currentDir.Depth + 1;
+                        if (nextDepth > MaxDirectoryDepth || (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName)))
+                            continue;
+
+                        string? childCanonical = TryResolveChildCanonicalKey(currentDir.CanonicalKey, entryFullName, name, attributes);
+                        if (childCanonical == null || !tryMarkVisited(childCanonical))
+                            continue;
+
+                        enqueueSubdirectory(new PendingDirectory(entryFullName, childCanonical, currentDir.FullPath, name, nextDepth, lastWriteUtcTicks));
+                    }
+                    else if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, currentDir.FullPath, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken))
+                    {
+                        directoryContainsThumbnail = true;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                WriteLine("Exception thrown while scanning directory: " + e.Message, LoggingFrequency.DebugLogging);
+            }
+
+            if (!shouldAbort() && !cancelled && !cancellationToken.IsCancellationRequested && preloadFolderIcons && (directoryContainsThumbnail || preloadAllFolders))
+            {
+                TryEnqueueScannedItem(writer, new ScannedItem(currentDir.FullPath, currentDir.ParentPath, currentDir.FolderName, true, isNetworkPath, FileAttributes.Directory, currentDir.LastWriteUtcTicks), cancellationToken);
+            }
+
+            return true;
+        }
+
+        private void ScanNestedSequentialToChannel(ChannelWriter<ScannedItem> writer, CancellationToken cancellationToken)
+        {
+            WriteLine("Scanning items for nested directories sequentially", LoggingFrequency.PreloaderLogging);
+            var enumOptions = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0 };
+            PendingDirectory rootDir = CreateRootDirectory(out string rootFullName, out string rootCanonical);
+
+            var visitedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { PathSecurity.NormalizePathKey(rootFullName), rootCanonical };
+            var queue = new Queue<PendingDirectory>();
+            queue.Enqueue(rootDir);
 
             while (queue.Count > 0 && !cancelled && !cancellationToken.IsCancellationRequested)
             {
-                var (currentPath, currentCanonical, parentPath, folderName, depth, dirLastWriteTicks) = queue.Dequeue();
-                bool directoryContainsThumbnail = false;
-
-                try
-                {
-                    foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(currentPath, enumOptions, includeDirectories: true))
-                    {
-                        if (cancelled || cancellationToken.IsCancellationRequested) break;
-
-                        string entryFullName = Path.Join(currentPath, name);
-
-                        if (isDirectory)
-                        {
-                            int nextDepth = depth + 1;
-                            if (nextDepth > MaxDirectoryDepth)
-                                continue;
-
-                            if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
-                                continue;
-
-                            bool isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
-                            string childCanonical;
-                            if (isReparsePoint)
-                            {
-                                if (!PathSecurity.TryGetCanonicalPathKey(entryFullName, out string? resolvedKey) || string.IsNullOrEmpty(resolvedKey))
-                                    continue;
-
-                                childCanonical = resolvedKey;
-                            }
-                            else
-                            {
-                                childCanonical = PathSecurity.NormalizePathKey(Path.Join(currentCanonical, name));
-                            }
-
-                            if (!visitedTargets.Add(childCanonical))
-                                continue;
-
-                            queue.Enqueue((entryFullName, childCanonical, currentPath, name, nextDepth, lastWriteUtcTicks));
-                        }
-                        else
-                        {
-                            if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, currentPath, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken))
-                            {
-                                directoryContainsThumbnail = true;
-                            }
-                        }
-                    }
-
-                    if (!cancelled && !cancellationToken.IsCancellationRequested && preloadFolderIcons && (directoryContainsThumbnail || preloadAllFolders))
-                    {
-                        TryEnqueueScannedItem(writer, new ScannedItem(currentPath, parentPath, folderName, true, isNetworkPath, FileAttributes.Directory, dirLastWriteTicks), cancellationToken);
-                    }
-                }
-                catch (Exception e)
-                {
-                    WriteLine("Exception thrown while scanning directory: " + e.Message, LoggingFrequency.DebugLogging);
-                }
+                ProcessDirectoryEntries(
+                    queue.Dequeue(), enumOptions, writer, cancellationToken,
+                    () => cancelled || cancellationToken.IsCancellationRequested,
+                    visitedTargets.Add,
+                    queue.Enqueue);
             }
         }
 
@@ -384,19 +366,13 @@ namespace WinThumbsPreloader
             WriteLine($"Scanning items for nested directories in parallel (degree={scannerDegree})", LoggingFrequency.PreloaderLogging);
 
             var enumOptions = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0 };
-            string rootFullName = Path.GetFullPath(path);
-            string rootCanonical = PathSecurity.TryGetCanonicalPathKey(rootFullName, out string? rk) && rk != null
-                ? rk
-                : PathSecurity.NormalizePathKey(rootFullName);
+            PendingDirectory rootDir = CreateRootDirectory(out string rootFullName, out string rootCanonical);
 
             var visitedTargets = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             visitedTargets.TryAdd(PathSecurity.NormalizePathKey(rootFullName), 0);
             visitedTargets.TryAdd(rootCanonical, 0);
 
-            using var directoriesToProcess = new BlockingCollection<(string FullPath, string CanonicalKey, string? ParentPath, string? FolderName, int Depth, long LastWriteUtcTicks)>
-            {
-                (rootFullName, rootCanonical, Path.GetDirectoryName(rootFullName), Path.GetFileName(rootFullName), 0, 0)
-            };
+            using var directoriesToProcess = new BlockingCollection<PendingDirectory> { rootDir };
             int pendingWork = 1;
 
             void AbortRemainingQueue()
@@ -405,9 +381,7 @@ namespace WinThumbsPreloader
                 {
                     directoriesToProcess.CompleteAdding();
                     while (directoriesToProcess.TryTake(out _))
-                    {
                         Interlocked.Decrement(ref pendingWork);
-                    }
                 }
                 catch { }
             }
@@ -419,95 +393,26 @@ namespace WinThumbsPreloader
                 {
                     try
                     {
-                        if (cancelled || cancellationToken.IsCancellationRequested || loopState.ShouldExitCurrentIteration)
+                        bool ShouldAbort() => cancelled || cancellationToken.IsCancellationRequested || loopState.ShouldExitCurrentIteration;
+                        if (ShouldAbort() || !ProcessDirectoryEntries(
+                            currentDir, enumOptions, writer, cancellationToken, ShouldAbort,
+                            key => visitedTargets.TryAdd(key, 0),
+                            subdir =>
+                            {
+                                Interlocked.Increment(ref pendingWork);
+                                try { directoriesToProcess.Add(subdir); }
+                                catch (InvalidOperationException) { Interlocked.Decrement(ref pendingWork); }
+                            }))
                         {
                             AbortRemainingQueue();
                             loopState.Stop();
-                            return;
-                        }
-
-                        bool directoryContainsThumbnail = false;
-
-                        try
-                        {
-                            string dirFullName = currentDir.FullPath;
-                            string dirCanonical = currentDir.CanonicalKey;
-                            int currentDepth = currentDir.Depth;
-
-                            foreach (var (name, isDirectory, attributes, lastWriteUtcTicks) in CreateDirectoryEnumerable(dirFullName, enumOptions, includeDirectories: true))
-                            {
-                                if (cancelled || cancellationToken.IsCancellationRequested || loopState.ShouldExitCurrentIteration)
-                                {
-                                    AbortRemainingQueue();
-                                    loopState.Stop();
-                                    return;
-                                }
-
-                                string entryFullName = Path.Join(dirFullName, name);
-
-                                if (isDirectory)
-                                {
-                                    int nextDepth = currentDepth + 1;
-                                    if (nextDepth > MaxDirectoryDepth)
-                                        continue;
-
-                                    if (directoryPrunePredicate != null && directoryPrunePredicate(entryFullName))
-                                        continue;
-
-                                    bool isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
-                                    string childCanonical;
-                                    if (isReparsePoint)
-                                    {
-                                        if (!PathSecurity.TryGetCanonicalPathKey(entryFullName, out string? resolvedKey) || string.IsNullOrEmpty(resolvedKey))
-                                            continue;
-
-                                        childCanonical = resolvedKey;
-                                    }
-                                    else
-                                    {
-                                        childCanonical = PathSecurity.NormalizePathKey(Path.Join(dirCanonical, name));
-                                    }
-
-                                    if (!visitedTargets.TryAdd(childCanonical, 0))
-                                        continue;
-
-                                    Interlocked.Increment(ref pendingWork);
-                                    try
-                                    {
-                                        directoriesToProcess.Add((entryFullName, childCanonical, dirFullName, name, nextDepth, lastWriteUtcTicks));
-                                    }
-                                    catch (InvalidOperationException)
-                                    {
-                                        Interlocked.Decrement(ref pendingWork);
-                                    }
-                                }
-                                else
-                                {
-                                    if (TryEnqueueScannedItem(writer, new ScannedItem(entryFullName, dirFullName, name, false, isNetworkPath, attributes, lastWriteUtcTicks), cancellationToken))
-                                    {
-                                        directoryContainsThumbnail = true;
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception e)
-                        {
-                            WriteLine("Exception thrown while scanning directory: " + e.Message, LoggingFrequency.DebugLogging);
-                        }
-
-                        if (!cancelled && !cancellationToken.IsCancellationRequested && preloadFolderIcons && (directoryContainsThumbnail || preloadAllFolders))
-                        {
-                            TryEnqueueScannedItem(writer, new ScannedItem(currentDir.FullPath, currentDir.ParentPath, currentDir.FolderName, true, isNetworkPath, FileAttributes.Directory, currentDir.LastWriteUtcTicks), cancellationToken);
                         }
                     }
                     finally
                     {
                         if (Interlocked.Decrement(ref pendingWork) == 0)
                         {
-                            try
-                            {
-                                directoriesToProcess.CompleteAdding();
-                            }
+                            try { directoriesToProcess.CompleteAdding(); }
                             catch { }
                         }
                     }

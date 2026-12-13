@@ -3,9 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Security.Principal;
 using System.Threading;
-using System.Windows.Forms;
 using WinThumbsPreloader.Properties;
 
 namespace WinThumbsPreloader
@@ -14,16 +12,11 @@ namespace WinThumbsPreloader
     {
         private const string LogFilePrefix = "WinThumbsPreloaderLog_";
         private const string LogFileSearchPattern = LogFilePrefix + "*.txt";
-        private const string AppDataFolderName = "WinThumbsPreloader";
-        private const string LogFolderName = "WinThumbsPreloader Logs";
         private const long BytesPerMegabyte = 1024L * 1024L;
+        private const long OpenFailureBackoffMs = 30_000;
 
         private static readonly object SyncRoot = new object();
         private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromMinutes(10);
-        private static readonly Lazy<string> RecommendedDefaultLogPath =
-            new Lazy<string>(DetermineRecommendedDefaultLogPath);
-
-        private const long OpenFailureBackoffMs = 30_000;
 
         private static bool loggerInitialized;
         private static string logFilePath;
@@ -84,9 +77,7 @@ namespace WinThumbsPreloader
             public int DeletedByAge { get; internal set; }
             public int FailedDeletes { get; internal set; }
             public long BytesFreed { get; internal set; }
-
             public int TotalDeleted => DeletedByAge;
-
         }
 
         public static LoggingFrequency LogFrequency
@@ -109,16 +100,6 @@ namespace WinThumbsPreloader
 
         public static string LastError { get; private set; } = string.Empty;
 
-        private static string PortableLogPath =>
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, LogFolderName);
-
-        private static string LocalAppDataLogPath =>
-            Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                AppDataFolderName,
-                LogFolderName
-            );
-
         public static void InitializeLogger()
         {
             lock (SyncRoot)
@@ -140,7 +121,6 @@ namespace WinThumbsPreloader
             LastError = string.Empty;
 
             string requestedDirectory = GetConfiguredLogDirectoryNoLock();
-
             if (!LoggingEnabledNoLock())
             {
                 CloseWriterNoLock();
@@ -155,18 +135,13 @@ namespace WinThumbsPreloader
             }
 
             RunMaintenanceNoLock(requestedDirectory);
-
-            if (loggerInitialized && logStreamWriter != null && PathsEqual(activeLogDirectory, requestedDirectory))
-            {
+            if (loggerInitialized && logStreamWriter != null && LogFolderValidator.PathsEqual(activeLogDirectory, requestedDirectory))
                 return;
-            }
 
             CloseWriterNoLock();
-
             if (!TryOpenNewLogFileNoLock(requestedDirectory, out Exception openException))
             {
                 LastError = $"Failed to open the selected log folder '{requestedDirectory}': " + openException.Message;
-
                 Debug.WriteLine(LastError);
                 return;
             }
@@ -187,12 +162,10 @@ namespace WinThumbsPreloader
                     return;
 
                 EnsureLoggerReadyNoLock();
-
                 if (!loggerInitialized || logStreamWriter == null)
                     return;
 
                 RotateLogFileIfNeededNoLock();
-
                 if (!loggerInitialized || logStreamWriter == null)
                     return;
 
@@ -204,17 +177,14 @@ namespace WinThumbsPreloader
             }
         }
 
-        public static string GetRecommendedDefaultLogPath()
-        {
-            return RecommendedDefaultLogPath.Value;
-        }
+        public static string GetRecommendedDefaultLogPath() =>
+            LogFolderValidator.GetRecommendedDefaultLogPath();
 
         public static bool EnsureNoLoggingWithoutConfiguredPath()
         {
             lock (SyncRoot)
             {
                 bool pathMissing = string.IsNullOrWhiteSpace(Settings.Default.LoggerFolderPath);
-
                 bool settingChanged = PersistNoLoggingWhenPathMissing();
 
                 if (pathMissing)
@@ -222,25 +192,12 @@ namespace WinThumbsPreloader
                     LogFrequency = LoggingFrequency.NoLogging;
                     _lastOpenFailureTickMs = 0;
                     _lastFailedDirectory = null;
-
                     LastError = string.Empty;
                     CloseWriterNoLock();
                 }
 
                 return settingChanged;
             }
-        }
-
-        private static string DetermineRecommendedDefaultLogPath()
-        {
-            string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-
-            if (!IsRestrictedPath(baseDirectory) && CanWriteToExistingDirectory(baseDirectory, out _))
-            {
-                return PortableLogPath;
-            }
-
-            return LocalAppDataLogPath;
         }
 
         public static bool TryGetLogDirectory(out string logDirectory)
@@ -256,276 +213,29 @@ namespace WinThumbsPreloader
         {
             lock (SyncRoot)
             {
-                string configuredPath =
-                    GetConfiguredLogDirectoryNoLock();
-
-                return string.IsNullOrWhiteSpace(configuredPath)
-                    ? "N/A"
-                    : configuredPath;
+                string configuredPath = GetConfiguredLogDirectoryNoLock();
+                return string.IsNullOrWhiteSpace(configuredPath) ? "N/A" : configuredPath;
             }
         }
 
-        public static LogFolderStatusInfo GetLogFolderStatusInfo(string selectedPath)
-        {
-            bool runningAsAdmin = IsRunningAsAdministrator();
+        public static LogFolderStatusInfo GetLogFolderStatusInfo(string selectedPath) =>
+            LogFolderValidator.GetLogFolderStatusInfo(selectedPath);
 
-            if (string.IsNullOrWhiteSpace(selectedPath))
-            {
-                return new LogFolderStatusInfo
-                {
-                    Status = LogFolderStatus.NotSelected,
-                    Message = "Status: N/A",
-                    NormalizedPath = string.Empty,
-                    IsRunningAsAdmin = runningAsAdmin,
-                    UsesDefaultPath = false
-                };
-            }
-
-            string normalizedPath;
-
-            try
-            {
-                normalizedPath = NormalizeFolderPath(selectedPath);
-            }
-            catch
-            {
-                return new LogFolderStatusInfo
-                {
-                    Status = LogFolderStatus.InvalidPath,
-                    Message = "Status: Invalid logger folder path.",
-                    NormalizedPath = selectedPath,
-                    IsRunningAsAdmin = runningAsAdmin,
-                    UsesDefaultPath = false
-                };
-            }
-
-            if (PathSecurity.HasReparsePointOrJunctionInPath(normalizedPath, rejectAnyLeafOrParentReparsePoint: false) ||
-                PathSecurity.IsReparsePoint(normalizedPath))
-            {
-                return new LogFolderStatusInfo
-                {
-                    Status = LogFolderStatus.InvalidPath,
-                    Message = "Status: Refusing reparse-point or junction logger folder.",
-                    NormalizedPath = normalizedPath,
-                    IsRunningAsAdmin = runningAsAdmin,
-                    UsesDefaultPath = false
-                };
-            }
-
-            bool restricted = IsRestrictedPath(normalizedPath);
-
-            try
-            {
-                if (Directory.Exists(normalizedPath))
-                {
-                    if (CanWriteToExistingDirectory(normalizedPath, out _))
-                    {
-                        if (runningAsAdmin && restricted)
-                        {
-                            return new LogFolderStatusInfo
-                            {
-                                Status = LogFolderStatus.WritableAdmin,
-                                Message = "Status: Writable (admin).",
-                                NormalizedPath = normalizedPath,
-                                IsRunningAsAdmin = true,
-                                UsesDefaultPath = false
-                            };
-                        }
-
-                        return new LogFolderStatusInfo
-                        {
-                            Status = LogFolderStatus.Writable,
-                            Message = "Status: Writable.",
-                            NormalizedPath = normalizedPath,
-                            IsRunningAsAdmin = runningAsAdmin,
-                            UsesDefaultPath = false
-                        };
-                    }
-
-                    return new LogFolderStatusInfo
-                    {
-                        Status = LogFolderStatus.NotWritable,
-                        Message = "Status: Not writable.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin,
-                        UsesDefaultPath = false
-                    };
-                }
-
-                string existingParent = FindExistingParentDirectory(normalizedPath);
-
-                if (string.IsNullOrWhiteSpace(existingParent) ||
-                    PathSecurity.HasReparsePointOrJunctionInPath(existingParent, rejectAnyLeafOrParentReparsePoint: false) ||
-                    PathSecurity.IsReparsePoint(existingParent))
-                {
-                    return new LogFolderStatusInfo
-                    {
-                        Status = LogFolderStatus.InvalidPath,
-                        Message = "Status: Invalid path.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin,
-                        UsesDefaultPath = false
-                    };
-                }
-
-                bool parentRestricted = IsRestrictedPath(existingParent);
-
-                if (CanWriteToExistingDirectory(existingParent, out _))
-                {
-                    if (runningAsAdmin && (restricted || parentRestricted))
-                    {
-                        return new LogFolderStatusInfo
-                        {
-                            Status = LogFolderStatus.WillBeCreatedAdmin,
-                            Message = "Status: Folder will be created (admin).",
-                            NormalizedPath = normalizedPath,
-                            IsRunningAsAdmin = true,
-                            UsesDefaultPath = false
-                        };
-                    }
-
-                    return new LogFolderStatusInfo
-                    {
-                        Status = LogFolderStatus.WillBeCreated,
-                        Message = "Status: Folder will be created.",
-                        NormalizedPath = normalizedPath,
-                        IsRunningAsAdmin = runningAsAdmin,
-                        UsesDefaultPath = false
-                    };
-                }
-
-                return new LogFolderStatusInfo
-                {
-                    Status = LogFolderStatus.NotWritable,
-                    Message = "Status: Not writable.",
-                    NormalizedPath = normalizedPath,
-                    IsRunningAsAdmin = runningAsAdmin,
-                    UsesDefaultPath = false
-                };
-            }
-            catch
-            {
-                return new LogFolderStatusInfo
-                {
-                    Status = LogFolderStatus.NotWritable,
-                    Message = "Status: Not writable.",
-                    NormalizedPath = normalizedPath,
-                    IsRunningAsAdmin = runningAsAdmin,
-                    UsesDefaultPath = false
-                };
-            }
-        }
-
-        public static bool TryValidateLogFolderPath(string selectedPath, IWin32Window owner, out string normalizedPath, out string message)
-        {
-            if (TryValidateLogFolderPath(selectedPath, confirmAdminWarning: false, out normalizedPath, out message, out bool requiresAdminConfirmation))
-            {
-                return true;
-            }
-
-            if (!requiresAdminConfirmation)
-            {
-                return false;
-            }
-
-            DialogResult choice = MessageBox.Show(
-                owner,
-                message +
-                Environment.NewLine +
-                Environment.NewLine +
-                "Logging may fail when WinThumbsPreloader is launched " +
-                "normally without administrator privileges." +
-                Environment.NewLine +
-                Environment.NewLine +
-                "Do you still want to use this folder?",
-                "Logger Folder",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning
-            );
-
-            if (choice != DialogResult.Yes)
-            {
-                normalizedPath = string.Empty;
-                message = "Logger folder selection cancelled.";
-                return false;
-            }
-
-            return TryValidateLogFolderPath(selectedPath, confirmAdminWarning: true, out normalizedPath, out message, out _);
-        }
+        public static bool TryValidateLogFolderPath(string selectedPath, System.Windows.Forms.IWin32Window owner, out string normalizedPath, out string message) =>
+            LogFolderValidator.TryValidateLogFolderPath(selectedPath, owner, out normalizedPath, out message);
 
         public static bool TryValidateLogFolderPath(
-            string selectedPath,
-            bool confirmAdminWarning,
-            out string normalizedPath,
-            out string message,
-            out bool requiresAdminConfirmation)
-        {
-            normalizedPath = string.Empty;
-            message = string.Empty;
-            requiresAdminConfirmation = false;
-
-            if (string.IsNullOrWhiteSpace(selectedPath))
-            {
-                message = "No logger folder path was selected.";
-                return false;
-            }
-
-            LogFolderStatusInfo statusInfo = GetLogFolderStatusInfo(selectedPath);
-
-            if (!statusInfo.CanUseForLogging)
-            {
-                message = statusInfo.Message;
-                return false;
-            }
-
-            if (PathSecurity.HasReparsePointOrJunctionInPath(statusInfo.NormalizedPath, rejectAnyLeafOrParentReparsePoint: false) ||
-                PathSecurity.IsReparsePoint(statusInfo.NormalizedPath))
-            {
-                message = "Status: Refusing reparse-point or junction logger folder.";
-                return false;
-            }
-
-            if ((statusInfo.Status == LogFolderStatus.WritableAdmin || statusInfo.Status == LogFolderStatus.WillBeCreatedAdmin) &&
-                !confirmAdminWarning)
-            {
-                requiresAdminConfirmation = true;
-                normalizedPath = statusInfo.NormalizedPath;
-                message = statusInfo.Message;
-                return false;
-            }
-
-            try
-            {
-                DirectoryInfo dirInfo = Directory.CreateDirectory(statusInfo.NormalizedPath);
-                if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    message = "Refusing to use a reparse-point logger folder.";
-                    return false;
-                }
-            }
-            catch (Exception ex)
-            {
-                message = "Failed to create logger folder: " + ex.Message;
-                return false;
-            }
-
-            normalizedPath = statusInfo.NormalizedPath;
-            message = "Logger folder set to: " + normalizedPath + ".";
-
-            return true;
-        }
+            string selectedPath, bool confirmAdminWarning, out string normalizedPath, out string message, out bool requiresAdminConfirmation) =>
+            LogFolderValidator.TryValidateLogFolderPath(selectedPath, confirmAdminWarning, out normalizedPath, out message, out requiresAdminConfirmation);
 
         public static long GetTotalLogsSize()
         {
             lock (SyncRoot)
             {
                 string directory = GetLogDirectoryNoLock();
-
-                if (string.IsNullOrWhiteSpace(directory))
-                    return 0;
-
-                return GetLogFilesNoLock(directory)
-                    .Sum(file => SafeGetLength(file));
+                return string.IsNullOrWhiteSpace(directory)
+                    ? 0
+                    : GetLogFilesNoLock(directory).Sum(file => SafeReadFileInfo(file, static f => f.Length, 0L));
             }
         }
 
@@ -534,10 +244,7 @@ namespace WinThumbsPreloader
             lock (SyncRoot)
             {
                 string directory = GetLogDirectoryNoLock();
-
-                return string.IsNullOrWhiteSpace(directory)
-                    ? new LogCleanupResult()
-                    : RunMaintenanceNoLock(directory);
+                return string.IsNullOrWhiteSpace(directory) ? new LogCleanupResult() : RunMaintenanceNoLock(directory);
             }
         }
 
@@ -549,7 +256,6 @@ namespace WinThumbsPreloader
                 failedCount = 0;
 
                 string directory = GetLogDirectoryNoLock();
-
                 if (string.IsNullOrWhiteSpace(directory))
                 {
                     message = "No logger folder has been selected.";
@@ -557,19 +263,14 @@ namespace WinThumbsPreloader
                 }
 
                 bool reopenLogger = LoggingEnabledNoLock();
-
                 CloseWriterNoLock();
 
                 foreach (FileInfo file in GetLogFilesNoLock(directory))
                 {
                     if (TryDeleteFile(file))
-                    {
                         deletedCount++;
-                    }
                     else
-                    {
                         failedCount++;
-                    }
                 }
 
                 if (reopenLogger) TryOpenNewLogFileNoLock(directory, out _);
@@ -577,18 +278,12 @@ namespace WinThumbsPreloader
                 if (failedCount == 0)
                 {
                     message = reopenLogger
-                        ? $"Cleared {deletedCount} log file(s). " +
-                          "A new active log file was created."
+                        ? $"Cleared {deletedCount} log file(s). A new active log file was created."
                         : $"Cleared {deletedCount} log file(s).";
-
                     return true;
                 }
 
-                message =
-                    $"Deleted {deletedCount} log file(s), but " +
-                    $"{failedCount} file(s) could not be deleted " +
-                    "because they were in use or inaccessible.";
-
+                message = $"Deleted {deletedCount} log file(s), but {failedCount} file(s) could not be deleted because they were in use or inaccessible.";
                 return false;
             }
         }
@@ -596,12 +291,9 @@ namespace WinThumbsPreloader
         private static bool PersistNoLoggingWhenPathMissing()
         {
             if (!string.IsNullOrWhiteSpace(Settings.Default.LoggerFolderPath))
-            {
                 return false;
-            }
 
             int noLoggingValue = (int)LoggingFrequency.NoLogging;
-
             if (Settings.Default.LoggingFrequency == noLoggingValue)
                 return false;
 
@@ -613,9 +305,7 @@ namespace WinThumbsPreloader
             }
             catch (Exception ex)
             {
-                Debug.WriteLine("Failed to save NoLogging for a missing log path: " + ex.Message
-                );
-
+                Debug.WriteLine("Failed to save NoLogging for a missing log path: " + ex.Message);
                 return false;
             }
         }
@@ -629,21 +319,14 @@ namespace WinThumbsPreloader
             }
 
             int value = Settings.Default.LoggingFrequency;
-
             return Enum.IsDefined(typeof(LoggingFrequency), value)
                 ? (LoggingFrequency)value
                 : LoggingFrequency.NoLogging;
         }
 
-        private static bool LoggingEnabledNoLock()
-        {
-            return LogFrequency != LoggingFrequency.NoLogging;
-        }
+        private static bool LoggingEnabledNoLock() => LogFrequency != LoggingFrequency.NoLogging;
 
-        internal static bool ShouldLog(LoggingFrequency frequency)
-        {
-            return ShouldLogNoLock(frequency);
-        }
+        internal static bool ShouldLog(LoggingFrequency frequency) => ShouldLogNoLock(frequency);
 
         private static bool ShouldLogNoLock(LoggingFrequency frequency)
         {
@@ -651,23 +334,10 @@ namespace WinThumbsPreloader
             return current switch
             {
                 LoggingFrequency.NoLogging => false,
-
-                LoggingFrequency.PreloaderLogging =>
-                    frequency == LoggingFrequency.PreloaderLogging ||
-                    frequency == LoggingFrequency.AllLogging,
-
-                LoggingFrequency.GUILogging =>
-                    frequency == LoggingFrequency.GUILogging ||
-                    frequency == LoggingFrequency.AllLogging,
-
-                LoggingFrequency.AllLogging =>
-                    frequency == LoggingFrequency.PreloaderLogging ||
-                    frequency == LoggingFrequency.GUILogging ||
-                    frequency == LoggingFrequency.AllLogging,
-
-                LoggingFrequency.DebugLogging =>
-                    frequency != LoggingFrequency.NoLogging,
-
+                LoggingFrequency.PreloaderLogging => frequency == LoggingFrequency.PreloaderLogging || frequency == LoggingFrequency.AllLogging,
+                LoggingFrequency.GUILogging => frequency == LoggingFrequency.GUILogging || frequency == LoggingFrequency.AllLogging,
+                LoggingFrequency.AllLogging => frequency == LoggingFrequency.PreloaderLogging || frequency == LoggingFrequency.GUILogging || frequency == LoggingFrequency.AllLogging,
+                LoggingFrequency.DebugLogging => frequency != LoggingFrequency.NoLogging,
                 _ => false
             };
         }
@@ -675,7 +345,6 @@ namespace WinThumbsPreloader
         private static void EnsureLoggerReadyNoLock()
         {
             string desiredDirectory = GetConfiguredLogDirectoryNoLock();
-
             if (string.IsNullOrWhiteSpace(desiredDirectory))
             {
                 CloseWriterNoLock();
@@ -683,15 +352,13 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            if (loggerInitialized && logStreamWriter != null && PathsEqual(activeLogDirectory, desiredDirectory))
-            {
+            if (loggerInitialized && logStreamWriter != null && LogFolderValidator.PathsEqual(activeLogDirectory, desiredDirectory))
                 return;
-            }
 
             long lastFailTick = _lastOpenFailureTickMs;
             if (lastFailTick != 0 &&
                 !string.IsNullOrWhiteSpace(_lastFailedDirectory) &&
-                PathsEqual(_lastFailedDirectory, desiredDirectory) &&
+                LogFolderValidator.PathsEqual(_lastFailedDirectory, desiredDirectory) &&
                 (Environment.TickCount64 - lastFailTick) < OpenFailureBackoffMs)
             {
                 return;
@@ -703,11 +370,9 @@ namespace WinThumbsPreloader
         private static bool TryOpenNewLogFileNoLock(string directory, out Exception exception)
         {
             exception = null;
-
             if (string.IsNullOrWhiteSpace(directory))
             {
                 exception = new InvalidOperationException("No logger folder has been selected.");
-
                 CloseWriterNoLock();
                 return false;
             }
@@ -722,36 +387,21 @@ namespace WinThumbsPreloader
 
                 DirectoryInfo dirInfo = Directory.CreateDirectory(directory);
                 if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
                     throw new IOException("Refusing to write log files inside a reparse-point directory.");
-                }
 
                 int processId = Environment.ProcessId;
                 DateTime now = DateTime.Now;
 
                 for (int sequence = 0; sequence < 100; sequence++)
                 {
-                    // The PID distinguishes simultaneously running processes.
-                    // A numeric suffix is used only if this same process needs
-                    // another log file during the same second.
-                    string collisionSuffix =
-                        sequence == 0
-                            ? string.Empty
-                            : $"_{sequence}";
-
-                    string fileName = $"{LogFilePrefix}{now:yyyyMMdd_HHmmss}_" + $"{processId}{collisionSuffix}.txt";
-
-                    string candidatePath = Path.Combine(directory, fileName);
+                    // The PID distinguishes simultaneously running processes; numeric suffix avoids same-second collisions.
+                    string collisionSuffix = sequence == 0 ? string.Empty : $"_{sequence}";
+                    string candidatePath = Path.Combine(directory, $"{LogFilePrefix}{now:yyyyMMdd_HHmmss}_{processId}{collisionSuffix}.txt");
 
                     try
                     {
                         logFileStream = new FileStream(candidatePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-
-                        logStreamWriter = new StreamWriter(logFileStream)
-                        {
-                            AutoFlush = true
-                        };
-
+                        logStreamWriter = new StreamWriter(logFileStream) { AutoFlush = true };
                         logFilePath = candidatePath;
                         activeLogDirectory = directory;
                         loggerInitialized = true;
@@ -761,14 +411,10 @@ namespace WinThumbsPreloader
                     }
                     catch (IOException) when (File.Exists(candidatePath))
                     {
-                        // The same PID already created a file during this
-                        // second. Try the next collision suffix.
                     }
                 }
 
-                throw new IOException(
-                    "Could not create a unique log file name."
-                );
+                throw new IOException("Could not create a unique log file name.");
             }
             catch (Exception ex)
             {
@@ -784,14 +430,10 @@ namespace WinThumbsPreloader
         private static void RotateLogFileIfNeededNoLock()
         {
             if (!loggerInitialized || logFileStream == null || logFileStream.Length < GetMaxLogFileSizeBytesNoLock())
-            {
                 return;
-            }
 
             string directory = activeLogDirectory;
-
-            WriteRawNoLock($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: " + "Maximum log-file size reached. Rotating to a new file.");
-
+            WriteRawNoLock($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: Maximum log-file size reached. Rotating to a new file.");
             CloseWriterNoLock();
 
             if (!TryOpenNewLogFileNoLock(directory, out Exception exception))
@@ -801,8 +443,7 @@ namespace WinThumbsPreloader
                 return;
             }
 
-            WriteRawNoLock($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: " + "Logger continued in a new rotated log file.");
-
+            WriteRawNoLock($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: Logger continued in a new rotated log file.");
             RunMaintenanceNoLock(directory);
         }
 
@@ -821,23 +462,9 @@ namespace WinThumbsPreloader
 
         private static void CloseWriterNoLock()
         {
-            try
-            {
-                logStreamWriter?.Flush();
-            }
-            catch { }
-
-            try
-            {
-                logStreamWriter?.Dispose();
-            }
-            catch { }
-
-            try
-            {
-                logFileStream?.Dispose();
-            }
-            catch { }
+            try { logStreamWriter?.Flush(); } catch { }
+            try { logStreamWriter?.Dispose(); } catch { }
+            try { logFileStream?.Dispose(); } catch { }
 
             logStreamWriter = null;
             logFileStream = null;
@@ -852,20 +479,16 @@ namespace WinThumbsPreloader
             lastMaintenanceUtc = DateTime.UtcNow;
 
             if (!Settings.Default.AutoDeleteLogsByAge || string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
-            {
                 return result;
-            }
 
-            int retentionDays = Math.Max(1, Settings.Default.LogRetentionDays);
-            DateTime cutoffUtc = DateTime.UtcNow.AddDays(-retentionDays);
+            DateTime cutoffUtc = DateTime.UtcNow.AddDays(-Math.Max(1, Settings.Default.LogRetentionDays));
 
             foreach (FileInfo file in GetLogFilesNoLock(directory)
                 .Where(file => !IsCurrentLogFileNoLock(file.FullName))
-                .Where(file => SafeGetLastWriteTimeUtc(file) < cutoffUtc)
-                .OrderBy(file => SafeGetLastWriteTimeUtc(file)))
+                .Where(file => SafeReadFileInfo(file, static f => f.LastWriteTimeUtc, DateTime.MaxValue) < cutoffUtc)
+                .OrderBy(file => SafeReadFileInfo(file, static f => f.LastWriteTimeUtc, DateTime.MaxValue)))
             {
-                long length = SafeGetLength(file);
-
+                long length = SafeReadFileInfo(file, static f => f.Length, 0L);
                 if (TryDeleteFile(file))
                 {
                     result.DeletedByAge++;
@@ -882,67 +505,37 @@ namespace WinThumbsPreloader
 
         private static long GetMaxLogFileSizeBytesNoLock()
         {
-            return MegabytesToBytes(Math.Max(1, Settings.Default.MaxLogFileSizeMB));
-        }
-
-        private static long MegabytesToBytes(long megabytes)
-        {
-            if (megabytes <= 0)
-                return BytesPerMegabyte;
-
-            if (megabytes > long.MaxValue / BytesPerMegabyte)
-                return long.MaxValue;
-
-            return megabytes * BytesPerMegabyte;
+            long megabytes = Math.Max(1, Settings.Default.MaxLogFileSizeMB);
+            return megabytes > long.MaxValue / BytesPerMegabyte ? long.MaxValue : megabytes * BytesPerMegabyte;
         }
 
         private static string GetConfiguredLogDirectoryNoLock()
         {
             string savedPath = Settings.Default.LoggerFolderPath;
-
             if (string.IsNullOrWhiteSpace(savedPath))
                 return null;
 
-            try
-            {
-                return NormalizeFolderPath(savedPath);
-            }
-            catch
-            {
-                return null;
-            }
+            try { return LogFolderValidator.NormalizeFolderPath(savedPath); }
+            catch { return null; }
         }
 
-        private static string GetLogDirectoryNoLock()
-        {
-            return !string.IsNullOrWhiteSpace(activeLogDirectory)
-                ? activeLogDirectory
-                : GetConfiguredLogDirectoryNoLock();
-        }
+        private static string GetLogDirectoryNoLock() =>
+            !string.IsNullOrWhiteSpace(activeLogDirectory) ? activeLogDirectory : GetConfiguredLogDirectoryNoLock();
 
         private static List<FileInfo> GetLogFilesNoLock(string directory)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
-                {
                     return new List<FileInfo>();
-                }
 
-                return new DirectoryInfo(directory)
-                    .EnumerateFiles(LogFileSearchPattern, SearchOption.TopDirectoryOnly)
-                    .ToList();
+                return new DirectoryInfo(directory).EnumerateFiles(LogFileSearchPattern, SearchOption.TopDirectoryOnly).ToList();
             }
-            catch
-            {
-                return new List<FileInfo>();
-            }
+            catch { return new List<FileInfo>(); }
         }
 
-        private static bool IsCurrentLogFileNoLock(string path)
-        {
-            return !string.IsNullOrWhiteSpace(logFilePath) && PathsEqual(path, logFilePath);
-        }
+        private static bool IsCurrentLogFileNoLock(string path) =>
+            !string.IsNullOrWhiteSpace(logFilePath) && LogFolderValidator.PathsEqual(path, logFilePath);
 
         private static bool TryDeleteFile(FileInfo file)
         {
@@ -965,154 +558,14 @@ namespace WinThumbsPreloader
             }
         }
 
-        private static long SafeGetLength(FileInfo file)
+        private static T SafeReadFileInfo<T>(FileInfo file, Func<FileInfo, T> selector, T fallback)
         {
             try
             {
                 file.Refresh();
-                return file.Exists ? file.Length : 0;
+                return file.Exists ? selector(file) : fallback;
             }
-            catch
-            {
-                return 0;
-            }
-        }
-
-        private static DateTime SafeGetLastWriteTimeUtc(FileInfo file)
-        {
-            try
-            {
-                file.Refresh();
-                return file.Exists ? file.LastWriteTimeUtc : DateTime.MaxValue;
-            }
-            catch
-            {
-                return DateTime.MaxValue;
-            }
-        }
-
-        private static string NormalizeFolderPath(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-                return string.Empty;
-
-            string expanded = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
-
-            return Path.GetFullPath(expanded).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-
-        private static string FindExistingParentDirectory(string path)
-        {
-            try
-            {
-                DirectoryInfo directory = new DirectoryInfo(path);
-
-                while (directory != null)
-                {
-                    if (directory.Exists)
-                        return directory.FullName;
-
-                    directory = directory.Parent;
-                }
-            }
-            catch { }
-
-            return null;
-        }
-
-        private static bool CanWriteToExistingDirectory(string directory, out string message)
-        {
-            message = string.Empty;
-
-            try
-            {
-                if (!Directory.Exists(directory))
-                {
-                    message = "Folder does not exist.";
-                    return false;
-                }
-
-                string testFile = Path.Combine(
-                    directory,
-                    ".WinThumbsPreloader_LogWriteTest_" +
-                    Guid.NewGuid().ToString("N") +
-                    ".tmp"
-                );
-
-                File.WriteAllText(testFile, "test");
-                File.Delete(testFile);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                message = ex.Message;
-                return false;
-            }
-        }
-
-        private static bool IsRestrictedPath(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-                return false;
-
-            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-
-            return IsSameOrUnder(path, programFiles) ||
-                   IsSameOrUnder(path, programFilesX86) ||
-                   IsSameOrUnder(path, windows);
-        }
-
-        private static bool IsSameOrUnder(string path, string root)
-        {
-            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root))
-            {
-                return false;
-            }
-
-            try
-            {
-                string normalizedPath = NormalizeFolderPath(path);
-                string normalizedRoot = NormalizeFolderPath(root);
-
-                return normalizedPath.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase) || normalizedPath.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static bool PathsEqual(string first, string second)
-        {
-            if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second))
-            {
-                return false;
-            }
-
-            try
-            {
-                return NormalizeFolderPath(first).Equals(NormalizeFolderPath(second), StringComparison.OrdinalIgnoreCase);
-            }
-            catch
-            {
-                return string.Equals(first.Trim(), second.Trim(), StringComparison.OrdinalIgnoreCase);
-            }
-        }
-
-        private static bool IsRunningAsAdministrator()
-        {
-            try
-            {
-                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                WindowsPrincipal principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-            catch
-            {
-                return false;
-            }
+            catch { return fallback; }
         }
     }
 }
