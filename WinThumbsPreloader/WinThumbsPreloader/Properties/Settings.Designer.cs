@@ -422,42 +422,6 @@ namespace WinThumbsPreloader.Properties {
         
         [global::System.Configuration.UserScopedSettingAttribute()]
         [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
-        [global::System.Configuration.DefaultSettingValueAttribute("True")]
-        public bool DonePathScrollEnabled {
-            get {
-                return ((bool)(this["DonePathScrollEnabled"]));
-            }
-            set {
-                this["DonePathScrollEnabled"] = value;
-            }
-        }
-        
-        [global::System.Configuration.UserScopedSettingAttribute()]
-        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
-        [global::System.Configuration.DefaultSettingValueAttribute("End")]
-        public string DonePathShortenMode {
-            get {
-                return ((string)(this["DonePathShortenMode"]));
-            }
-            set {
-                this["DonePathShortenMode"] = value;
-            }
-        }
-        
-        [global::System.Configuration.UserScopedSettingAttribute()]
-        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
-        [global::System.Configuration.DefaultSettingValueAttribute("54")]
-        public int DonePathVisibleChars {
-            get {
-                return ((int)(this["DonePathVisibleChars"]));
-            }
-            set {
-                this["DonePathVisibleChars"] = value;
-            }
-        }
-        
-        [global::System.Configuration.UserScopedSettingAttribute()]
-        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
         [global::System.Configuration.DefaultSettingValueAttribute("")]
         public string BackupCacheFolderPath {
             get {

@@ -63,36 +63,18 @@ namespace WinThumbsPreloader.Properties {
         /// <summary>
         ///   Looks up a localized string similar to WinThumbsPreloader is up to date.
         /// </summary>
-        internal static string AboutForm_WinThumbsPreloader_IsUpToDate {
+        internal static string Tray_WinThumbsPreloader_IsUpToDate {
             get {
-                return ResourceManager.GetString("AboutForm_WinThumbsPreloader_IsUpToDate", resourceCulture);
+                return ResourceManager.GetString("Tray_WinThumbsPreloader_IsUpToDate", resourceCulture);
             }
         }
         
-        /// <summary>
-        ///   Looks up a localized string similar to A newer version of WinThumbsPreloader is available.
-        /// </summary>
-        internal static string AboutForm_WinThumbsPreloader_NewVersionAvailable {
-            get {
-                return ResourceManager.GetString("AboutForm_WinThumbsPreloader_NewVersionAvailable", resourceCulture);
-            }
-        }
-        
-        /// <summary>
-        ///   Looks up a localized string similar to A newer beta version of WinThumbsPreloader is available.
-        /// </summary>
-        internal static string AboutForm_WinThumbsPreloader_BetaVersionAvailable
-        {
-            get {
-                return ResourceManager.GetString("AboutForm_WinThumbsPreloader_BetaVersionAvailable", resourceCulture);
-            }
-        }
         /// <summary>
         ///   Looks up a localized string similar to Update check failed.
         /// </summary>
-        internal static string AboutForm_WinThumbsPreloader_UpdateCheckFailed {
+        internal static string Tray_WinThumbsPreloader_UpdateCheckFailed {
             get {
-                return ResourceManager.GetString("AboutForm_WinThumbsPreloader_UpdateCheckFailed", resourceCulture);
+                return ResourceManager.GetString("Tray_WinThumbsPreloader_UpdateCheckFailed", resourceCulture);
             }
         }
         

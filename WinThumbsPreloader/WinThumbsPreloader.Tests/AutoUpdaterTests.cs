@@ -8,10 +8,13 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using WinThumbsPreloader.Forms;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
 {
+    [Collection("NonParallelIntegration")]
     public sealed class AutoUpdaterTests : IDisposable
     {
         private readonly string _tempDir;
@@ -561,37 +564,44 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheForm_WhenTopLevelClosedByUser_CancelsCloseAndMinimizesToTray()
+        public void MainShellForm_WhenClosedByUser_CancelsCloseAndHidesToTray()
         {
             Exception? threadException = null;
-            var thread = new System.Threading.Thread(() =>
+            var thread = new Thread(() =>
             {
                 try
                 {
-                    using var form = new CacheForm();
+                    using var trayHost = new TrayHostController(new CacheService(), new UpdateService(), _ => { });
+                    using var form = new MainShellForm(
+                        trayHost,
+                        "overview",
+                        explicitUserDataFolderOverride: Path.Combine(_tempDir, "wv2_udf"));
+
                     _ = form.Handle;
                     form.Show();
                     Assert.True(form.Visible);
 
-                    // Closing top-level CacheForm (Owner == null) without Shift should cancel FormClosing and hide to tray
+                    // Closing MainShellForm without Shift/explicit exit should cancel FormClosing and hide to tray
                     form.Close();
 
                     Assert.False(form.IsDisposed);
-                    Assert.Equal(System.Windows.Forms.FormWindowState.Minimized, form.WindowState);
                     Assert.False(form.ShowInTaskbar);
                     Assert.False(form.Visible);
+                    Assert.True(trayHost.IsTrayIconVisible);
 
-                    // Restoring from tray brings the form back to Normal state
-                    form.RestoreFromTray();
+                    // Restoring from tray brings the form back to Normal visible state and hides tray icon
+                    form.ShowFromTray();
                     Assert.Equal(System.Windows.Forms.FormWindowState.Normal, form.WindowState);
                     Assert.True(form.ShowInTaskbar);
+                    Assert.True(form.Visible);
+                    Assert.False(trayHost.IsTrayIconVisible);
                 }
                 catch (Exception ex)
                 {
                     threadException = ex;
                 }
             });
-            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
             thread.Join();
 

@@ -701,7 +701,7 @@ namespace WinThumbsPreloader.Services
 
                     try
                     {
-                        DateTimeOffset? metaDate = CacheForm.GetLastBackupDateTimeForFolder(backupFolderPath);
+                        DateTimeOffset? metaDate = CacheBackupPathPolicy.GetLastBackupDateTimeForFolder(backupFolderPath);
                         if (metaDate.HasValue)
                         {
                             latestBackupTicks = Math.Max(latestBackupTicks, metaDate.Value.UtcDateTime.Ticks);
@@ -760,7 +760,7 @@ namespace WinThumbsPreloader.Services
 
         public OrphanThumbnailService()
             : this(
-                CacheForm.ExplorerCacheDirectory,
+                CacheInventory.ExplorerCacheDirectory,
                 new ThumbnailCatalogStore(),
                 new VolumeIdentityService(),
                 new WindowsFileMetadataProbe())
@@ -1871,7 +1871,7 @@ namespace WinThumbsPreloader.Services
                         Mode = options.Mode,
                         IncludedUnattributedLegacy = options.IncludeUnattributedLegacy,
                         BeforeBytes = analysis.TotalCacheBytes,
-                        AfterBytes = CacheForm.SumDbFilesSize(_explorerCacheDirectory, out _),
+                        AfterBytes = CacheInventory.SumDbFilesSize(_explorerCacheDirectory, out _),
                         FailureReason = swapError ?? "Failed to swap compacted cache files.",
                         LockingProcessesObserved = lockers
                     };
@@ -1925,7 +1925,7 @@ namespace WinThumbsPreloader.Services
                     maintenanceLock = null;
                 }
 
-                long afterBytes = CacheForm.SumDbFilesSize(_explorerCacheDirectory, out _);
+                long afterBytes = CacheInventory.SumDbFilesSize(_explorerCacheDirectory, out _);
                 progress?.Report((100, "Cleanup complete"));
 
                 return new OrphanCleanResult
@@ -2172,7 +2172,7 @@ namespace WinThumbsPreloader.Services
                     string src = Path.Combine(stagingDir, fileName);
                     string dst = Path.Combine(targetDir, fileName);
                     PathSecurity.EnsureSafeFileForWrite(dst);
-                    CacheForm.CopyFileToDestinationSharedReadWrite(src, dst);
+                    CacheBackupEngine.CopyFileToDestinationSharedReadWrite(src, dst);
                     modifiedFiles.Add(fileName);
                 }
                 return true;
@@ -2194,7 +2194,7 @@ namespace WinThumbsPreloader.Services
                     continue;
 
                 string dst = Path.Combine(rollbackDir, name);
-                CacheForm.CopyFileSharedRead(filePath, dst);
+                CacheBackupEngine.CopyFileSharedRead(filePath, dst);
                 backedUp.Add(name);
             }
             return backedUp;
@@ -2213,7 +2213,7 @@ namespace WinThumbsPreloader.Services
                 try
                 {
                     PathSecurity.EnsureSafeFileForWrite(dst);
-                    CacheForm.CopyFileToDestinationSharedReadWrite(src, dst);
+                    CacheBackupEngine.CopyFileToDestinationSharedReadWrite(src, dst);
                 }
                 catch (Exception ex)
                 {
@@ -2255,7 +2255,7 @@ namespace WinThumbsPreloader.Services
             if (!string.IsNullOrWhiteSpace(_backupFolderOverride))
                 return _backupFolderOverride;
 
-            return CacheForm.TryGetBackupPath(out string path) ? path : null;
+            return CacheBackupPathPolicy.TryGetBackupPath(out string path) ? path : null;
         }
 
         private async Task<bool> TrySyncBackupAsync(string backupFolder, CancellationToken cancellationToken)
@@ -2273,7 +2273,7 @@ namespace WinThumbsPreloader.Services
                 if (!hasExistingBackup)
                     return false;
 
-                CacheForm.CacheOperationResult res = await CacheForm.BackupThumbsCacheDetailedAsync(
+                CacheOperationResult res = await CacheBackupEngine.BackupThumbsCacheDetailedAsync(
                     new Progress<int>(),
                     cancellationToken,
                     acquireLock: false).ConfigureAwait(false);

@@ -354,14 +354,14 @@ namespace WinThumbsPreloader
                         if (isLastActiveInstance &&
                             Settings.Default.AutoBackupAfterPreload &&
                             Settings.Default.AutoBackupThumbs &&
-                            CacheForm.ExplorerCacheSize() > CacheForm.BackupCacheSize())
+                            CacheInventory.ExplorerCacheSize() > CacheInventory.BackupCacheSize())
                         {
                             WriteLine("AutoBackupThumbs is enabled and the cache size has grown, backing up thumbs cache", LoggingFrequency.PreloaderLogging);
                             prevState = state;
                             _runReporter?.SetState("BackingUp");
                             progressDialog.Line1 = Resources.ThumbnailsPreloader_BackingUpThumbsCache;
 
-                            CacheForm.CacheOperationResult backupResult = await CacheForm.BackupThumbsCacheDetailedAsync(null);
+                            CacheOperationResult backupResult = await CacheBackupEngine.BackupThumbsCacheDetailedAsync(null);
 
                             if (backupResult.Succeeded)
                             {
@@ -375,7 +375,7 @@ namespace WinThumbsPreloader
                                 progressDialog.Line1 = "Thumbnail cache partially backed up";
                                 backupAttempted = true;
                             }
-                            else if (backupResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress)
+                            else if (backupResult.FailureReason == CacheOperationFailureReason.AlreadyInProgress)
                             {
                                 WriteLine("Thumbs cache backup skipped, already running in another instance", LoggingFrequency.PreloaderLogging);
                             }
@@ -676,9 +676,9 @@ namespace WinThumbsPreloader
 
         private void CheckCacheReset(string item)
         {
-            CacheForm.GetExplorerCacheStats(out long currentCacheSize, out long currentMaxSingleDbSize);
+            CacheInventory.GetExplorerCacheStats(out long currentCacheSize, out long currentMaxSingleDbSize);
 
-            if (currentMaxSingleDbSize >= CacheForm.SingleDbSoftLimitBytes && thumbnailSizes.Length > 1)
+            if (currentMaxSingleDbSize >= CacheInventory.SingleDbSoftLimitBytes && thumbnailSizes.Length > 1)
             {
                 Volatile.Write(ref thumbnailSizes, FilterSaturatedSecondarySizes(thumbnailSizes));
             }
@@ -748,7 +748,7 @@ namespace WinThumbsPreloader
                 }
                 WriteLine("Process priority set to " + Settings.Default.PreloaderProcessPriority, LoggingFrequency.PreloaderLogging);
 
-                CacheForm.GetExplorerCacheStats(out initialCacheSize, out initialMaxSingleDbSize);
+                CacheInventory.GetExplorerCacheStats(out initialCacheSize, out initialMaxSingleDbSize);
                 if (_runReporter == null)
                 {
                     ThumbnailPreloader.ResetCounters();
@@ -935,7 +935,7 @@ namespace WinThumbsPreloader
             if (sizes == null || sizes.Length <= 1)
                 return sizes ?? [256];
 
-            Func<uint, long> getDbSize = dbSizeProvider ?? CacheForm.GetExplorerDbFileSize;
+            Func<uint, long> getDbSize = dbSizeProvider ?? CacheInventory.GetExplorerDbFileSize;
 
             // Always keep the largest requested size (sizes[0], e.g. 256px) because Windows Explorer
             // downscales it in RAM for smaller views. If any secondary smaller database (such as
@@ -946,9 +946,9 @@ namespace WinThumbsPreloader
             {
                 uint candidate = sizes[i];
                 long dbBytes = getDbSize(candidate);
-                if (dbBytes >= CacheForm.SingleDbSoftLimitBytes)
+                if (dbBytes >= CacheInventory.SingleDbSoftLimitBytes)
                 {
-                    WriteLine($"WARNING: Skipping saturated secondary thumbnail size {candidate}px (thumbcache_{candidate}.db is {dbBytes / (1024 * 1024)} MB >= {CacheForm.SingleDbSoftLimitBytes / (1024 * 1024)} MB soft limit) to prevent Windows 2 GB cache reset. Larger size {sizes[0]}px remains active.", LoggingFrequency.PreloaderLogging);
+                    WriteLine($"WARNING: Skipping saturated secondary thumbnail size {candidate}px (thumbcache_{candidate}.db is {dbBytes / (1024 * 1024)} MB >= {CacheInventory.SingleDbSoftLimitBytes / (1024 * 1024)} MB soft limit) to prevent Windows 2 GB cache reset. Larger size {sizes[0]}px remains active.", LoggingFrequency.PreloaderLogging);
                     continue;
                 }
                 retained.Add(candidate);

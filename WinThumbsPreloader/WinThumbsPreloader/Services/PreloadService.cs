@@ -7,7 +7,6 @@ using System.Linq;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Windows.Forms;
-using WinThumbsPreloader.Forms;
 using WinThumbsPreloader.Properties;
 using static WinThumbsPreloader.Logger;
 
@@ -17,7 +16,7 @@ namespace WinThumbsPreloader.Services
     {
         public bool DefaultMultithreaded { get; init; }
         public int DefaultThreadCount { get; init; }
-        public IReadOnlyList<BulkPreloaderForm.BulkPreset> SavedPresets { get; init; } = Array.Empty<BulkPreloaderForm.BulkPreset>();
+        public IReadOnlyList<BulkPreset> SavedPresets { get; init; } = Array.Empty<BulkPreset>();
         public string? InvalidLaunchPathWarning { get; init; }
     }
 
@@ -52,7 +51,7 @@ namespace WinThumbsPreloader.Services
     {
         public bool Ok { get; init; }
         public string Message { get; init; } = string.Empty;
-        public IReadOnlyList<BulkPreloaderForm.BulkPreset> SavedPresets { get; init; } = Array.Empty<BulkPreloaderForm.BulkPreset>();
+        public IReadOnlyList<BulkPreset> SavedPresets { get; init; } = Array.Empty<BulkPreset>();
     }
 
     public sealed class PreloadExportResult
@@ -250,7 +249,7 @@ namespace WinThumbsPreloader.Services
             }
         }
 
-        public PreloadPresetsResult SavePreset(BulkPreloaderForm.BulkPreset preset, string? presetsFilePathOverride = null)
+        public PreloadPresetsResult SavePreset(BulkPreset preset, string? presetsFilePathOverride = null)
         {
             ArgumentNullException.ThrowIfNull(preset);
 
@@ -281,7 +280,7 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            List<BulkPreloaderForm.BulkPreset> presets = LoadPresetsFromDisk(presetsFilePathOverride);
+            List<BulkPreset> presets = LoadPresetsFromDisk(presetsFilePathOverride);
             string normalizedMethod = string.Equals(preset.Method, "Simultaneously", StringComparison.OrdinalIgnoreCase)
                 ? "Simultaneously"
                 : "Sequentially";
@@ -299,7 +298,7 @@ namespace WinThumbsPreloader.Services
             }
             else
             {
-                presets.Add(new BulkPreloaderForm.BulkPreset
+                presets.Add(new BulkPreset
                 {
                     Name = presetName,
                     Paths = paths,
@@ -338,11 +337,11 @@ namespace WinThumbsPreloader.Services
                 {
                     Ok = false,
                     Message = pathError,
-                    SavedPresets = new List<BulkPreloaderForm.BulkPreset>()
+                    SavedPresets = new List<BulkPreset>()
                 };
             }
 
-            List<BulkPreloaderForm.BulkPreset> presets = LoadPresetsFromDisk(presetsFilePathOverride);
+            List<BulkPreset> presets = LoadPresetsFromDisk(presetsFilePathOverride);
 
             if (string.IsNullOrWhiteSpace(targetName))
             {
@@ -431,7 +430,7 @@ namespace WinThumbsPreloader.Services
             try
             {
                 PathSecurity.EnsureSafeFileForWrite(saveDialog.FileName);
-                List<BulkPreloaderForm.BulkPreset> presets = LoadPresetsFromDisk();
+                List<BulkPreset> presets = LoadPresetsFromDisk();
                 string json = JsonSerializer.Serialize(presets, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(saveDialog.FileName, json);
                 return new PreloadExportResult
@@ -497,35 +496,35 @@ namespace WinThumbsPreloader.Services
             };
         }
 
-        public static List<BulkPreloaderForm.BulkPreset> LoadPresetsFromDisk(string? filePathOverride = null)
+        public static List<BulkPreset> LoadPresetsFromDisk(string? filePathOverride = null)
         {
             try
             {
                 string filePath = string.IsNullOrWhiteSpace(filePathOverride) ? DefaultPresetsFilePath : filePathOverride;
                 if (!PathSecurity.IsSafeRegularFileWithinLimit(filePath, MaxPresetsFileBytes, out _))
-                    return new List<BulkPreloaderForm.BulkPreset>();
+                    return new List<BulkPreset>();
 
                 string json = File.ReadAllText(filePath);
-                var loaded = JsonSerializer.Deserialize<List<BulkPreloaderForm.BulkPreset>>(
+                var loaded = JsonSerializer.Deserialize<List<BulkPreset>>(
                     json,
                     new JsonSerializerOptions { MaxDepth = 16 });
 
-                return loaded ?? new List<BulkPreloaderForm.BulkPreset>();
+                return loaded ?? new List<BulkPreset>();
             }
             catch (Exception ex)
             {
                 WriteLine("Failed to load Bulk Preloader presets: " + ex.Message, LoggingFrequency.GUILogging);
-                return new List<BulkPreloaderForm.BulkPreset>();
+                return new List<BulkPreset>();
             }
         }
 
-        public static void SavePresetsToDisk(List<BulkPreloaderForm.BulkPreset> presets, string? filePathOverride = null)
+        public static void SavePresetsToDisk(List<BulkPreset> presets, string? filePathOverride = null)
         {
             TrySavePresetsToDisk(presets, out _, filePathOverride);
         }
 
         public static bool TrySavePresetsToDisk(
-            List<BulkPreloaderForm.BulkPreset> presets,
+            List<BulkPreset> presets,
             out string errorMessage,
             string? filePathOverride = null)
         {
@@ -542,7 +541,7 @@ namespace WinThumbsPreloader.Services
                 }
 
                 string json = JsonSerializer.Serialize(
-                    presets ?? new List<BulkPreloaderForm.BulkPreset>(),
+                    presets ?? new List<BulkPreset>(),
                     new JsonSerializerOptions { WriteIndented = true });
 
                 tempPath = filePath + ".tmp." + Guid.NewGuid().ToString("N");

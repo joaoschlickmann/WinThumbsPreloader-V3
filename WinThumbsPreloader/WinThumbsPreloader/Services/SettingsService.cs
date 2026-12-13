@@ -369,19 +369,44 @@ namespace WinThumbsPreloader.Services
             };
         }
 
+        public enum SortingMethod
+        {
+            Disabled,
+            Vertically,
+            Commas,
+            Spaces,
+            CommasAndSpaces
+        }
+
+        internal static string OrganizeExtensions(string text, SortingMethod method)
+        {
+            WriteLine("Organizing extensions", LoggingFrequency.DebugLogging);
+            var extensions = text.Split([',', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+
+            return method switch
+            {
+                SortingMethod.Disabled => text,
+                SortingMethod.Vertically => string.Join(Environment.NewLine, extensions),
+                SortingMethod.Commas => string.Join(",", extensions),
+                SortingMethod.Spaces => string.Join(" ", extensions),
+                SortingMethod.CommasAndSpaces => string.Join(", ", extensions),
+                _ => text
+            };
+        }
+
         public string OrganizeExtensions(string? text, string? method)
         {
             string normalized = NormalizeFormattingName(method);
-            if (!Enum.TryParse(normalized, ignoreCase: true, out SettingsForm.SortingMethod parsed))
+            if (!Enum.TryParse(normalized, ignoreCase: true, out SortingMethod parsed))
             {
-                parsed = SettingsForm.SortingMethod.Disabled;
+                parsed = SortingMethod.Disabled;
             }
 
             string raw = text ?? string.Empty;
             if (raw.Length > MaxExtensionsTextChars)
                 raw = raw.Substring(0, MaxExtensionsTextChars);
 
-            return SettingsForm.OrganizeExtensions(raw, parsed);
+            return OrganizeExtensions(raw, parsed);
         }
 
         public SettingsActionResult SaveExtensions(ExtensionsSaveRequest request)

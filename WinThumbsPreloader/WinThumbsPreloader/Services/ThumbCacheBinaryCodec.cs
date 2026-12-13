@@ -65,7 +65,6 @@ namespace WinThumbsPreloader.Services
         public string FailureReason { get; init; } = string.Empty;
         public int RemovedSlotsCount { get; init; }
         public int SurvivingSlotsCount { get; init; }
-        public int ReclaimedUnreferencedBlocksCount { get; init; }
         public long SourceTotalBytes { get; init; }
         public long OutputTotalBytes { get; init; }
         public long ReclaimedBytes => Math.Max(0L, SourceTotalBytes - OutputTotalBytes);

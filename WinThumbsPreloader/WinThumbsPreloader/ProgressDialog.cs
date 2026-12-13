@@ -484,29 +484,6 @@ namespace WinThumbsPreloader
         }
 
         /// <summary>
-        /// Pauses the timer on the progress dialog.
-        /// </summary>
-        public void Pause()
-        {
-            if (_state == ProgressDialogState.Stopped) throw new InvalidOperationException("Timer is not running.");
-            if (_state == ProgressDialogState.Running)
-            {
-                _nativeProgressDialog.Timer(PDTIMER.Pause, null);
-                _state = ProgressDialogState.Paused;
-            }
-        }
-
-        /// <summary>
-        /// Resumes the timer on the progress dialog.
-        /// </summary>
-        public void Resume()
-        {
-            if (_state != ProgressDialogState.Paused) throw new InvalidOperationException("Timer is not paused.");
-            _nativeProgressDialog.Timer(PDTIMER.Resume, null);
-            _state = ProgressDialogState.Running;
-        }
-
-        /// <summary>
         /// Stops the timer and closes the progress dialog.
         /// </summary>
         public void Close()
@@ -551,8 +528,6 @@ namespace WinThumbsPreloader
             base.Dispose(disposing);
         }
 
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern IntPtr FindWindowEx(IntPtr parentHandle, IntPtr childAfter, string className, string windowTitle);
 

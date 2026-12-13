@@ -396,8 +396,8 @@ namespace WinThumbsPreloader.Services
                 case "preload.savePreset":
                 {
                     EnsurePayloadArraysWithinBound(payload, hasPayload);
-                    var preset = DeserializePayload<WinThumbsPreloader.Forms.BulkPreloaderForm.BulkPreset>(payload, hasPayload)
-                        ?? new WinThumbsPreloader.Forms.BulkPreloaderForm.BulkPreset();
+                    var preset = DeserializePayload<BulkPreset>(payload, hasPayload)
+                        ?? new BulkPreset();
                     return await Task.Run(() => _preloadService.SavePreset(preset), cancellationToken)
                         .ConfigureAwait(false);
                 }

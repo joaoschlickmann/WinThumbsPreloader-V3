@@ -10,7 +10,6 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
-using WinThumbsPreloader.Forms;
 
 namespace WinThumbsPreloader.Services
 {
@@ -1077,7 +1076,7 @@ namespace WinThumbsPreloader.Services
 
             try
             {
-                List<BulkPreloaderForm.BulkPreset> presets = PreloadService.LoadPresetsFromDisk(_presetsFilePathOverride);
+                List<BulkPreset> presets = PreloadService.LoadPresetsFromDisk(_presetsFilePathOverride);
                 var pendingUncRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var seenOtherTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var otherPresetPaths = new List<string>();
@@ -1086,7 +1085,7 @@ namespace WinThumbsPreloader.Services
                             .Select(v => v.VolumeId),
                     StringComparer.OrdinalIgnoreCase);
 
-                foreach (BulkPreloaderForm.BulkPreset preset in presets)
+                foreach (BulkPreset preset in presets)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (preset.Paths == null)

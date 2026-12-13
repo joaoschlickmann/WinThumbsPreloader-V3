@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -226,17 +227,17 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheForm_UpdateTimerTick_AfterFormDisposed_DoesNotThrowNullReferenceException()
+        public void TrayHostController_TimerTickAfterDispose_DoesNotThrowObjectDisposedException()
         {
-            var form = new CacheForm();
-            var tickMethod = typeof(CacheForm).GetMethod(
+            var trayHost = new TrayHostController(new CacheService(), new UpdateService(), _ => { });
+            var tickMethod = typeof(TrayHostController).GetMethod(
                 "UpdateTimer_Tick",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
             Assert.NotNull(tickMethod);
 
-            form.Dispose();
+            trayHost.Dispose();
 
-            var ex = Record.Exception(() => tickMethod!.Invoke(form, [null, EventArgs.Empty]));
+            var ex = Record.Exception(() => tickMethod!.Invoke(trayHost, [null, EventArgs.Empty]));
             Assert.Null(ex);
         }
 
@@ -298,10 +299,10 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheForm_ExplorerCacheSize_ReturnsNonNegativeSizeWithoutException()
+        public void CacheInventory_ExplorerCacheSize_ReturnsNonNegativeSizeWithoutException()
         {
-            long size = CacheForm.ExplorerCacheSize();
-            CacheForm.GetExplorerCacheStats(out long totalBytes, out long maxSingleDbBytes);
+            long size = CacheInventory.ExplorerCacheSize();
+            CacheInventory.GetExplorerCacheStats(out long totalBytes, out long maxSingleDbBytes);
             Assert.True(size >= 0);
             Assert.True(totalBytes >= maxSingleDbBytes);
             Assert.True(maxSingleDbBytes >= 0);
@@ -312,7 +313,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheForm_EnsureThumbnailCacheProtection_SetsHkcuAutorunZero()
+        public void StartupAndProtectionService_EnsureThumbnailCacheProtection_SetsHkcuAutorunZero()
         {
             const string subKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache";
             bool keyExisted;
@@ -334,7 +335,7 @@ namespace WinThumbsPreloader.Tests
 
             try
             {
-                CacheForm.EnsureThumbnailCacheProtection();
+                StartupAndProtectionService.EnsureThumbnailCacheProtection();
                 using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKeyPath, writable: false);
                 Assert.NotNull(key);
                 Assert.Equal(0, key!.GetValue("Autorun"));
@@ -376,7 +377,7 @@ namespace WinThumbsPreloader.Tests
         [Fact]
         public void ThumbnailPreloader_ResolveSpilloverSize_RoutesToNextUnsaturatedBucket()
         {
-            long softLimit = CacheForm.SingleDbSoftLimitBytes;
+            long softLimit = CacheInventory.SingleDbSoftLimitBytes;
 
             // Normal case: 256.db is below 1.6 GB -> stays 256
             Assert.Equal(256u, ThumbnailPreloader.ResolveSpilloverSize(256, _ => 500L * 1024 * 1024));
@@ -396,7 +397,7 @@ namespace WinThumbsPreloader.Tests
         [Fact]
         public void ThumbnailsPreloader_FilterSaturatedSecondarySizes_DropsOnlySaturatedSecondarySizes()
         {
-            long softLimit = CacheForm.SingleDbSoftLimitBytes;
+            long softLimit = CacheInventory.SingleDbSoftLimitBytes;
 
             // 96.db is saturated, 256.db and 48.db are not -> drops 96, retains [256, 48]
             uint[] result = ThumbnailsPreloader.FilterSaturatedSecondarySizes(

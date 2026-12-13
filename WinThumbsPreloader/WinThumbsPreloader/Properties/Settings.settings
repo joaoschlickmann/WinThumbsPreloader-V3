@@ -1,4 +1,4 @@
-<?xml version='1.0' encoding='utf-8'?>
+﻿<?xml version='1.0' encoding='utf-8'?>
 <SettingsFile xmlns="http://schemas.microsoft.com/VisualStudio/2004/01/settings" CurrentProfile="(Default)" GeneratedClassNamespace="WinThumbsPreloader.Properties" GeneratedClassName="Settings">
   <Profiles />
   <Settings>
@@ -100,15 +100,6 @@
     </Setting>
     <Setting Name="PreloaderProcessPriority" Type="System.String" Scope="User">
       <Value Profile="(Default)">Below Normal</Value>
-    </Setting>
-    <Setting Name="DonePathScrollEnabled" Type="System.Boolean" Scope="User">
-      <Value Profile="(Default)">True</Value>
-    </Setting>
-    <Setting Name="DonePathShortenMode" Type="System.String" Scope="User">
-      <Value Profile="(Default)">End</Value>
-    </Setting>
-    <Setting Name="DonePathVisibleChars" Type="System.Int32" Scope="User">
-      <Value Profile="(Default)">54</Value>
     </Setting>
     <Setting Name="BackupCacheFolderPath" Type="System.String" Scope="User">
       <Value Profile="(Default)" />

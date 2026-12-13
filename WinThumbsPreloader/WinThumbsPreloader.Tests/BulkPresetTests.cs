@@ -1,5 +1,5 @@
 using System.Text.Json;
-using WinThumbsPreloader.Forms;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -10,7 +10,7 @@ namespace WinThumbsPreloader.Tests
         public void BulkPreset_DefaultValues_MatchExpectedV3Defaults()
         {
             // Arrange & Act
-            var preset = new BulkPreloaderForm.BulkPreset();
+            var preset = new BulkPreset();
 
             // Assert
             Assert.Equal(string.Empty, preset.Name);
@@ -27,7 +27,7 @@ namespace WinThumbsPreloader.Tests
         public void BulkPreset_JsonRoundTrip_PreservesAllPropertiesIncludingUncAndLocalPaths()
         {
             // Arrange
-            var original = new BulkPreloaderForm.BulkPreset
+            var original = new BulkPreset
             {
                 Name = "NAS & Local Photo Libraries",
                 Paths = [@"D:\Photos\2026", @"\\nas\Media\Wallpapers", @"Z:\Exports"],
@@ -40,7 +40,7 @@ namespace WinThumbsPreloader.Tests
 
             // Act
             string json = JsonSerializer.Serialize(original);
-            var deserialized = JsonSerializer.Deserialize<BulkPreloaderForm.BulkPreset>(json);
+            var deserialized = JsonSerializer.Deserialize<BulkPreset>(json);
 
             // Assert
             Assert.NotNull(deserialized);

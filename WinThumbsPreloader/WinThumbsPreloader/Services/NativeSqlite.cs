@@ -273,14 +273,6 @@ namespace WinThumbsPreloader.Services
             return new NativeSqliteTransaction(this);
         }
 
-        internal void ThrowIfError(int rc)
-        {
-            if (rc != SQLITE_OK)
-            {
-                throw new NativeSqliteException(rc, ReadErrorMessage(_db));
-            }
-        }
-
         internal static string ReadErrorMessage(IntPtr db)
         {
             if (db == IntPtr.Zero)

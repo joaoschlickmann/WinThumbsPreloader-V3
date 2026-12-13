@@ -14,6 +14,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 using WinThumbsPreloader.Forms;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -282,7 +283,7 @@ namespace WinThumbsPreloader.Tests
             }
 
             long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
-            bool modified = CacheForm.SanitizeThumbCacheDirectory(cacheDir);
+            bool modified = ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(cacheDir);
             long allocatedDelta = GC.GetAllocatedBytesForCurrentThread() - beforeAlloc;
 
             Assert.False(modified);
@@ -318,7 +319,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheFormAndOptimizer_RefuseToWriteOrDeleteThroughNtfsJunction()
+        public void CacheBackupEngineAndOptimizer_RefuseToWriteOrDeleteThroughNtfsJunction()
         {
             string victimTarget = Path.Combine(_tempDir, "VictimExplorerDir");
             Directory.CreateDirectory(victimTarget);
@@ -339,9 +340,9 @@ namespace WinThumbsPreloader.Tests
             Assert.Equal(0, deleted);
             Assert.True(File.Exists(victimIconDb));
 
-            // 2. CacheForm.CopyFileToDestinationSharedReadWrite must throw IOException rather than overwriting through a junction
+            // 2. CacheBackupEngine.CopyFileToDestinationSharedReadWrite must throw IOException rather than overwriting through a junction
             Assert.Throws<IOException>(() =>
-                CacheForm.CopyFileToDestinationSharedReadWrite(sourceDb, Path.Combine(junctionExplorer, "thumbcache_256.db")));
+                CacheBackupEngine.CopyFileToDestinationSharedReadWrite(sourceDb, Path.Combine(junctionExplorer, "thumbcache_256.db")));
             Assert.Equal("ORIGINAL_THUMBCACHE", File.ReadAllText(victimThumbDb));
         }
 

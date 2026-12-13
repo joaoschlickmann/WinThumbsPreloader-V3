@@ -157,7 +157,7 @@ namespace WinThumbsPreloader.Services
 
             _cacheService.SettingsChanged += OnCacheSettingsChanged;
             _cacheService.CacheResetDetected += OnServiceCacheResetDetected;
-            CacheForm.BackupInfoChanged += OnBackupInfoChanged;
+            CacheBackupPathPolicy.BackupInfoChanged += OnBackupInfoChanged;
 
             RefreshMenuState();
             RefreshTimerIntervals();
@@ -199,11 +199,6 @@ namespace WinThumbsPreloader.Services
 
             if (visible)
             {
-                if (Program.TrayCacheForm != null && !Program.TrayCacheForm.IsDisposed)
-                {
-                    Program.TrayCacheForm.SetTrayIconVisible(false);
-                }
-
                 RefreshMenuState();
                 if (_notifyIcon.Icon == null)
                     _notifyIcon.Icon = Resources.MainIcon;
@@ -217,7 +212,7 @@ namespace WinThumbsPreloader.Services
             if (_disposed)
                 return;
 
-            bool hasBackupPath = CacheForm.TryGetBackupPath(out _);
+            bool hasBackupPath = CacheBackupPathPolicy.TryGetBackupPath(out _);
             if (!hasBackupPath && (Settings.Default.AutoBackupThumbs || Settings.Default.AutoRestoreThumbs))
             {
                 Settings.Default.AutoBackupThumbs = false;
@@ -317,13 +312,13 @@ namespace WinThumbsPreloader.Services
             _autoBackupTimer.Stop();
             try
             {
-                if (!AboutForm.IsCacheResetCheckInProgress &&
+                if (!CacheResetDetector.IsCacheResetCheckInProgress &&
                     !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                     !CacheBackupLock.IsHeldByThisProcess &&
                     Settings.Default.AutoBackupThumbs &&
-                    CacheForm.TryGetBackupPath(out _))
+                    CacheBackupPathPolicy.TryGetBackupPath(out _))
                 {
-                    bool shouldBackup = await Task.Run(() => CacheForm.ExplorerCacheSize() > CacheForm.BackupCacheSize());
+                    bool shouldBackup = await Task.Run(() => CacheInventory.ExplorerCacheSize() > CacheInventory.BackupCacheSize());
                     if (shouldBackup && !_disposed)
                     {
                         WriteLine("Auto-backup triggered from TrayHostController", LoggingFrequency.DebugLogging);
@@ -358,7 +353,7 @@ namespace WinThumbsPreloader.Services
             try
             {
                 (long backupSize, long explorerSize) = await Task.Run(() =>
-                    (CacheForm.BackupCacheSize(), CacheForm.ExplorerCacheSize()));
+                    (CacheInventory.BackupCacheSize(), CacheInventory.ExplorerCacheSize()));
 
                 bool resetRecognized;
                 lock (CacheService.SettingsSync)
@@ -368,17 +363,17 @@ namespace WinThumbsPreloader.Services
 
                 if (explorerSize >= backupSize)
                 {
-                    CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                    CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = false;
                 }
-                else if (!AboutForm.IsCacheResetCheckInProgress &&
+                else if (!CacheResetDetector.IsCacheResetCheckInProgress &&
                          !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
                          !CacheBackupLock.IsHeldByThisProcess &&
                          !resetRecognized &&
-                         !CacheForm.AutoRestoreFailedUntilCacheGrows &&
+                         !CacheBackupEngine.AutoRestoreFailedUntilCacheGrows &&
                          Settings.Default.AutoRestoreThumbs &&
                          backupSize > explorerSize &&
                          !OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(
-                             CacheForm.TryGetBackupPath(out string bp) ? bp : null,
+                             CacheBackupPathPolicy.TryGetBackupPath(out string bp) ? bp : null,
                              explorerSize))
                 {
                     WriteLine("Auto-restore triggered from TrayHostController", LoggingFrequency.DebugLogging);
@@ -386,10 +381,10 @@ namespace WinThumbsPreloader.Services
                         ProgressUpdated?.Invoke(this, new TrayProgressEventArgs { Operation = "restore", Percent = percent }));
 
                     var summary = await _cacheService.RestoreAsync(force: false, progress);
-                    bool stillSmaller = await Task.Run(() => CacheForm.ExplorerCacheSize() < CacheForm.BackupCacheSize());
+                    bool stillSmaller = await Task.Run(() => CacheInventory.ExplorerCacheSize() < CacheInventory.BackupCacheSize());
                     if (!summary.Ok || stillSmaller)
                     {
-                        CacheForm.AutoRestoreFailedUntilCacheGrows = true;
+                        CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = true;
                     }
                     if (summary.Snapshot != null && !_disposed)
                         SnapshotUpdated?.Invoke(this, summary.Snapshot);
@@ -550,8 +545,8 @@ namespace WinThumbsPreloader.Services
                 {
                     _balloonAction = null;
                     string msg = string.Equals(status.State, nameof(UpdateState.Error), StringComparison.OrdinalIgnoreCase)
-                        ? Resources.AboutForm_WinThumbsPreloader_UpdateCheckFailed
-                        : $"{Resources.AboutForm_WinThumbsPreloader_IsUpToDate} (v{WebBridge.GetAppVersion()}).";
+                        ? Resources.Tray_WinThumbsPreloader_UpdateCheckFailed
+                        : $"{Resources.Tray_WinThumbsPreloader_IsUpToDate} (v{WebBridge.GetAppVersion()}).";
                     _notifyIcon.ShowBalloonTip(4000, "WinThumbsPreloader", msg, ToolTipIcon.Info);
                 }
             }
@@ -627,7 +622,7 @@ namespace WinThumbsPreloader.Services
 
             _cacheService.SettingsChanged -= OnCacheSettingsChanged;
             _cacheService.CacheResetDetected -= OnServiceCacheResetDetected;
-            CacheForm.BackupInfoChanged -= OnBackupInfoChanged;
+            CacheBackupPathPolicy.BackupInfoChanged -= OnBackupInfoChanged;
 
             try
             {

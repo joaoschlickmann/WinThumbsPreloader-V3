@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading;
+using WinThumbsPreloader.Services;
 using static WinThumbsPreloader.Logger;
 
 #nullable enable
@@ -62,10 +63,6 @@ namespace WinThumbsPreloader
         // Per-thread FIFO + 1-slot MRU cache of parent directory IShellItem instances
         private static readonly ThreadLocal<ThreadParentCache> ThreadLocalParentItems =
             new ThreadLocal<ThreadParentCache>(() => new ThreadParentCache());
-
-        // Legacy single base item fallback
-        private static readonly ThreadLocal<(string? basePath, IShellItem? baseItem)> ThreadLocalBaseItem =
-            new ThreadLocal<(string?, IShellItem?)>(() => (null, null));
 
         // One thumbnail cache instance per thread (reused across calls)
         private static readonly ThreadLocal<IThumbnailCache?> ThreadLocalCache =
@@ -207,14 +204,14 @@ namespace WinThumbsPreloader
 
         /// <summary>
         /// Resolves the target Windows thumbcache_*.db bucket for a requested thumbnail size.
-        /// When thumbcache_{requestedSize}.db exceeds <see cref="CacheForm.SingleDbSoftLimitBytes"/> (~1.6 GB),
+        /// When thumbcache_{requestedSize}.db exceeds <see cref="CacheInventory.SingleDbSoftLimitBytes"/> (~1.6 GB),
         /// automatically spills over to the next larger unsaturated Windows bucket (e.g. 256 -> 768 -> 1280)
         /// so Explorer can serve the thumbnail by downscaling in RAM without hitting the 2 GB 32-bit offset reset limit.
         /// </summary>
         internal static uint ResolveSpilloverSize(uint requestedSize, Func<uint, long>? dbSizeProvider = null)
         {
-            Func<uint, long> getDbSize = dbSizeProvider ?? CacheForm.GetExplorerDbFileSize;
-            if (getDbSize(requestedSize) < CacheForm.SingleDbSoftLimitBytes)
+            Func<uint, long> getDbSize = dbSizeProvider ?? CacheInventory.GetExplorerDbFileSize;
+            if (getDbSize(requestedSize) < CacheInventory.SingleDbSoftLimitBytes)
                 return requestedSize;
 
             foreach (uint candidate in StandardThumbCacheBuckets)
@@ -222,7 +219,7 @@ namespace WinThumbsPreloader
                 if (candidate <= requestedSize)
                     continue;
 
-                if (getDbSize(candidate) < CacheForm.SingleDbSoftLimitBytes)
+                if (getDbSize(candidate) < CacheInventory.SingleDbSoftLimitBytes)
                     return candidate;
             }
 
@@ -295,16 +292,6 @@ namespace WinThumbsPreloader
                         Marshal.WriteInt64(buf, 8, 0);
                         Marshal.FreeHGlobal(buf);
                     }
-                }
-
-                if (ThreadLocalBaseItem.IsValueCreated)
-                {
-                    var (_, baseItem) = ThreadLocalBaseItem.Value;
-                    if (baseItem != null && Marshal.IsComObject(baseItem))
-                    {
-                        try { Marshal.ReleaseComObject(baseItem); } catch { }
-                    }
-                    ThreadLocalBaseItem.Value = (null, null);
                 }
 
                 if (ThreadLocalCache.IsValueCreated && ThreadLocalCache.Value is { } cache)
@@ -418,40 +405,6 @@ namespace WinThumbsPreloader
             {
                 bool isDir = Directory.Exists(resolved);
                 ExtractSizesForShellItem(shellItem, resolved, sizes, isNetwork, isDirectory: isDir, catalogPath: resolved);
-            }
-            finally
-            {
-                Marshal.ReleaseComObject(shellItem);
-            }
-        }
-
-        /// <summary>
-        /// Preloads thumbnails using a base folder path and a relative file name.
-        /// </summary>
-        public static void PreloadThumbnail(string basePath, string relativePath, uint[] sizes)
-        {
-            if (string.IsNullOrWhiteSpace(basePath) || string.IsNullOrWhiteSpace(relativePath) || sizes == null || sizes.Length == 0)
-                return;
-
-            bool isNetwork = NetworkPathResolver.IsNetworkOrMappedPath(basePath);
-            IShellItem? baseItem = GetOrCreateBaseShellItem(basePath);
-            if (baseItem == null)
-                return;
-
-            if (!TryCreateShellItemFromRelativeName(baseItem, relativePath, out IShellItem? shellItem, out int hrCreate) || shellItem == null)
-            {
-                if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
-                {
-                    string msg = Marshal.GetExceptionForHR(hrCreate)?.Message ?? "Unknown COM error";
-                    WriteLine($"SHCreateItemFromRelativeName failed (0x{hrCreate:X8}) for '{relativePath}': {msg}", LoggingFrequency.DebugLogging);
-                }
-                return;
-            }
-
-            try
-            {
-                string fullCatalogPath = Path.Combine(basePath, relativePath);
-                ExtractSizesForShellItem(shellItem, relativePath, sizes, isNetwork, isDirectory: Directory.Exists(fullCatalogPath), catalogPath: fullCatalogPath);
             }
             finally
             {
@@ -837,33 +790,6 @@ namespace WinThumbsPreloader
             state.LastItem = item;
         }
 
-        private static IShellItem? GetOrCreateBaseShellItem(string basePath)
-        {
-            var (currentPath, currentItem) = ThreadLocalBaseItem.Value;
-
-            if (string.Equals(currentPath, basePath, StringComparison.OrdinalIgnoreCase) && currentItem != null)
-                return currentItem;
-
-            if (currentItem != null)
-            {
-                try { Marshal.ReleaseComObject(currentItem); } catch { }
-            }
-
-            if (!TryCreateShellItem(basePath, out IShellItem? newItem, out int hr, cachePidl: true))
-            {
-                if (currentLoggingFrequency == LoggingFrequency.DebugLogging)
-                {
-                    string msg = Marshal.GetExceptionForHR(hr)?.Message ?? "Unknown COM error";
-                    WriteLine($"SHCreateItemFromParsingName failed for base path (0x{hr:X8}) '{basePath}': {msg}", LoggingFrequency.DebugLogging);
-                }
-                ThreadLocalBaseItem.Value = (basePath, null);
-                return null;
-            }
-
-            ThreadLocalBaseItem.Value = (basePath, newItem);
-            return newItem;
-        }
-
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int SHCreateItemFromParsingName(
@@ -968,18 +894,6 @@ namespace WinThumbsPreloader
             WTS_CACHED = 0x00000002
         }
 
-        [InlineArray(16)]
-        private struct Byte16
-        {
-            private byte _element0;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct WTS_THUMBNAILID
-        {
-            public Byte16 rgbKey;
-        }
-
         [ComImport]
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         [Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")]
@@ -1012,18 +926,6 @@ namespace WinThumbsPreloader
             URL = 0x80068000
         }
 
-        [ComImport]
-        [Guid("091162a4-bc96-411f-aae8-c5122cd03363")]
-        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        public interface ISharedBitmap
-        {
-            uint Detach([Out] out IntPtr phbm);
-            uint GetFormat([Out] out WTS_ALPHATYPE pat);
-            uint GetSharedBitmap([Out] out IntPtr phbm);
-            uint GetSize([Out, MarshalAs(UnmanagedType.Struct)] out SIZE pSize);
-            uint InitializeBitmap([In] IntPtr hbm, [In] WTS_ALPHATYPE wtsAT);
-        }
-
         [StructLayout(LayoutKind.Sequential)]
         public struct SIZE
         {
@@ -1035,13 +937,6 @@ namespace WinThumbsPreloader
                 this.cx = cx;
                 this.cy = cy;
             }
-        }
-
-        public enum WTS_ALPHATYPE : uint
-        {
-            WTSAT_UNKNOWN = 0,
-            WTSAT_RGB = 1,
-            WTSAT_ARGB = 2
         }
     }
 }

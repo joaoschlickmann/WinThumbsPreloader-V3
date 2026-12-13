@@ -37,7 +37,7 @@ namespace WinThumbsPreloader.Tests
         public void Dispose()
         {
             Settings.Default.ResetRecognized = _originalResetRecognized;
-            CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+            CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = false;
             try { CacheBackupLock.Release(); } catch { }
 
             try
@@ -221,7 +221,7 @@ namespace WinThumbsPreloader.Tests
             probe.Set(@"C:\b\orphan.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
 
             Settings.Default.ResetRecognized = true;
-            CacheForm.AutoRestoreFailedUntilCacheGrows = true;
+            CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = true;
             bool syncCalled = false;
 
             var svc = new OrphanThumbnailService(
@@ -248,7 +248,7 @@ namespace WinThumbsPreloader.Tests
                 markMaintenanceCompletedAction: () =>
                 {
                     Settings.Default.ResetRecognized = false;
-                    CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                    CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = false;
                 });
 
             OrphanCleanResult res = await svc.ExecuteCleanAsync(new OrphanCleanOptions
@@ -263,14 +263,14 @@ namespace WinThumbsPreloader.Tests
             Assert.Equal(1, res.RemovedEntriesCount);
             Assert.True(res.ReclaimedBytes > 10000);
             Assert.False(Settings.Default.ResetRecognized);
-            Assert.False(CacheForm.AutoRestoreFailedUntilCacheGrows);
+            Assert.False(CacheBackupEngine.AutoRestoreFailedUntilCacheGrows);
             Assert.False(OrphanThumbnailService.IsMaintenanceInProgress);
             Assert.False(CacheBackupLock.IsHeldByThisProcess);
 
             // Catalog should have removed 0x202 and preserved 0x201
             Assert.Equal(1, store.GetCatalogStats().TotalEntries);
             // Backup directory size must match compacted cache so AutoRestore never restores deleted orphans
-            Assert.Equal(CacheForm.SumDbFilesSize(_cacheDir, out _), CacheForm.SumDbFilesSize(_backupDir, out _));
+            Assert.Equal(CacheInventory.SumDbFilesSize(_cacheDir, out _), CacheInventory.SumDbFilesSize(_backupDir, out _));
         }
 
         [Fact]
@@ -441,7 +441,7 @@ namespace WinThumbsPreloader.Tests
             Assert.NotNull(observedOrder);
             Assert.Equal("thumbcache_idx.db", observedOrder![^1]);
 
-            long afterBytes = CacheForm.SumDbFilesSize(_cacheDir, out _);
+            long afterBytes = CacheInventory.SumDbFilesSize(_cacheDir, out _);
             Assert.True(OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(_backupDir, afterBytes, _stagingParent));
             // Real 24-byte cache wipe must NOT be suppressed
             Assert.False(OrphanMaintenanceLock.ShouldSuppressFalseResetAfterCompaction(_backupDir, 512, _stagingParent));

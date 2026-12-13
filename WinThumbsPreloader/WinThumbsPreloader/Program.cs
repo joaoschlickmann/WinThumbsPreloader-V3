@@ -21,12 +21,9 @@ namespace WinThumbsPreloader
         public static Options AppOptions { get; internal set; }
         public static MainShellForm MainShell { get; internal set; }
         public static TrayHostController TrayHost { get; internal set; }
-        public static AboutForm MainAboutForm { get; internal set; }
-        public static CacheForm TrayCacheForm { get; internal set; }
+        public static WebView2MissingDialog ActiveMissingDialog { get; internal set; }
 
         public static int activeInstances = 0;
-        public static bool adminElevationAttempted = false;
-        public static bool standardElevationAttempted = false;
         public static bool formOpen = false;
 
         private static SingleInstanceCoordinator _singleInstanceCoordinator;
@@ -142,14 +139,13 @@ namespace WinThumbsPreloader
             try
             {
                 string[] elevationArgs = restoredPostUpdateMinimized ? new[] { "-startminimized" } : arguments;
-                if (!HandleElevationState(elevationArgs))
-                    return;
+                HandleElevationState(elevationArgs);
 
-                CacheForm.EnsureThumbnailCacheProtection();
+                StartupAndProtectionService.EnsureThumbnailCacheProtection();
 
                 if (options.startMinimized)
                 {
-                    WriteLine("Starting GUI cache form minimized", LoggingFrequency.GUILogging);
+                    WriteLine("Starting GUI minimized", LoggingFrequency.GUILogging);
 
                     StartMinimized();
                 }
@@ -157,7 +153,7 @@ namespace WinThumbsPreloader
                 {
                     WriteLine("Starting GUI", LoggingFrequency.AllLogging);
 
-                    OpenAboutForm();
+                    OpenMainGui();
                 }
                 else if (options.paths.Count >= 1)
                 {
@@ -279,11 +275,8 @@ namespace WinThumbsPreloader
             if (MainShell != null && !MainShell.IsDisposed && MainShell.IsHandleCreated)
                 return MainShell;
 
-            if (MainAboutForm != null && !MainAboutForm.IsDisposed && MainAboutForm.IsHandleCreated)
-                return MainAboutForm;
-
-            if (TrayCacheForm != null && !TrayCacheForm.IsDisposed && TrayCacheForm.IsHandleCreated)
-                return TrayCacheForm;
+            if (ActiveMissingDialog != null && !ActiveMissingDialog.IsDisposed && ActiveMissingDialog.IsHandleCreated)
+                return ActiveMissingDialog;
 
             if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
             {
@@ -301,134 +294,15 @@ namespace WinThumbsPreloader
         {
             WriteLine($"Restoring and activating existing instance (Kind: {kind})", LoggingFrequency.GUILogging);
 
-            bool usingUnifiedShell =
-                (MainShell != null && !MainShell.IsDisposed) ||
-                (TrayHost != null && MainAboutForm == null && (TrayCacheForm == null || TrayCacheForm.IsDisposed));
-
-            if (usingUnifiedShell)
+            string targetView = kind switch
             {
-                string targetView = kind switch
-                {
-                    SingleInstanceActivationKind.ReopenSettings => "settings",
-                    SingleInstanceActivationKind.ReopenOptimizer => "optimizer",
-                    SingleInstanceActivationKind.ReopenCodecs => "codecs",
-                    SingleInstanceActivationKind.OpenBulkPreloader => "preload",
-                    _ => null
-                };
-                ShowMainShell(targetView);
-                return;
-            }
-
-            Form visibleDesktopForm = FindActiveVisibleDesktopForm();
-
-            if (visibleDesktopForm == null)
-            {
-                // Currently minimized to the system tray (no desktop window is visible).
-                ShowMainAboutForm();
-                visibleDesktopForm = MainAboutForm;
-            }
-            else
-            {
-                if (TrayCacheForm != null && !TrayCacheForm.IsDisposed)
-                {
-                    TrayCacheForm.SetTrayIconVisible(false);
-                }
-
-                // Restore any minimized parent/owner in the chain first.
-                Form rootOwner = visibleDesktopForm;
-                while (rootOwner.Owner != null && !rootOwner.Owner.IsDisposed)
-                {
-                    rootOwner = rootOwner.Owner;
-                }
-
-                if (rootOwner != visibleDesktopForm && rootOwner.Visible && rootOwner.WindowState == FormWindowState.Minimized)
-                {
-                    RestoreFormWindowState(rootOwner);
-                }
-
-                RestoreFormWindowState(visibleDesktopForm);
-                BringWindowToFront(visibleDesktopForm);
-            }
-
-            if (kind == SingleInstanceActivationKind.ReopenOptimizer)
-            {
-                bool optimizerAlreadyOpen = Application.OpenForms
-                    .Cast<Form>()
-                    .Any(f => f is WindowsOptimizerForm && !f.IsDisposed && f.Visible);
-
-                if (!optimizerAlreadyOpen && visibleDesktopForm != null && !visibleDesktopForm.IsDisposed)
-                {
-                    visibleDesktopForm.OpenSecondaryFormCentered(new WindowsOptimizerForm());
-                }
-            }
-            else if (kind == SingleInstanceActivationKind.ReopenSettings)
-            {
-                bool settingsAlreadyOpen = Application.OpenForms
-                    .Cast<Form>()
-                    .Any(f => f is SettingsForm && !f.IsDisposed && f.Visible);
-
-                if (!settingsAlreadyOpen && visibleDesktopForm is AboutForm about && !about.IsDisposed && !about.Modal)
-                {
-                    about.BeginInvoke(new Action(() =>
-                    {
-                        if (!about.IsDisposed)
-                            about.OpenFormCentered(new SettingsForm());
-                    }));
-                }
-            }
-            else if (kind == SingleInstanceActivationKind.ReopenCodecs)
-            {
-                bool codecsAlreadyOpen = Application.OpenForms
-                    .Cast<Form>()
-                    .Any(f => f is CodecsForm && !f.IsDisposed && f.Visible);
-
-                if (!codecsAlreadyOpen && visibleDesktopForm != null && !visibleDesktopForm.IsDisposed)
-                {
-                    visibleDesktopForm.OpenSecondaryFormCentered(new CodecsForm());
-                }
-            }
-            else if (kind == SingleInstanceActivationKind.OpenBulkPreloader)
-            {
-                bool bulkAlreadyOpen = Application.OpenForms
-                    .Cast<Form>()
-                    .Any(f => f is BulkPreloaderForm && !f.IsDisposed && f.Visible);
-
-                if (!bulkAlreadyOpen && visibleDesktopForm != null && !visibleDesktopForm.IsDisposed)
-                {
-                    visibleDesktopForm.OpenSecondaryFormCentered(new BulkPreloaderForm());
-                }
-            }
-        }
-
-        private static Form FindActiveVisibleDesktopForm()
-        {
-            Form bestModalOrChild = null;
-            Form bestTopLevel = null;
-
-            foreach (Form form in Application.OpenForms)
-            {
-                if (form == null || form.IsDisposed || !form.Visible)
-                    continue;
-
-                // Ignore TrayCacheForm when it is hidden in the system tray
-                if (ReferenceEquals(form, TrayCacheForm) &&
-                    form.WindowState == FormWindowState.Minimized &&
-                    !form.ShowInTaskbar)
-                {
-                    continue;
-                }
-
-                if (form.Modal || form.Owner != null)
-                {
-                    bestModalOrChild = form;
-                }
-                else if (form.ShowInTaskbar)
-                {
-                    bestTopLevel = form;
-                }
-            }
-
-            return bestModalOrChild ?? bestTopLevel;
+                SingleInstanceActivationKind.ReopenSettings => "settings",
+                SingleInstanceActivationKind.ReopenOptimizer => "optimizer",
+                SingleInstanceActivationKind.ReopenCodecs => "codecs",
+                SingleInstanceActivationKind.OpenBulkPreloader => "preload",
+                _ => null
+            };
+            ShowMainShell(targetView);
         }
 
         private static void RestoreFormWindowState(Form form)
@@ -511,17 +385,10 @@ namespace WinThumbsPreloader
                     MainShell = null;
                 }
 
-                if (TrayCacheForm != null && !TrayCacheForm.IsDisposed)
+                if (ActiveMissingDialog != null && !ActiveMissingDialog.IsDisposed)
                 {
-                    TrayCacheForm.SetTrayIconVisible(false);
-                }
-
-                foreach (Form form in Application.OpenForms.Cast<Form>().ToArray())
-                {
-                    if (form is CacheForm cacheForm && !cacheForm.IsDisposed)
-                    {
-                        cacheForm.SetTrayIconVisible(false);
-                    }
+                    ActiveMissingDialog.Dispose();
+                    ActiveMissingDialog = null;
                 }
             }
             catch
@@ -613,56 +480,26 @@ namespace WinThumbsPreloader
             if (AppOptions != null)
                 AppOptions.startMinimized = false;
 
-            if (MainShellForm.CanUseWebViewShell())
-            {
-                TrayHost = EnsureTrayHost();
-                TrayHost.SetVisible(true);
-                _ = TrayHost.InitializeMinimizedSessionAsync();
+            TrayHost = EnsureTrayHost();
+            TrayHost.SetVisible(true);
+            _ = TrayHost.InitializeMinimizedSessionAsync();
 
-                _shellContext = new ApplicationContext();
-                FlushDeferredExternalActivation();
-                Application.Run(_shellContext);
-                return;
-            }
-
-            if (TrayCacheForm == null || TrayCacheForm.IsDisposed)
-                TrayCacheForm = new CacheForm();
-
-            _ = TrayCacheForm.Handle;
-            TrayCacheForm.RefreshSettingsState();
-            TrayCacheForm.MinimizeToTray();
             _shellContext = new ApplicationContext();
             FlushDeferredExternalActivation();
             Application.Run(_shellContext);
         }
 
-        private static void OpenAboutForm()
+        private static void OpenMainGui()
         {
             formOpen = true;
             Application.EnableVisualStyles();
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.SetCompatibleTextRenderingDefault(false);
 
-            if (MainShellForm.CanUseWebViewShell())
-            {
-                TrayHost = EnsureTrayHost();
-                TrayHost.SetVisible(false);
-
-                string initialView = ConsumeInitialShellView();
-                MainShell = new MainShellForm(TrayHost, initialView);
-                MainShell.WebViewFallbackRequested += (_, _) => FallbackToLegacyAboutForm(MainShell);
-
-                _shellContext = new ApplicationContext();
-                MainShell.Show();
-                FlushDeferredExternalActivation();
-                Application.Run(_shellContext);
-                return;
-            }
-
-            MainAboutForm = new AboutForm();
-            _ = MainAboutForm.Handle;
+            _shellContext = new ApplicationContext();
+            ShowMainShell(ConsumeInitialShellView());
             FlushDeferredExternalActivation();
-            Application.Run(MainAboutForm);
+            Application.Run(_shellContext);
         }
 
         public static void ShowMainShell(string view = null)
@@ -670,43 +507,30 @@ namespace WinThumbsPreloader
             CaptureUiSynchronizationContext();
             if (MainShellForm.CanUseWebViewShell())
             {
+                if (ActiveMissingDialog != null && !ActiveMissingDialog.IsDisposed)
+                {
+                    ActiveMissingDialog.Close();
+                    ActiveMissingDialog.Dispose();
+                    ActiveMissingDialog = null;
+                }
+
                 TrayHost = EnsureTrayHost();
                 if (MainShell == null || MainShell.IsDisposed)
                 {
                     MainShell = new MainShellForm(TrayHost, view ?? ConsumeInitialShellView());
-                    MainShell.WebViewFallbackRequested += (_, _) => FallbackToLegacyAboutForm(MainShell);
+                    MainShell.WebViewFallbackRequested += (_, _) => FallbackToWebViewMissingDialog(MainShell);
                 }
 
                 MainShell.ShowFromTray(view);
                 return;
             }
 
-            DisposeTrayHost();
-            ShowMainAboutForm();
-
-            if (!string.IsNullOrWhiteSpace(view) && MainAboutForm != null && !MainAboutForm.IsDisposed)
-            {
-                string normalized = view.Trim().ToLowerInvariant();
-                Form targetForm = normalized switch
-                {
-                    "preload" => new BulkPreloaderForm(),
-                    "cache" => new CacheForm(),
-                    "schedule" => new ScheduleForm(),
-                    "codecs" => new CodecsForm(),
-                    "optimizer" => new WindowsOptimizerForm(),
-                    "settings" => new SettingsForm(),
-                    _ => null
-                };
-
-                if (targetForm != null)
-                {
-                    MainAboutForm.OpenSecondaryFormCentered(targetForm);
-                }
-            }
+            ShowWebViewMissingDialog(view);
         }
 
-        internal static void FallbackToLegacyAboutForm(MainShellForm failedShell)
+        internal static void FallbackToWebViewMissingDialog(MainShellForm failedShell)
         {
+            string pendingView = ConsumeInitialShellView();
             try
             {
                 if (failedShell != null && !failedShell.IsDisposed)
@@ -725,64 +549,49 @@ namespace WinThumbsPreloader
                 // Ignore disposal issues during fallback
             }
 
-            DisposeTrayHost();
-
-            if (MainAboutForm == null || MainAboutForm.IsDisposed)
-            {
-                MainAboutForm = new AboutForm();
-            }
-
-            if (_shellContext != null)
-            {
-                _shellContext.MainForm = MainAboutForm;
-            }
-
-            MainAboutForm.Show();
-            MainAboutForm.WindowState = FormWindowState.Normal;
-            MainAboutForm.ShowInTaskbar = true;
-            BringWindowToFront(MainAboutForm);
+            ShowWebViewMissingDialog(pendingView);
         }
 
-        public static void MinimizeAboutFormToTray(AboutForm aboutForm)
+        internal static void ShowWebViewMissingDialog(string pendingView = null)
         {
-            if (aboutForm != null && !aboutForm.IsDisposed)
+            if (ActiveMissingDialog != null && !ActiveMissingDialog.IsDisposed)
             {
-                MainAboutForm = aboutForm;
-                aboutForm.ShowInTaskbar = false;
-                aboutForm.Hide();
+                RestoreFormWindowState(ActiveMissingDialog);
+                BringWindowToFront(ActiveMissingDialog);
+                return;
             }
 
-            if (TrayCacheForm == null || TrayCacheForm.IsDisposed)
+            var dialog = new WebView2MissingDialog();
+            ActiveMissingDialog = dialog;
+            dialog.FormClosed += (_, _) =>
             {
-                TrayCacheForm = new CacheForm();
-            }
-
-            _ = TrayCacheForm.Handle;
-            TrayCacheForm.RefreshSettingsState();
-            TrayCacheForm.MinimizeToTray();
-        }
-
-        public static void ShowMainAboutForm()
-        {
-            if (TrayCacheForm != null && !TrayCacheForm.IsDisposed)
-            {
-                if (TrayCacheForm.Visible)
+                bool retrySucceeded = (dialog.RetrySucceeded || dialog.DialogResult == DialogResult.Retry) && MainShellForm.CanUseWebViewShell();
+                if (ReferenceEquals(ActiveMissingDialog, dialog))
                 {
-                    TrayCacheForm.ShowInTaskbar = false;
-                    TrayCacheForm.Hide();
+                    ActiveMissingDialog = null;
                 }
-                TrayCacheForm.SetTrayIconVisible(false);
-            }
 
-            if (MainAboutForm == null || MainAboutForm.IsDisposed)
-            {
-                MainAboutForm = new AboutForm();
-            }
+                if (!dialog.IsDisposed)
+                {
+                    dialog.Dispose();
+                }
 
-            MainAboutForm.Show();
-            MainAboutForm.WindowState = FormWindowState.Normal;
-            MainAboutForm.ShowInTaskbar = true;
-            BringWindowToFront(MainAboutForm);
+                if (retrySucceeded)
+                {
+                    ShowMainShell(pendingView);
+                    return;
+                }
+
+                if (_shellContext != null &&
+                    (TrayHost == null || !TrayHost.IsTrayIconVisible) &&
+                    (MainShell == null || MainShell.IsDisposed))
+                {
+                    _shellContext.ExitThread();
+                }
+            };
+
+            dialog.Show();
+            BringWindowToFront(dialog);
         }
 
         private static void RunPreloaderMode(Options options)
@@ -902,7 +711,7 @@ namespace WinThumbsPreloader
             }
         }
 
-        private static bool HandleElevationState(string[] args)
+        private static void HandleElevationState(string[] args)
         {
             bool shouldBeAdmin = Settings.Default.Admin;
             bool isAdmin = IsRunningAsAdministrator();
@@ -910,10 +719,7 @@ namespace WinThumbsPreloader
             if (shouldBeAdmin && !isAdmin)
             {
                 RestartAsAdmin(args);
-                return true;
             }
-
-            return true;
         }
 
         public static bool IsRunningAsAdministrator()
@@ -1004,46 +810,6 @@ namespace WinThumbsPreloader
                 }
                 return false;
             }
-        }
-
-        public static void OpenFormCentered(this Form currentForm, Form newForm)
-        {
-            WriteLine("Opening form centered", LoggingFrequency.GUILogging);
-            currentForm.Hide();
-            newForm.FormClosed += (s, args) =>
-            {
-                currentForm.Location = new Point(newForm.Location.X + (newForm.Width - currentForm.Width) / 2,
-                                                 newForm.Location.Y + (newForm.Height - currentForm.Height) / 2);
-                currentForm.Show();
-            };
-
-            newForm.StartPosition = FormStartPosition.Manual;
-            newForm.Location = new Point(currentForm.Location.X + (currentForm.Width - newForm.Width) / 2,
-                                         currentForm.Location.Y + (currentForm.Height - newForm.Height) / 2);
-            newForm.Owner = currentForm;
-            try
-            {
-                newForm.ShowDialog();
-            }
-            finally
-            {
-                newForm.Dispose();
-            }
-        }
-
-        public static void OpenSecondaryFormCentered(this Form currentForm, Form newForm)
-        {
-            WriteLine("Opening secondary form centered", LoggingFrequency.GUILogging);
-            newForm.FormClosed += (s, args) =>
-            {
-                currentForm.Focus();
-            };
-
-            newForm.StartPosition = FormStartPosition.Manual;
-            newForm.Location = new Point(currentForm.Location.X + (currentForm.Width - newForm.Width) / 2,
-                                         currentForm.Location.Y + (currentForm.Height - newForm.Height) / 2);
-            newForm.Owner = currentForm;
-            newForm.Show();
         }
 
         private sealed class PreloaderApplicationContext : ApplicationContext

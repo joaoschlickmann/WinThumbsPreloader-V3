@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using WinThumbsPreloader.Forms;
 using WinThumbsPreloader.Properties;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -189,282 +190,151 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public async Task AllApplicationForms_RenderVisuallyWithoutClippedOrOverlappingControls_AndCaptureScreenshots()
+        public async Task WebView2MissingDialog_RendersCleanlyWithoutOverlapsAndValidatesDownloadUrl()
         {
+            Assert.True(WebView2MissingDialog.IsSafeHttpsUrl(WebView2MissingDialog.OfficialWebView2DownloadUrl));
+            Assert.False(WebView2MissingDialog.IsSafeHttpsUrl("http://go.microsoft.com/fwlink/p/?LinkId=2124703"));
+            Assert.False(WebView2MissingDialog.IsSafeHttpsUrl("file:///C:/Windows/System32/cmd.exe"));
+            Assert.False(WebView2MissingDialog.IsSafeHttpsUrl("javascript:alert(1)"));
+            Assert.False(WebView2MissingDialog.IsSafeHttpsUrl(""));
+
             await RunOnStaThreadAsync(() =>
             {
                 var layoutViolations = new List<string>();
+                ProcessStartInfo? launchedPsi = null;
 
-                // 1. AboutForm (verifying OptimizeButton is present & aligned)
-                using (var aboutForm = new AboutForm())
-                {
-                    aboutForm.StartPosition = FormStartPosition.Manual;
-                    aboutForm.Location = new Point(100, 100);
-                    aboutForm.Show();
-                    Application.DoEvents();
+                using var dialog = new WebView2MissingDialog(
+                    new CacheService(),
+                    retryWebViewProbe: () => false,
+                    processLauncher: psi => launchedPsi = psi);
 
-                    Control[] optBtn = aboutForm.Controls.Find("OptimizeButton", searchAllChildren: true);
-                    Assert.Single(optBtn);
-                    Assert.True(optBtn[0].Visible);
-                    Assert.Equal("Optimize OS", optBtn[0].Text);
+                dialog.StartPosition = FormStartPosition.Manual;
+                dialog.Location = new Point(100, 100);
+                dialog.Show();
+                Application.DoEvents();
 
-                    Control[] codecsBtn = aboutForm.Controls.Find("CodecsButton", searchAllChildren: true);
-                    Assert.Single(codecsBtn);
-                    Assert.True(codecsBtn[0].Visible);
-                    Assert.Equal("Codecs", codecsBtn[0].Text);
+                var messageLbl = dialog.Controls.Find("MessageLabel", searchAllChildren: true).Single();
+                var summaryLbl = dialog.Controls.Find("CacheSummaryLabel", searchAllChildren: true).Single();
+                var statusLbl = dialog.Controls.Find("StatusLabel", searchAllChildren: true).Single();
+                var downloadBtn = (Button)dialog.Controls.Find("DownloadWebView2Button", searchAllChildren: true).Single();
+                var retryBtn = (Button)dialog.Controls.Find("RetryButton", searchAllChildren: true).Single();
+                var backupBtn = (Button)dialog.Controls.Find("BackupCacheButton", searchAllChildren: true).Single();
+                var restoreBtn = (Button)dialog.Controls.Find("RestoreCacheButton", searchAllChildren: true).Single();
+                var closeBtn = (Button)dialog.Controls.Find("CloseDialogButton", searchAllChildren: true).Single();
 
-                    CaptureFormScreenshot(aboutForm, "01_AboutForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(aboutForm, layoutViolations);
-                    aboutForm.Hide();
-                }
+                Assert.True(messageLbl.Visible);
+                Assert.True(summaryLbl.Visible);
+                Assert.True(statusLbl.Visible);
+                Assert.True(downloadBtn.Visible);
+                Assert.True(retryBtn.Visible);
+                Assert.True(backupBtn.Visible);
+                Assert.True(restoreBtn.Visible);
+                Assert.True(closeBtn.Visible);
 
-                // 2. SettingsForm (verifying WindowsOptimizerButton is present & aligned)
-                using (var settingsForm = new SettingsForm())
-                {
-                    settingsForm.StartPosition = FormStartPosition.Manual;
-                    settingsForm.Location = new Point(100, 100);
-                    settingsForm.Show();
-                    Application.DoEvents();
-
-                    Control[] optBtn = settingsForm.Controls.Find("WindowsOptimizerButton", searchAllChildren: true);
-                    Assert.Single(optBtn);
-                    Assert.True(optBtn[0].Visible);
-                    Assert.Equal("Optimize OS", optBtn[0].Text);
-
-                    Control[] codecsBtn = settingsForm.Controls.Find("CodecsButton", searchAllChildren: true);
-                    Assert.Single(codecsBtn);
-                    Assert.True(codecsBtn[0].Visible);
-                    Assert.Equal("Codecs", codecsBtn[0].Text);
-
-                    CaptureFormScreenshot(settingsForm, "02_SettingsForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(settingsForm, layoutViolations);
-                    settingsForm.Hide();
-                }
-
-                // 3. CacheForm (verifying OptimizeButton & Tray Menu item)
-                using (var cacheForm = new CacheForm())
-                {
-                    cacheForm.StartPosition = FormStartPosition.Manual;
-                    cacheForm.Location = new Point(100, 100);
-                    cacheForm.Show();
-                    Application.DoEvents();
-
-                    Control[] optBtn = cacheForm.Controls.Find("OptimizeButton", searchAllChildren: true);
-                    Assert.Single(optBtn);
-                    Assert.True(optBtn[0].Visible);
-                    Assert.Equal("Optimize OS", optBtn[0].Text);
-
-                    FieldInfo? trayMenuField = typeof(CacheForm).GetField("contextMenuStrip1", BindingFlags.Instance | BindingFlags.NonPublic);
-                    var trayMenu = trayMenuField?.GetValue(cacheForm) as ContextMenuStrip;
-                    Assert.NotNull(trayMenu);
-                    bool hasTrayOptimizerItem = trayMenu!.Items
-                        .Cast<ToolStripItem>()
-                        .Any(item => string.Equals(item.Text, "Windows Optimizer...", StringComparison.Ordinal));
-                    Assert.True(hasTrayOptimizerItem, "System tray menu must contain 'Windows Optimizer...'");
-
-                    bool hasTrayCodecsItem = trayMenu!.Items
-                        .Cast<ToolStripItem>()
-                        .Any(item => string.Equals(item.Text, "Thumbnail Codecs...", StringComparison.Ordinal));
-                    Assert.True(hasTrayCodecsItem, "System tray menu must contain 'Thumbnail Codecs...'");
-
-                    CaptureFormScreenshot(cacheForm, "03_CacheForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(cacheForm, layoutViolations);
-                    cacheForm.Hide();
-                }
-
-                // 4, 5, 6. WindowsOptimizerForm across all 3 Tabs
-                using (var optimizerForm = new WindowsOptimizerForm())
-                {
-                    optimizerForm.StartPosition = FormStartPosition.Manual;
-                    optimizerForm.Location = new Point(100, 100);
-                    optimizerForm.Show();
-                    Application.DoEvents();
-
-                    var tabControl = (TabControl)optimizerForm.Controls.Find("OptimizerTabControl", searchAllChildren: true).Single();
-                    Assert.Equal(3, tabControl.TabPages.Count);
-                    Assert.Equal(14, optimizerForm.HelpTexts.Count);
-                    foreach (var kvp in optimizerForm.HelpTexts)
-                    {
-                        Assert.Equal(Cursors.Help, kvp.Key.Cursor);
-                        Assert.Contains("WHAT IT DOES:", kvp.Value);
-                        Assert.Contains("[+] PROS:", kvp.Value);
-                        Assert.Contains("[-] CONS / NOTES:", kvp.Value);
-                    }
-
-                    // Tab 1: Cache & Network
-                    tabControl.SelectedIndex = 0;
-                    Application.DoEvents();
-                    CaptureFormScreenshot(optimizerForm, "04_WindowsOptimizer_Tab1_CacheNetwork.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(optimizerForm, layoutViolations);
-
-                    // Tab 2: Explorer Performance
-                    tabControl.SelectedIndex = 1;
-                    Application.DoEvents();
-                    CaptureFormScreenshot(optimizerForm, "05_WindowsOptimizer_Tab2_ExplorerPerformance.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(optimizerForm, layoutViolations);
-
-                    // Tab 3: Shell & Maintenance
-                    tabControl.SelectedIndex = 2;
-                    Application.DoEvents();
-                    CaptureFormScreenshot(optimizerForm, "06_WindowsOptimizer_Tab3_ShellMaintenance.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(optimizerForm, layoutViolations);
-
-                    optimizerForm.Hide();
-                }
-
-                // 7. AdvancedSettingsForm
-                using (var advSettings = new AdvancedSettingsForm())
-                {
-                    advSettings.StartPosition = FormStartPosition.Manual;
-                    advSettings.Location = new Point(100, 100);
-                    advSettings.Show();
-                    Application.DoEvents();
-                    CaptureFormScreenshot(advSettings, "07_AdvancedSettingsForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(advSettings, layoutViolations);
-                    advSettings.Hide();
-                }
-
-                // 8. AdvancedCacheForm
-                using (var advCache = new AdvancedCacheForm())
-                {
-                    advCache.StartPosition = FormStartPosition.Manual;
-                    advCache.Location = new Point(100, 100);
-                    advCache.Show();
-                    Application.DoEvents();
-                    CaptureFormScreenshot(advCache, "08_AdvancedCacheForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(advCache, layoutViolations);
-                    advCache.Hide();
-                }
-
-                // 9. BulkPreloaderForm
-                using (var bulkForm = new BulkPreloaderForm())
-                {
-                    bulkForm.StartPosition = FormStartPosition.Manual;
-                    bulkForm.Location = new Point(100, 100);
-                    bulkForm.Show();
-                    Application.DoEvents();
-                    CaptureFormScreenshot(bulkForm, "09_BulkPreloaderForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(bulkForm, layoutViolations);
-                    bulkForm.Hide();
-                }
-
-                // 10. ScheduleForm
-                using (var scheduleForm = new ScheduleForm())
-                {
-                    scheduleForm.StartPosition = FormStartPosition.Manual;
-                    scheduleForm.Location = new Point(100, 100);
-                    scheduleForm.Show();
-                    Application.DoEvents();
-                    CaptureFormScreenshot(scheduleForm, "10_ScheduleForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(scheduleForm, layoutViolations);
-                    scheduleForm.Hide();
-                }
-
-                // 13. CodecsForm (isolated registry hive so host codecs are untouched)
-                string codecsVisualRegRoot = $@"Software\WinThumbsPreloader_VisualCodecs_{Guid.NewGuid():N}";
-                try
-                {
-                    var codecsVisualScope = WindowsOptimizer.RegistryHiveScope.CreateIsolatedForTesting(
-                        Microsoft.Win32.Registry.CurrentUser,
-                        codecsVisualRegRoot,
-                        simulateMachineWritable: true);
-
-                    using var codecsForm = new CodecsForm(codecsVisualScope);
-                    codecsForm.StartPosition = FormStartPosition.Manual;
-                    codecsForm.Location = new Point(100, 100);
-                    codecsForm.Show();
-                    Application.DoEvents();
-                    CaptureFormScreenshot(codecsForm, "13_CodecsForm.png");
-                    AssertNoSiblingButtonsOrCheckBoxesOverlap(codecsForm, layoutViolations);
-                    codecsForm.Hide();
-                }
-                finally
-                {
-                    Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(codecsVisualRegRoot, throwOnMissingSubKey: false);
-                }
-
+                CaptureFormScreenshot(dialog, "01_WebView2MissingDialog.png");
+                AssertNoSiblingButtonsOrCheckBoxesOverlap(dialog, layoutViolations);
                 Assert.Empty(layoutViolations);
+
+                downloadBtn.PerformClick();
+                Application.DoEvents();
+
+                Assert.NotNull(launchedPsi);
+                Assert.True(launchedPsi!.UseShellExecute);
+                Assert.Equal(WebView2MissingDialog.OfficialWebView2DownloadUrl, launchedPsi.FileName);
+
+                dialog.Close();
             });
         }
 
         [Fact]
-        public async Task SimulatedUserFlow_WindowsOptimizerForm_ClickRecommended_ToggleControls_AndVerifyShiftKeyExit()
+        public async Task WebView2MissingDialog_RetryAndCacheRecoveryButtons_DelegateToCacheServiceSafely()
         {
-            var originalProfile = WindowsOptimizer.OptimizationProfile.LoadFromSettings();
+            string? originalExplorerOverride = CacheInventory.ExplorerCacheDirectoryOverride;
+            string originalBackupPath = Settings.Default.BackupCacheFolderPath;
+            string explorerDir = Path.Combine(_tempDir, "fake_explorer_wv2");
+            string backupDir = Path.Combine(_tempDir, "backup_wv2");
+            Directory.CreateDirectory(explorerDir);
+            Directory.CreateDirectory(backupDir);
+
+            byte[] sampleDb = [0x43, 0x4D, 0x4D, 0x4D, 0x20, 0x00, 0x00, 0x00, 1, 2, 3, 4];
+            string explorerDbPath = Path.Combine(explorerDir, "thumbcache_256.db");
+            File.WriteAllBytes(explorerDbPath, sampleDb);
+
             try
             {
+                CacheInventory.ExplorerCacheDirectoryOverride = explorerDir;
+                Settings.Default.BackupCacheFolderPath = backupDir;
+
+                bool webViewAvailable = false;
+                bool retryFailureFlag = false;
+                bool retrySuccessFlag = false;
+                DialogResult retrySuccessResult = DialogResult.None;
+
                 await RunOnStaThreadAsync(() =>
                 {
-                    using var form = new WindowsOptimizerForm();
-                    form.StartPosition = FormStartPosition.Manual;
-                    form.Location = new Point(120, 120);
-                    form.Show();
+                    using var dialog = new WebView2MissingDialog(
+                        new CacheService(),
+                        retryWebViewProbe: () => webViewAvailable,
+                        processLauncher: _ => { });
+
+                    dialog.StartPosition = FormStartPosition.Manual;
+                    dialog.Location = new Point(120, 120);
+                    dialog.Show();
                     Application.DoEvents();
 
-                    var recommendedBtn = (Button)form.Controls.Find("RecommendedButton", true).Single();
-                    var closeBtn = (Button)form.Controls.Find("CloseButton", true).Single();
-                    var preventCleanupCb = (CheckBox)form.Controls.Find("PreventCacheCleanupCheckBox", true).Single();
-                    var clearFlagsCb = (CheckBox)form.Controls.Find("ClearDiskCleanupFlagsCheckBox", true).Single();
-                    var disableSilentTaskCb = (CheckBox)form.Controls.Find("DisableSilentCleanupTaskCheckBox", true).Single();
-                    var netThumbsCb = (CheckBox)form.Controls.Find("DisableNetworkThumbsDbCheckBox", true).Single();
-                    var forcePreviewsCb = (CheckBox)form.Controls.Find("ForceThumbnailPreviewsCheckBox", true).Single();
-                    var folderDiscoveryCb = (CheckBox)form.Controls.Find("DisableFolderDiscoveryCheckBox", true).Single();
-                    var bagMruCb = (CheckBox)form.Controls.Find("ExpandBagMruCheckBox", true).Single();
-                    var iconCacheCb = (CheckBox)form.Controls.Find("ExpandIconCacheCheckBox", true).Single();
-                    var iconSizeCombo = (ComboBox)form.Controls.Find("IconCacheSizeComboBox", true).Single();
-                    var tabControl = (TabControl)form.Controls.Find("OptimizerTabControl", true).Single();
+                    var retryBtn = (Button)dialog.Controls.Find("RetryButton", true).Single();
+                    var backupBtn = (Button)dialog.Controls.Find("BackupCacheButton", true).Single();
+                    var restoreBtn = (Button)dialog.Controls.Find("RestoreCacheButton", true).Single();
+                    var statusLbl = dialog.Controls.Find("StatusLabel", true).Single();
 
-                    // Simulate user clicking "Recommended"
-                    recommendedBtn.PerformClick();
+                    // 1. Retry when still unavailable keeps dialog open with status message
+                    retryBtn.PerformClick();
                     Application.DoEvents();
+                    Assert.False(dialog.IsDisposed);
+                    Assert.True(dialog.Visible);
+                    Assert.Contains("unavailable", statusLbl.Text, StringComparison.OrdinalIgnoreCase);
+                    retryFailureFlag = dialog.RetrySucceeded;
 
-                    Assert.True(preventCleanupCb.Checked);
-                    Assert.True(clearFlagsCb.Checked);
-                    Assert.False(disableSilentTaskCb.Checked);
-                    Assert.True(netThumbsCb.Checked);
-                    Assert.True(forcePreviewsCb.Checked);
-                    Assert.True(folderDiscoveryCb.Checked);
-                    Assert.True(bagMruCb.Checked);
-                    Assert.True(iconCacheCb.Checked);
-                    Assert.True(iconSizeCombo.Enabled);
-                    Assert.Equal(1, iconSizeCombo.SelectedIndex); // 8192 KB (8 MB)
+                    // 2. Backup cache button delegates to CacheService
+                    backupBtn.PerformClick();
+                    var sw = Stopwatch.StartNew();
+                    while (!retryBtn.Enabled && sw.ElapsedMilliseconds < 10000)
+                    {
+                        Thread.Sleep(25);
+                        Application.DoEvents();
+                    }
+                    Assert.True(retryBtn.Enabled, $"Backup timed out, status='{statusLbl.Text}'");
+                    Assert.True(File.Exists(Path.Combine(backupDir, "thumbcache_256.db")), $"Backup failed, status='{statusLbl.Text}'");
 
-                    CaptureFormScreenshot(form, "11_WindowsOptimizer_AfterRecommendedClick.png");
+                    // 3. Remove explorer DB and click Restore cache button
+                    File.Delete(explorerDbPath);
+                    restoreBtn.PerformClick();
+                    sw.Restart();
+                    while (!retryBtn.Enabled && sw.ElapsedMilliseconds < 10000)
+                    {
+                        Thread.Sleep(25);
+                        Application.DoEvents();
+                    }
+                    Assert.True(retryBtn.Enabled, $"Restore timed out, status='{statusLbl.Text}'");
+                    Assert.True(File.Exists(explorerDbPath), $"Expected restored explorer DB at '{explorerDbPath}', status='{statusLbl.Text}', retryEnabled={retryBtn.Enabled}");
 
-                    // Switch to Tab 2 (Explorer Performance) and simulate user toggling Icon Cache checkbox & dropdown
-                    tabControl.SelectedIndex = 1;
+                    // 4. Retry when WebView2 runtime becomes available sets RetrySucceeded / DialogResult.Retry and closes
+                    webViewAvailable = true;
+                    retryBtn.PerformClick();
                     Application.DoEvents();
-
-                    iconCacheCb.Checked = false;
-                    Application.DoEvents();
-                    Assert.False(iconSizeCombo.Enabled);
-
-                    iconCacheCb.Checked = true;
-                    iconSizeCombo.SelectedIndex = 2; // 16384 KB (16 MB)
-                    Application.DoEvents();
-                    Assert.True(iconSizeCombo.Enabled);
-                    Assert.Equal("16384 KB (16 MB)", iconSizeCombo.SelectedItem?.ToString());
-
-                    CaptureFormScreenshot(form, "12_WindowsOptimizer_Tab2_AfterUserCustomization.png");
-
-                    // Simulate user pressing and releasing Shift key to verify Close <-> Exit button behavior
-                    MethodInfo? keyDownMethod = typeof(WindowsOptimizerForm).GetMethod("WindowsOptimizerForm_KeyDown", BindingFlags.Instance | BindingFlags.NonPublic);
-                    MethodInfo? keyUpMethod = typeof(WindowsOptimizerForm).GetMethod("WindowsOptimizerForm_KeyUp", BindingFlags.Instance | BindingFlags.NonPublic);
-                    Assert.NotNull(keyDownMethod);
-                    Assert.NotNull(keyUpMethod);
-
-                    keyDownMethod!.Invoke(form, [form, new KeyEventArgs(Keys.ShiftKey)]);
-                    Assert.Equal("Exit", closeBtn.Text);
-
-                    keyUpMethod!.Invoke(form, [form, new KeyEventArgs(Keys.ShiftKey)]);
-                    Assert.Equal("Close", closeBtn.Text);
-
-                    form.Close();
+                    retrySuccessFlag = dialog.RetrySucceeded;
+                    retrySuccessResult = dialog.DialogResult;
                 });
+
+                Assert.False(retryFailureFlag);
+                Assert.True(retrySuccessFlag);
+                Assert.Equal(DialogResult.Retry, retrySuccessResult);
             }
             finally
             {
-                originalProfile.SaveToSettings();
+                CacheInventory.ExplorerCacheDirectoryOverride = originalExplorerOverride;
+                Settings.Default.BackupCacheFolderPath = originalBackupPath;
+                Settings.Default.Save();
             }
         }
 

@@ -328,20 +328,6 @@ namespace WinThumbsPreloader
             return result;
         }
 
-        public static int GetCurrentlyEnabledMask(WindowsOptimizer.RegistryHiveScope? scope = null)
-        {
-            var statuses = DetectAllStatuses(scope);
-            int mask = 0;
-            foreach (var status in statuses)
-            {
-                if (status.IsEnabled || status.IsPartiallyEnabled)
-                {
-                    mask |= 1 << status.Family.BitIndex;
-                }
-            }
-            return mask;
-        }
-
         public static bool HasMachineLevelCodecsOrBackup(
             WindowsOptimizer.RegistryHiveScope? scope = null,
             string? backupPathOverride = null)

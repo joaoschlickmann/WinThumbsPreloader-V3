@@ -301,7 +301,7 @@ namespace WinThumbsPreloader.Tests
 
             CacheSnapshot snap = svc.GetSnapshot();
             Assert.Equal(14, snap.Buckets.Count);
-            Assert.Contains(snap.Buckets, b => b.Size == "256" && b.SoftLimitBytes == CacheForm.SingleDbSoftLimitBytes);
+            Assert.Contains(snap.Buckets, b => b.Size == "256" && b.SoftLimitBytes == CacheInventory.SingleDbSoftLimitBytes);
             Assert.Contains(snap.Buckets, b => b.Size == "sr");
         }
 
@@ -311,7 +311,7 @@ namespace WinThumbsPreloader.Tests
             var svc = new PreloadService();
             string presetsPath = Path.Combine(_tempDir, "presets.json");
 
-            var saveRes = svc.SavePreset(new BulkPreloaderForm.BulkPreset
+            var saveRes = svc.SavePreset(new BulkPreset
             {
                 Name = "Studio RAWs",
                 Paths = [_tempDir],
@@ -527,16 +527,16 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public void CacheFormAndLogger_StatusProbes_RejectJunctionWithoutProbeWrite()
+        public void CacheBackupPathPolicyAndLogger_StatusProbes_RejectJunctionWithoutProbeWrite()
         {
             string probeTarget = Path.Combine(_tempDir, "EmptyTarget");
             Directory.CreateDirectory(probeTarget);
             string junctionPath = Path.Combine(_tempDir, "JunctionProbe");
             CreateNtfsJunction(junctionPath, probeTarget);
 
-            var cacheStatus = CacheForm.GetBackupFolderStatusInfo(junctionPath);
+            var cacheStatus = CacheBackupPathPolicy.GetBackupFolderStatusInfo(junctionPath);
             Assert.False(cacheStatus.CanUseForBackup);
-            Assert.Equal(CacheForm.BackupFolderStatus.InvalidPath, cacheStatus.Status);
+            Assert.Equal(BackupFolderStatus.InvalidPath, cacheStatus.Status);
 
             var logStatus = Logger.GetLogFolderStatusInfo(junctionPath);
             Assert.False(logStatus.CanUseForLogging);
@@ -672,7 +672,7 @@ namespace WinThumbsPreloader.Tests
             {
                 Settings.Default.BackupCacheFolderPath = originalBackupPath;
                 Settings.Default.Save();
-                CacheForm.NotifyBackupPathChanged();
+                CacheBackupPathPolicy.NotifyBackupPathChanged();
             }
         }
 
@@ -706,7 +706,7 @@ namespace WinThumbsPreloader.Tests
             string blockedPath = Path.Combine(junctionDir, "presets.json");
             var svc = new PreloadService();
 
-            PreloadPresetsResult saveRes = svc.SavePreset(new BulkPreloaderForm.BulkPreset
+            PreloadPresetsResult saveRes = svc.SavePreset(new BulkPreset
             {
                 Name = "ShouldFail",
                 Paths = [_tempDir]

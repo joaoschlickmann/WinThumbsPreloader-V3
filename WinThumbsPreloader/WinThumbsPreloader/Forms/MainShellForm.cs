@@ -57,7 +57,8 @@ namespace WinThumbsPreloader.Forms
         private int _resourcesCleanedUp;
 
         internal static bool IsWebViewShellFallbackSticky => _webViewShellFallbackSticky;
-        internal static void ResetWebViewShellFallbackForTests() => _webViewShellFallbackSticky = false;
+        internal static void ResetWebViewShellFallback() => _webViewShellFallbackSticky = false;
+        internal static void ResetWebViewShellFallbackForTests() => ResetWebViewShellFallback();
         internal bool IsCleanedUp => Volatile.Read(ref _resourcesCleanedUp) != 0;
         internal CancellationToken LifetimeToken => _lifetimeToken;
 
@@ -309,7 +310,7 @@ namespace WinThumbsPreloader.Forms
             }
             catch (WebView2RuntimeNotFoundException ex)
             {
-                WriteLine("WebView2 Runtime not found; falling back to legacy AboutForm: " + ex.Message, LoggingFrequency.GUILogging);
+                WriteLine("WebView2 Runtime not found; opening WebView2MissingDialog fallback: " + ex.Message, LoggingFrequency.GUILogging);
                 TriggerFallback();
             }
             catch (Exception ex)
@@ -778,7 +779,7 @@ namespace WinThumbsPreloader.Forms
                 }
                 else
                 {
-                    Program.FallbackToLegacyAboutForm(this);
+                    Program.FallbackToWebViewMissingDialog(this);
                 }
             }
 

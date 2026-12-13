@@ -34,7 +34,6 @@ namespace WinThumbsPreloader
         public int totalItemsCount = 0;
         public volatile bool scanCompleted = false;
 
-        private readonly List<ScannedItem> scannedList = new List<ScannedItem>();
         private readonly bool includeNestedDirectories;
         private readonly bool multiThreaded;
         private readonly string path;
@@ -171,17 +170,6 @@ namespace WinThumbsPreloader
             return false;
         }
 
-        public string[] GetItems()
-        {
-            ScannedItem[] items = GetScannedItems();
-            string[] result = new string[items.Length];
-            for (int i = 0; i < items.Length; i++)
-            {
-                result[i] = items[i].FullPath;
-            }
-            return result;
-        }
-
         public ScannedItem[] GetScannedItems()
         {
             var channel = Channel.CreateUnbounded<ScannedItem>(new UnboundedChannelOptions
@@ -192,7 +180,7 @@ namespace WinThumbsPreloader
 
             ScanToChannel(channel.Writer);
 
-            scannedList.Clear();
+            var scannedList = new List<ScannedItem>();
             while (channel.Reader.TryRead(out ScannedItem item))
             {
                 scannedList.Add(item);
@@ -203,10 +191,7 @@ namespace WinThumbsPreloader
                 scannedList.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
             }
 
-            ScannedItem[] result = scannedList.ToArray();
-            scannedList.Clear();
-            scannedList.Capacity = 0;
-            return result;
+            return scannedList.ToArray();
         }
 
         private bool ShouldIncludeFileName(ReadOnlySpan<char> fileName)

@@ -73,7 +73,7 @@ namespace WinThumbsPreloader.Services
     [SupportedOSPlatform("windows")]
     public sealed class ScheduleService
     {
-        public const string TaskName = ScheduleForm.TaskName;
+        public const string TaskName = "WinThumbsPreloaderTask";
         private const string DefaultTaskDescription = "Runs WinThumbsPreloader based on user's schedule";
         private const int SW_MAXIMIZE = 3;
         private readonly string? _statusDirectoryOverride;

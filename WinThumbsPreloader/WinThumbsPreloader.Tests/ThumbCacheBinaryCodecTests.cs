@@ -330,7 +330,7 @@ namespace WinThumbsPreloader.Tests
             Assert.NotEqual(propFileHash, propFileHashAfterTouch);
 
             // Also verify against real live Explorer thumbcache_idx.db (read-only)
-            ThumbCacheInventory liveInv = ThumbCacheBinaryCodec.InspectDirectory(CacheForm.ExplorerCacheDirectory);
+            ThumbCacheInventory liveInv = ThumbCacheBinaryCodec.InspectDirectory(CacheInventory.ExplorerCacheDirectory);
             if (liveInv.Valid)
             {
                 bool foundInLiveIdx = false;

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <root>
   <!-- 
     Microsoft ResX Schema 
@@ -117,14 +117,11 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="AboutForm_WinThumbsPreloader_IsUpToDate" xml:space="preserve">
+  <data name="Tray_WinThumbsPreloader_IsUpToDate" xml:space="preserve">
     <value>Вы используете последнюю доступную версию</value>
   </data>
-  <data name="AboutForm_WinThumbsPreloader_UpdateCheckFailed" xml:space="preserve">
+  <data name="Tray_WinThumbsPreloader_UpdateCheckFailed" xml:space="preserve">
     <value>Ошибка проверки обновлений</value>
-  </data>
-  <data name="AboutForm_WinThumbsPreloader_NewVersionAvailable" xml:space="preserve">
-    <value>Доступна новая версия</value>
   </data>
   <data name="ThumbnailsPreloader_CancelMessage" xml:space="preserve">
     <value>Пожалуйста, подождите пока операция отменяется…</value>
@@ -149,8 +146,5 @@
   </data>
   <data name="ThumbnailsPreloader_ItemsRemaining" xml:space="preserve">
     <value>Осталось элементов: {0:N0}</value>
-  </data>
-  <data name="AboutForm_WinThumbsPreloader_BetaVersionAvailable" xml:space="preserve">
-    <value>Доступна новая бета-версия</value>
   </data>
 </root>

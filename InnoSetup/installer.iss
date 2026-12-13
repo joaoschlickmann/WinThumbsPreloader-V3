@@ -454,7 +454,7 @@ begin
   begin
     SuppressibleMsgBox(
       'Microsoft Edge WebView2 Runtime was not detected on this system.' + #13#10#13#10 +
-      'WinThumbsPreloader will install normally and automatically fall back to the classic desktop UI until the Microsoft Edge WebView2 Runtime is installed.',
+      'WinThumbsPreloader will install normally. Opening the desktop window will display a WebView2 Runtime recovery dialog (download link, retry check, and basic cache backup/restore) until Microsoft Edge WebView2 Runtime is installed.',
       mbInformation,
       MB_OK,
       IDOK

@@ -5,7 +5,9 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using WinThumbsPreloader.Forms;
 using WinThumbsPreloader.Properties;
+using WinThumbsPreloader.Services;
 using Xunit;
 
 namespace WinThumbsPreloader.Tests
@@ -178,7 +180,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
-        public async Task RestoreAndActivateExistingInstance_WhenMinimizedToTray_RestoresMainAboutFormAndHidesTrayIcon()
+        public async Task ShowMainShell_WhenWebView2FallbackTriggered_OpensWebView2MissingDialog_AndCleansUpOnDispose()
         {
             bool previousAlert = Settings.Default.ThumbsResetAlert;
             Settings.Default.ThumbsResetAlert = false;
@@ -188,55 +190,41 @@ namespace WinThumbsPreloader.Tests
                 await RunOnStaThreadAsync(() =>
                 {
                     Program.AppOptions = new Options([]);
-                    using var aboutForm = new AboutForm();
+                    string? navigatedView = null;
+                    using var trayHost = new TrayHostController(
+                        new CacheService(),
+                        new UpdateService(),
+                        view => navigatedView = view);
+                    Program.TrayHost = trayHost;
+
                     try
                     {
-                        aboutForm.StartPosition = FormStartPosition.Manual;
-                        aboutForm.Show();
+                        trayHost.SetVisible(true);
+                        Assert.True(trayHost.IsTrayIconVisible);
+
+                        using var shell = new MainShellForm(trayHost, "settings", explicitUserDataFolderOverride: Path.Combine(Path.GetTempPath(), "WTP_Fallback_" + Guid.NewGuid().ToString("N")));
+                        Program.MainShell = shell;
+                        shell.Show();
                         Application.DoEvents();
 
-                        Program.MinimizeAboutFormToTray(aboutForm);
+                        // Trigger fallback -> Program.FallbackToWebViewMissingDialog opens WebView2MissingDialog
+                        shell.TriggerFallbackForTests();
                         Application.DoEvents();
 
-                        Assert.False(aboutForm.Visible);
-                        Assert.NotNull(Program.TrayCacheForm);
-
-                        FieldInfo? notifyField = typeof(CacheForm).GetField("notifyIcon1", BindingFlags.Instance | BindingFlags.NonPublic);
-                        var notifyIcon = notifyField?.GetValue(Program.TrayCacheForm) as NotifyIcon;
-                        Assert.NotNull(notifyIcon);
-                        Assert.True(notifyIcon!.Visible);
-
-                        // Act: Simulate Start Menu launch signaling existing instance
-                        Program.RestoreAndActivateExistingInstance(SingleInstanceActivationKind.ShowMainWindow);
-                        Application.DoEvents();
-
-                        // Assert: MainAboutForm is visible and restored, and tray icon is hidden
-                        Assert.True(aboutForm.Visible);
-                        Assert.Equal(FormWindowState.Normal, aboutForm.WindowState);
-                        Assert.True(aboutForm.ShowInTaskbar);
-                        Assert.False(notifyIcon.Visible);
-
-                        // Also verify single tray icon enforcement if a secondary CacheForm is opened
-                        Program.AppOptions = new Options(["-startminimized"]);
-                        using var primaryTrayForm = new CacheForm();
-                        Program.TrayCacheForm = primaryTrayForm;
-                        var primaryNotify = notifyField?.GetValue(primaryTrayForm) as NotifyIcon;
-                        Assert.NotNull(primaryNotify);
-                        Assert.True(primaryNotify!.Visible);
-                        Assert.False(Program.AppOptions.startMinimized);
-
-                        using var secondaryCacheForm = new CacheForm();
-                        var secondaryNotify = notifyField?.GetValue(secondaryCacheForm) as NotifyIcon;
-                        Assert.NotNull(secondaryNotify);
-                        Assert.False(secondaryNotify!.Visible);
-                        primaryTrayForm.SetTrayIconVisible(false);
+                        Assert.Null(Program.MainShell);
+                        Assert.NotNull(Program.ActiveMissingDialog);
+                        Assert.True(Program.ActiveMissingDialog!.Visible);
+                        Assert.True(Program.ActiveMissingDialog.ShowInTaskbar);
                     }
                     finally
                     {
-                        Program.TrayCacheForm?.SetTrayIconVisible(false);
-                        Program.TrayCacheForm?.Dispose();
-                        Program.TrayCacheForm = null;
-                        Program.MainAboutForm = null;
+                        MainShellForm.ResetWebViewShellFallbackForTests();
+                        Program.ActiveMissingDialog?.Close();
+                        Program.ActiveMissingDialog?.Dispose();
+                        Program.ActiveMissingDialog = null;
+                        Program.MainShell?.Dispose();
+                        Program.MainShell = null;
+                        Program.TrayHost = null;
                     }
                 });
             }
@@ -289,6 +277,8 @@ namespace WinThumbsPreloader.Tests
             Assert.DoesNotContain(@"Source: ""{#MyAppReleaseDirectory}\Microsoft.Web.WebView2.Wpf.dll""", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("WebView2Loader.dll", issContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(@"runtimes\win-x64\native\WebView2Loader.dll", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("classic desktop UI", issContent, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("WebView2", issContent, StringComparison.OrdinalIgnoreCase);
 
             var unknownFlagOptions = new Options(["-future-unknown-flag"]);
             Assert.True(unknownFlagOptions.unknownFlagProvided);

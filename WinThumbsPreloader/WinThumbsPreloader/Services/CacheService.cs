@@ -113,33 +113,33 @@ namespace WinThumbsPreloader.Services
 
         public void ReconcileCacheGrowthIfNeeded()
         {
-            long explorerBytes = CacheForm.ExplorerCacheSize();
-            long? backupBytesNullable = CacheForm.BackupCacheSizeNullable();
+            long explorerBytes = CacheInventory.ExplorerCacheSize();
+            long? backupBytesNullable = CacheInventory.BackupCacheSizeNullable();
 
             if (backupBytesNullable.HasValue &&
                 explorerBytes >= backupBytesNullable.Value &&
                 !CacheBackupLock.IsHeldByThisProcess &&
                 !OrphanThumbnailService.IsMaintenanceActiveAnywhere() &&
-                !AboutForm.IsCacheResetCheckInProgress)
+                !CacheResetDetector.IsCacheResetCheckInProgress)
             {
                 lock (SettingsSync)
                 {
-                    CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                    CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = false;
                     OrphanMaintenanceLock.ClearCompactionSuppression();
                     if (Settings.Default.ResetRecognized)
                     {
                         Settings.Default.ResetRecognized = false;
                         Settings.Default.Save();
                     }
-                    AboutForm.ResetCacheResetFlags();
+                    CacheResetDetector.ResetCacheResetFlags();
                 }
             }
         }
 
         public CacheSnapshot GetSnapshot()
         {
-            Dictionary<string, long> bucketSizes = CacheForm.GetExplorerBucketSizesSinglePass(out long explorerBytes);
-            long? backupBytesNullable = CacheForm.BackupCacheSizeNullable();
+            Dictionary<string, long> bucketSizes = CacheInventory.GetExplorerBucketSizesSinglePass(out long explorerBytes);
+            long? backupBytesNullable = CacheInventory.BackupCacheSizeNullable();
 
             bool resetRecognized;
             bool startWithWindows;
@@ -173,26 +173,26 @@ namespace WinThumbsPreloader.Services
                 cacheUpdateIntervalMs = Settings.Default.CacheUpdateInterval > 0 ? Settings.Default.CacheUpdateInterval : 250;
                 autoBackupIntervalMs = Settings.Default.AutoBackupInterval > 0 ? Settings.Default.AutoBackupInterval : 5000;
                 autoRestoreIntervalMs = Settings.Default.AutoRestoreInterval > 0 ? Settings.Default.AutoRestoreInterval : 5000;
-                backupPath = CacheForm.TryGetBackupPath(out string configuredPath)
+                backupPath = CacheBackupPathPolicy.TryGetBackupPath(out string configuredPath)
                     ? configuredPath
                     : string.Empty;
             }
 
-            var statusInfo = CacheForm.GetBackupFolderStatusInfo(backupPath);
+            var statusInfo = CacheBackupPathPolicy.GetBackupFolderStatusInfo(backupPath);
             DateTimeOffset? lastBackup = string.IsNullOrWhiteSpace(backupPath)
                 ? null
-                : CacheForm.GetLastBackupDateTimeForFolder(backupPath);
+                : CacheBackupPathPolicy.GetLastBackupDateTimeForFolder(backupPath);
 
-            var buckets = new List<CacheBucketInfo>(CacheForm.ThumbCacheStreamNames.Length);
-            foreach (string streamName in CacheForm.ThumbCacheStreamNames)
+            var buckets = new List<CacheBucketInfo>(ThumbCacheBinaryCodec.ThumbCacheStreamNames.Length);
+            foreach (string streamName in ThumbCacheBinaryCodec.ThumbCacheStreamNames)
             {
                 long dbSize = bucketSizes.GetValueOrDefault(streamName);
                 buckets.Add(new CacheBucketInfo
                 {
                     Size = streamName,
                     SizeBytes = dbSize,
-                    SoftLimitBytes = CacheForm.SingleDbSoftLimitBytes,
-                    Saturated = dbSize >= CacheForm.SingleDbSoftLimitBytes
+                    SoftLimitBytes = CacheInventory.SingleDbSoftLimitBytes,
+                    Saturated = dbSize >= CacheInventory.SingleDbSoftLimitBytes
                 });
             }
 
@@ -213,7 +213,7 @@ namespace WinThumbsPreloader.Services
                     IsRunningAsAdmin = statusInfo.IsRunningAsAdmin,
                     CanUseForBackup = statusInfo.CanUseForBackup
                 },
-                RecommendedDefaultBackupPath = CacheForm.GetRecommendedDefaultBackupPath(),
+                RecommendedDefaultBackupPath = CacheBackupPathPolicy.GetRecommendedDefaultBackupPath(),
                 LastBackupDateTimeIso = lastBackup?.ToString("O"),
                 ResetRecognized = resetRecognized,
                 BackupLargerThanExplorer = backupBytesNullable.HasValue && backupBytesNullable.Value > explorerBytes,
@@ -238,12 +238,12 @@ namespace WinThumbsPreloader.Services
             IProgress<int>? progress = null,
             CancellationToken cancellationToken = default)
         {
-            CacheForm.CacheOperationResult result = await CacheForm.BackupThumbsCacheDetailedAsync(progress, cancellationToken)
+            CacheOperationResult result = await CacheBackupEngine.BackupThumbsCacheDetailedAsync(progress, cancellationToken)
                 .ConfigureAwait(false);
 
             return new CacheOperationSummary
             {
-                Ok = result.Status != CacheForm.Success.Failure,
+                Ok = result.Status != CacheOperationStatus.Failure,
                 Status = result.Status.ToString(),
                 Message = result.Message ?? "Thumbnail cache backup finished.",
                 FailureReason = result.FailureReason.ToString(),
@@ -255,13 +255,13 @@ namespace WinThumbsPreloader.Services
             bool force,
             IProgress<int>? progress = null)
         {
-            if (!CacheForm.TryGetBackupPath(out string backupPath))
+            if (!CacheBackupPathPolicy.TryGetBackupPath(out string backupPath))
             {
                 return new CacheOperationSummary
                 {
                     Ok = false,
-                    Status = CacheForm.Success.Failure.ToString(),
-                    FailureReason = CacheForm.CacheOperationFailureReason.BackupPathNotConfigured.ToString(),
+                    Status = CacheOperationStatus.Failure.ToString(),
+                    FailureReason = CacheOperationFailureReason.BackupPathNotConfigured.ToString(),
                     Message = "No backup folder selected.",
                     Snapshot = GetSnapshot()
                 };
@@ -272,25 +272,25 @@ namespace WinThumbsPreloader.Services
                 return new CacheOperationSummary
                 {
                     Ok = false,
-                    Status = CacheForm.Success.Failure.ToString(),
-                    FailureReason = CacheForm.CacheOperationFailureReason.InvalidBackupPath.ToString(),
+                    Status = CacheOperationStatus.Failure.ToString(),
+                    FailureReason = CacheOperationFailureReason.InvalidBackupPath.ToString(),
                     Message = "Backup folder not found.",
                     Snapshot = GetSnapshot()
                 };
             }
 
-            CacheForm.CacheOperationResult opResult = await CacheForm.RestoreThumbsCacheDetailedAsync(progress, force).ConfigureAwait(false);
+            CacheOperationResult opResult = await CacheBackupEngine.RestoreThumbsCacheDetailedAsync(progress, force).ConfigureAwait(false);
             string message = opResult.Status switch
             {
-                CacheForm.Success.Success => force ? "Thumbnail cache force-restored." : "Thumbnail cache restored.",
-                CacheForm.Success.PartialSuccess => force ? "Thumbnail cache partially force-restored." : "Thumbnail cache partially restored.",
-                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
+                CacheOperationStatus.Success => force ? "Thumbnail cache force-restored." : "Thumbnail cache restored.",
+                CacheOperationStatus.PartialSuccess => force ? "Thumbnail cache partially force-restored." : "Thumbnail cache partially restored.",
+                _ when opResult.FailureReason == CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
                 _ => force ? "Force restore failed. Retry as admin." : "Restore failed. Try force restore or admin."
             };
 
             return new CacheOperationSummary
             {
-                Ok = opResult.Status != CacheForm.Success.Failure,
+                Ok = opResult.Status != CacheOperationStatus.Failure,
                 Status = opResult.Status.ToString(),
                 FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
@@ -300,18 +300,18 @@ namespace WinThumbsPreloader.Services
 
         public async Task<CacheOperationSummary> ClearBackupAsync()
         {
-            CacheForm.CacheOperationResult opResult = await CacheForm.ClearBackupCacheDetailedAsync().ConfigureAwait(false);
+            CacheOperationResult opResult = await CacheBackupEngine.ClearBackupCacheDetailedAsync().ConfigureAwait(false);
             string message = opResult.Status switch
             {
-                CacheForm.Success.Success => "Backup cleared.",
-                CacheForm.Success.PartialSuccess => "Backup partially cleared.",
-                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
+                CacheOperationStatus.Success => "Backup cleared.",
+                CacheOperationStatus.PartialSuccess => "Backup partially cleared.",
+                _ when opResult.FailureReason == CacheOperationFailureReason.AlreadyInProgress => opResult.Message,
                 _ => "Failed to clear backup."
             };
 
             return new CacheOperationSummary
             {
-                Ok = opResult.Status != CacheForm.Success.Failure,
+                Ok = opResult.Status != CacheOperationStatus.Failure,
                 Status = opResult.Status.ToString(),
                 FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
@@ -321,25 +321,25 @@ namespace WinThumbsPreloader.Services
 
         public async Task<CacheOperationSummary> ClearExplorerCacheAsync()
         {
-            CacheForm.CacheOperationResult opResult = string.Equals(
+            CacheOperationResult opResult = string.Equals(
                     Settings.Default.ExplorerCacheDeletionMethod,
                     "Disk Cleanup",
                     StringComparison.OrdinalIgnoreCase)
-                ? await CacheForm.RunThumbnailDiskCleanupDetailedAsync().ConfigureAwait(false)
-                : await CacheForm.ClearExplorerCacheDetailedAsync().ConfigureAwait(false);
+                ? await CacheBackupEngine.RunThumbnailDiskCleanupDetailedAsync().ConfigureAwait(false)
+                : await CacheBackupEngine.ClearExplorerCacheDetailedAsync().ConfigureAwait(false);
 
             string message = opResult.Status switch
             {
-                CacheForm.Success.Success => "Explorer cache cleared.",
-                CacheForm.Success.PartialSuccess => "Explorer cache partially cleared.",
-                _ when opResult.FailureReason == CacheForm.CacheOperationFailureReason.AlreadyInProgress =>
+                CacheOperationStatus.Success => "Explorer cache cleared.",
+                CacheOperationStatus.PartialSuccess => "Explorer cache partially cleared.",
+                _ when opResult.FailureReason == CacheOperationFailureReason.AlreadyInProgress =>
                     "Cannot clear Explorer cache while a backup or orphan cleanup job is running.",
                 _ => "Failed to clear explorer cache."
             };
 
             return new CacheOperationSummary
             {
-                Ok = opResult.Status != CacheForm.Success.Failure,
+                Ok = opResult.Status != CacheOperationStatus.Failure,
                 Status = opResult.Status.ToString(),
                 FailureReason = opResult.FailureReason.ToString(),
                 Message = message,
@@ -377,13 +377,13 @@ namespace WinThumbsPreloader.Services
                     Settings.Default.Save();
                 }
 
-                CacheForm.NotifyBackupPathChanged();
+                CacheBackupPathPolicy.NotifyBackupPathChanged();
                 SettingsChanged?.Invoke(this, EventArgs.Empty);
 
                 return new SetBackupFolderResult
                 {
                     Ok = true,
-                    Status = CacheForm.BackupFolderStatus.NotSelected.ToString(),
+                    Status = BackupFolderStatus.NotSelected.ToString(),
                     Message = disabledAuto ? "Backup path cleared. Auto backup/restore disabled." : "Backup path cleared.",
                     Path = string.Empty,
                     DisabledAutoToggles = disabledAuto,
@@ -391,12 +391,12 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            if (!CacheForm.TrySetBackupFolderPath(
+            if (!CacheBackupPathPolicy.TrySetBackupFolderPath(
                     trimmed,
                     confirmAdminWarning,
                     out string message,
                     out bool requiresAdminConfirmation,
-                    out CacheForm.BackupFolderStatusInfo statusInfo))
+                    out BackupFolderStatusInfo statusInfo))
             {
                 return new SetBackupFolderResult
                 {
@@ -488,7 +488,7 @@ namespace WinThumbsPreloader.Services
             string message = "Advanced cache settings saved.";
             if (shouldConfigureDiskCleanup)
             {
-                if (!CacheForm.TryConfigureDiskCleanupSageset(out string diskCleanupErr))
+                if (!StartupAndProtectionService.TryConfigureDiskCleanupSageset(out string diskCleanupErr))
                 {
                     message = "Settings saved, but Disk Cleanup Sageset failed: " + diskCleanupErr;
                 }
@@ -539,7 +539,7 @@ namespace WinThumbsPreloader.Services
 
             if (normalizedScope is "all" or "backup")
             {
-                string defaultPath = CacheForm.GetRecommendedDefaultBackupPath();
+                string defaultPath = CacheBackupPathPolicy.GetRecommendedDefaultBackupPath();
                 SetBackupFolderResult pathResult = SetBackupFolder(defaultPath, confirmAdminWarning: true);
                 if (!pathResult.Ok)
                 {
@@ -564,7 +564,7 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary SetStartWithWindows(bool enabled)
         {
-            bool ok = CacheForm.SetStartup(enabled);
+            bool ok = StartupAndProtectionService.SetStartup(enabled);
             if (ok)
             {
                 lock (SettingsSync)
@@ -588,7 +588,7 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary SetAutoFlags(bool? autoBackup, bool? autoRestore, bool? alertOnReset)
         {
-            bool hasBackupPath = CacheForm.TryGetBackupPath(out _);
+            bool hasBackupPath = CacheBackupPathPolicy.TryGetBackupPath(out _);
 
             if ((autoBackup == true || autoRestore == true) && !hasBackupPath)
             {
@@ -596,7 +596,7 @@ namespace WinThumbsPreloader.Services
                 {
                     Ok = false,
                     Status = "BackupPathRequired",
-                    FailureReason = CacheForm.CacheOperationFailureReason.BackupPathNotConfigured.ToString(),
+                    FailureReason = CacheOperationFailureReason.BackupPathNotConfigured.ToString(),
                     Message = "Select a backup folder before enabling Auto Backup or Auto Restore.",
                     Snapshot = GetSnapshot()
                 };
@@ -629,7 +629,7 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary OpenCacheFolder()
         {
-            bool ok = CacheForm.TryOpenCacheFolder(out string message);
+            bool ok = CacheBackupEngine.TryOpenCacheFolder(out string message);
             return new CacheOperationSummary
             {
                 Ok = ok,
@@ -640,7 +640,7 @@ namespace WinThumbsPreloader.Services
 
         public CacheOperationSummary OpenBackupFolder()
         {
-            bool ok = CacheForm.TryOpenBackupFolder(out string message);
+            bool ok = CacheBackupEngine.TryOpenBackupFolder(out string message);
             return new CacheOperationSummary
             {
                 Ok = ok,
@@ -658,13 +658,13 @@ namespace WinThumbsPreloader.Services
                 ShowNewFolderButton = true
             };
 
-            if (CacheForm.TryGetBackupPath(out string currentBackup) && Directory.Exists(currentBackup))
+            if (CacheBackupPathPolicy.TryGetBackupPath(out string currentBackup) && Directory.Exists(currentBackup))
             {
                 dialog.SelectedPath = currentBackup;
             }
             else
             {
-                string defaultPath = CacheForm.GetRecommendedDefaultBackupPath();
+                string defaultPath = CacheBackupPathPolicy.GetRecommendedDefaultBackupPath();
                 string? defaultParent = Path.GetDirectoryName(defaultPath);
                 if (!string.IsNullOrWhiteSpace(defaultParent) && Directory.Exists(defaultParent))
                     dialog.SelectedPath = defaultParent;
@@ -680,7 +680,7 @@ namespace WinThumbsPreloader.Services
                 };
             }
 
-            var statusInfo = CacheForm.GetBackupFolderStatusInfo(dialog.SelectedPath, bypassCache: true);
+            var statusInfo = CacheBackupPathPolicy.GetBackupFolderStatusInfo(dialog.SelectedPath, bypassCache: true);
             return new CacheFolderPickResult
             {
                 Cancelled = false,
@@ -700,7 +700,7 @@ namespace WinThumbsPreloader.Services
             bool checkResetRecognized,
             bool autoRestoreIfTriggered)
         {
-            var outcome = await AboutForm.DetectCacheResetCoreAsync(
+            var outcome = await CacheResetDetector.DetectCacheResetCoreAsync(
                 checkResetRecognized,
                 autoRestore: autoRestoreIfTriggered,
                 logOnly: false).ConfigureAwait(false);
@@ -708,8 +708,8 @@ namespace WinThumbsPreloader.Services
             if (!outcome.Detected || !outcome.TriggeredAlert)
                 return null;
 
-            long explorerBytes = CacheForm.ExplorerCacheSize();
-            long backupBytes = CacheForm.BackupCacheSize();
+            long explorerBytes = CacheInventory.ExplorerCacheSize();
+            long backupBytes = CacheInventory.BackupCacheSize();
 
             string message = outcome.Restored
                 ? (outcome.RestoreSucceeded
@@ -736,7 +736,7 @@ namespace WinThumbsPreloader.Services
         {
             lock (SettingsSync)
             {
-                CacheForm.AutoRestoreFailedUntilCacheGrows = false;
+                CacheBackupEngine.AutoRestoreFailedUntilCacheGrows = false;
                 if (syncedBackup)
                 {
                     OrphanMaintenanceLock.ClearCompactionSuppression(workDirectory);
@@ -745,7 +745,7 @@ namespace WinThumbsPreloader.Services
                         Settings.Default.ResetRecognized = false;
                         Settings.Default.Save();
                     }
-                    AboutForm.ResetCacheResetFlags();
+                    CacheResetDetector.ResetCacheResetFlags();
                 }
                 else
                 {
@@ -757,7 +757,7 @@ namespace WinThumbsPreloader.Services
                     }
                 }
             }
-            CacheForm.NotifyBackupInfoChanged();
+            CacheBackupPathPolicy.NotifyBackupInfoChanged();
         }
 
         internal static string FormatByteSizeInvariant(long bytes, string? sizeFormat = null)

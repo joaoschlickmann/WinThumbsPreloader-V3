@@ -121,14 +121,11 @@
   <data name="MainIcon" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\icon.ico;System.Drawing.Icon, System.Drawing, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
   </data>
-  <data name="AboutForm_WinThumbsPreloader_IsUpToDate" xml:space="preserve">
+  <data name="Tray_WinThumbsPreloader_IsUpToDate" xml:space="preserve">
     <value>WinThumbsPreloader is up to date</value>
   </data>
-  <data name="AboutForm_WinThumbsPreloader_UpdateCheckFailed" xml:space="preserve">
+  <data name="Tray_WinThumbsPreloader_UpdateCheckFailed" xml:space="preserve">
     <value>Update check failed</value>
-  </data>
-  <data name="AboutForm_WinThumbsPreloader_NewVersionAvailable" xml:space="preserve">
-    <value>A newer version of WinThumbsPreloader is available</value>
   </data>
   <data name="ThumbnailsPreloader_CancelMessage" xml:space="preserve">
     <value>Please wait while the operation is cancelled</value>
@@ -159,8 +156,5 @@
   </data>
   <data name="ThumbnailsPreloader_BackingUpThumbsCache" xml:space="preserve">
     <value>Backing up thumbnail cache...</value>
-  </data>
-  <data name="AboutForm_WinThumbsPreloader_BetaVersionAvailable" xml:space="preserve">
-    <value>A newer beta version of WinThumbsPreloader is available</value>
   </data>
 </root>
