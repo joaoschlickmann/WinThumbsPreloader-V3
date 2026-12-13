@@ -136,7 +136,7 @@ namespace WinThumbsPreloader
 
         public static void FallbackToWebViewMissingDialog(MainShellForm failedShell)
         {
-            string pendingView = ConsumeInitialShellView();
+            string pendingView = failedShell?.CurrentInitialView ?? ConsumeInitialShellView();
             try
             {
                 if (failedShell != null && !failedShell.IsDisposed)

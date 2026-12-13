@@ -61,6 +61,7 @@ namespace WinThumbsPreloader.Forms
         internal static void ResetWebViewShellFallbackForTests() => ResetWebViewShellFallback();
         internal bool IsCleanedUp => Volatile.Read(ref _resourcesCleanedUp) != 0;
         internal CancellationToken LifetimeToken => _lifetimeToken;
+        internal string CurrentInitialView => _initialView;
 
         public event EventHandler? WebViewFallbackRequested;
 
@@ -274,7 +275,7 @@ namespace WinThumbsPreloader.Forms
             {
                 if (!TryResolveWwwRootDir(out string wwwrootDir))
                 {
-                    WriteLine("WebView2 shell wwwroot/index.html not found; falling back to legacy UI.", LoggingFrequency.GUILogging);
+                    WriteLine("WebView2 shell wwwroot/index.html not found; falling back to WebView2MissingDialog.", LoggingFrequency.GUILogging);
                     TriggerFallback();
                     return;
                 }

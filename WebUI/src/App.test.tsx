@@ -908,4 +908,80 @@ describe('Shell, Core Views & Theme Accessibility', () => {
       /\.ds-title:focus-visible\s*\{[^}]*outline:/s
     );
   });
+
+  it('preserves host/user navigation to cache when slow bootstrap/schedule state settles later with initialView overview', async () => {
+    const initialBootstrap = await bridge.getBootstrap();
+    const initialSchedule = await bridge.schedule.getState();
+
+    let resolveBootstrap!: (val: Awaited<ReturnType<typeof bridge.getBootstrap>>) => void;
+    let resolveSchedule!: (val: Awaited<ReturnType<typeof bridge.schedule.getState>>) => void;
+
+    const bootSpy = vi
+      .spyOn(bridge, 'getBootstrap')
+      .mockImplementationOnce(() => new Promise((r) => { resolveBootstrap = r; }));
+    const schedSpy = vi
+      .spyOn(bridge.schedule, 'getState')
+      .mockImplementationOnce(() => new Promise((r) => { resolveSchedule = r; }));
+
+    try {
+      render(<App />);
+
+      // Host dispatches shell:navigate to 'cache' before bootstrap & schedule settle
+      act(() => {
+        dispatchSyntheticBridgeEvent('shell:navigate', { view: 'cache' });
+      });
+
+      expect(
+        await screen.findByRole('heading', { name: /Cache Manager/i })
+      ).toBeInTheDocument();
+
+      // Now slow getBootstrap and schedule.getState resolve with initialView='overview'
+      await act(async () => {
+        resolveBootstrap({ ...initialBootstrap, initialView: 'overview' });
+        resolveSchedule(initialSchedule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByRole('heading', { name: /Cache Manager/i })
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('heading', { name: /System Overview/i })
+      ).not.toBeInTheDocument();
+    } finally {
+      bootSpy.mockRestore();
+      schedSpy.mockRestore();
+    }
+  });
+
+  it('applies fast getBootstrap initialView without waiting for slow schedule.getState', async () => {
+    const initialBootstrap = await bridge.getBootstrap();
+    const initialSchedule = await bridge.schedule.getState();
+
+    let resolveSchedule!: (val: Awaited<ReturnType<typeof bridge.schedule.getState>>) => void;
+
+    const bootSpy = vi
+      .spyOn(bridge, 'getBootstrap')
+      .mockResolvedValueOnce({ ...initialBootstrap, initialView: 'codecs' });
+    const schedSpy = vi
+      .spyOn(bridge.schedule, 'getState')
+      .mockImplementationOnce(() => new Promise((r) => { resolveSchedule = r; }));
+
+    try {
+      render(<App />);
+
+      expect(
+        await screen.findByRole('heading', { name: /Thumbnail Codecs/i })
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        resolveSchedule(initialSchedule);
+        await Promise.resolve();
+      });
+    } finally {
+      bootSpy.mockRestore();
+      schedSpy.mockRestore();
+    }
+  });
 });

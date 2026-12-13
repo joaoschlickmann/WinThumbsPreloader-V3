@@ -221,9 +221,6 @@ namespace WinThumbsPreloader
         public static LogFolderStatusInfo GetLogFolderStatusInfo(string selectedPath) =>
             LogFolderValidator.GetLogFolderStatusInfo(selectedPath);
 
-        public static bool TryValidateLogFolderPath(string selectedPath, System.Windows.Forms.IWin32Window owner, out string normalizedPath, out string message) =>
-            LogFolderValidator.TryValidateLogFolderPath(selectedPath, owner, out normalizedPath, out message);
-
         public static bool TryValidateLogFolderPath(
             string selectedPath, bool confirmAdminWarning, out string normalizedPath, out string message, out bool requiresAdminConfirmation) =>
             LogFolderValidator.TryValidateLogFolderPath(selectedPath, confirmAdminWarning, out normalizedPath, out message, out requiresAdminConfirmation);

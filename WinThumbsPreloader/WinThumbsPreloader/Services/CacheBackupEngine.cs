@@ -1130,6 +1130,15 @@ namespace WinThumbsPreloader.Services
         {
             message = string.Empty;
             WriteLine("Opening cache folder...", LoggingFrequency.GUILogging);
+            string targetExplorerPath = CacheInventory.ExplorerCacheDirectory;
+
+            if (PathSecurity.HasReparsePointOrJunctionInPath(targetExplorerPath, rejectAnyLeafOrParentReparsePoint: true))
+            {
+                WriteLine("Refusing to open cache folder through a reparse point or junction.", LoggingFrequency.GUILogging);
+                message = "Refusing to open cache folder through a reparse point or junction.";
+                return false;
+            }
+
             var processes = Process.GetProcessesByName("explorer");
 
             bool cacheFolderWindowFound = false;
@@ -1160,8 +1169,6 @@ namespace WinThumbsPreloader.Services
                 }
             }
 
-            string targetExplorerPath = CacheInventory.ExplorerCacheDirectory;
-
             if (!cacheFolderWindowFound)
             {
                 if (!Directory.Exists(targetExplorerPath))
@@ -1173,7 +1180,7 @@ namespace WinThumbsPreloader.Services
 
                 try
                 {
-                    Process.Start(new ProcessStartInfo
+                    using Process? started = Process.Start(new ProcessStartInfo
                     {
                         FileName = targetExplorerPath,
                         UseShellExecute = true,

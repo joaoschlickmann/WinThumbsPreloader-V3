@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.Versioning;
-using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace WinThumbsPreloader.Services.Commands
@@ -95,16 +94,8 @@ namespace WinThumbsPreloader.Services.Commands
 
             handlers["cache.setOrphanSchedule"] = async req =>
             {
-                OrphanScheduleSaveRequest saveReq;
-                try
-                {
-                    saveReq = IpcCommandContext.DeserializePayload<OrphanScheduleSaveRequest>(req.Payload, req.HasPayload)
-                        ?? new OrphanScheduleSaveRequest();
-                }
-                catch (JsonException)
-                {
-                    throw new IpcCommandException("invalid_payload", "Invalid orphan schedule payload.");
-                }
+                OrphanScheduleSaveRequest saveReq = IpcCommandContext.DeserializePayload<OrphanScheduleSaveRequest>(req.Payload, req.HasPayload)
+                    ?? new OrphanScheduleSaveRequest();
                 return await Task.Run(() => orphanScheduleService.SaveSchedule(saveReq), req.CancellationToken)
                     .ConfigureAwait(false);
             };

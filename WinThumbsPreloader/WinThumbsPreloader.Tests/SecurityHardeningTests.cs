@@ -347,6 +347,28 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        public void CacheBackupEngine_TryOpenCacheFolder_RefusesNtfsJunction()
+        {
+            string victimTarget = Path.Combine(_tempDir, "VictimOpenCacheDir");
+            Directory.CreateDirectory(victimTarget);
+            string junctionCacheDir = Path.Combine(_tempDir, "JunctionOpenCacheDir");
+            CreateNtfsJunction(junctionCacheDir, victimTarget);
+
+            string? originalOverride = Services.CacheInventory.ExplorerCacheDirectoryOverride;
+            try
+            {
+                Services.CacheInventory.ExplorerCacheDirectoryOverride = junctionCacheDir;
+                bool opened = CacheBackupEngine.TryOpenCacheFolder(out string message);
+                Assert.False(opened);
+                Assert.Equal("Refusing to open cache folder through a reparse point or junction.", message);
+            }
+            finally
+            {
+                Services.CacheInventory.ExplorerCacheDirectoryOverride = originalOverride;
+            }
+        }
+
+        [Fact]
         public void SettingsMigration_RejectsDtdPayloadOversizedXmlAndJunctionConfig()
         {
             int originalThreadCount = Properties.Settings.Default.ThreadCount;

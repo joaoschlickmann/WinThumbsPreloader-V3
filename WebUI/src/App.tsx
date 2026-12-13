@@ -54,6 +54,12 @@ export function App() {
 
   const [preloadQueue, setPreloadQueue] = useState<PreloadPathValidationItem[]>([]);
   const [launchWarningDismissed, setLaunchWarningDismissed] = useState(false);
+  const hasNavigatedRef = useRef(false);
+
+  const navigateTo = useCallback((view: ViewId) => {
+    hasNavigatedRef.current = true;
+    setActiveView(view);
+  }, []);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [politeAnnouncement, setPoliteAnnouncement] =
@@ -114,19 +120,26 @@ export function App() {
   useEffect(() => {
     let active = true;
 
+    bridge
+      .getBootstrap()
+      .then((b) => {
+        if (!active) return;
+        setBootstrap(b);
+        if (!hasNavigatedRef.current) {
+          setActiveView(b.initialView || 'overview');
+        }
+        syncBootstrapTheme(b.theme);
+      })
+      .catch(() => {
+        // Ignore bootstrap fetch failure in offline/test fallback
+      });
+
     Promise.allSettled([
-      bridge.getBootstrap(),
       bridge.codecs.getState(),
       bridge.optimizer.getState(),
       bridge.schedule.getState(),
-    ]).then(([bootRes, codecsRes, optimizerRes, scheduleRes]) => {
+    ]).then(([codecsRes, optimizerRes, scheduleRes]) => {
       if (!active) return;
-      if (bootRes.status === 'fulfilled') {
-        const b = bootRes.value;
-        setBootstrap(b);
-        setActiveView(b.initialView || 'overview');
-        syncBootstrapTheme(b.theme);
-      }
       if (codecsRes.status === 'fulfilled') {
         setCodecsState(codecsRes.value);
       }
@@ -160,7 +173,7 @@ export function App() {
     const unsubs = [
       subscribe('shell:navigate', (payload) => {
         if (payload?.view) {
-          setActiveView(payload.view);
+          navigateTo(payload.view);
         }
       }),
       subscribe('schedule:progress', (status) => {
@@ -181,7 +194,7 @@ export function App() {
         unsub();
       }
     };
-  }, []);
+  }, [navigateTo]);
 
   const activeCodecsCount = (codecsState?.families ?? []).filter(
     (f) => f.isEnabled || f.isPartiallyEnabled
@@ -234,7 +247,7 @@ export function App() {
 
       <Shell
         activeView={activeView}
-        onNavigate={setActiveView}
+        onNavigate={navigateTo}
         appName={bootstrap?.appName ?? 'WinThumbsPreloader'}
         version={bootstrap?.version ?? ''}
         isAdmin={bootstrap?.isRunningAsAdmin ?? false}
@@ -262,7 +275,7 @@ export function App() {
             scheduleExecution={scheduleExecution}
             preloadQueueCount={preloadQueue.length}
             onStagePreloadItems={mergePreloadItems}
-            onNavigate={setActiveView}
+            onNavigate={navigateTo}
             onNotify={notify}
           />
         )}
@@ -290,7 +303,7 @@ export function App() {
         )}
         {activeView === 'codecs' && (
           <CodecsView
-            onNavigate={setActiveView}
+            onNavigate={navigateTo}
             onCodecsUpdated={setCodecsState}
             onNotify={notify}
           />
@@ -309,7 +322,7 @@ export function App() {
             updateStatus={updateStatus}
             onUpdateStatusChanged={setUpdateStatus}
             onOpenUpdateModal={() => setUpdateModalOpen(true)}
-            onNavigate={setActiveView}
+            onNavigate={navigateTo}
             onNotify={notify}
           />
         )}

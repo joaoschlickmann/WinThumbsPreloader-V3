@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Windows.Forms;
 using static WinThumbsPreloader.Logger;
 
 namespace WinThumbsPreloader
@@ -87,42 +86,6 @@ namespace WinThumbsPreloader
             {
                 return CreateStatusInfo(LogFolderStatus.NotWritable, "Status: Not writable.", normalizedPath, runningAsAdmin);
             }
-        }
-
-        public static bool TryValidateLogFolderPath(string selectedPath, IWin32Window owner, out string normalizedPath, out string message)
-        {
-            if (TryValidateLogFolderPath(selectedPath, confirmAdminWarning: false, out normalizedPath, out message, out bool requiresAdminConfirmation))
-            {
-                return true;
-            }
-
-            if (!requiresAdminConfirmation)
-            {
-                return false;
-            }
-
-            DialogResult choice = MessageBox.Show(
-                owner,
-                message +
-                Environment.NewLine +
-                Environment.NewLine +
-                "Logging may fail when WinThumbsPreloader is launched " +
-                "normally without administrator privileges." +
-                Environment.NewLine +
-                Environment.NewLine +
-                "Do you still want to use this folder?",
-                "Logger Folder",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
-
-            if (choice != DialogResult.Yes)
-            {
-                normalizedPath = string.Empty;
-                message = "Logger folder selection cancelled.";
-                return false;
-            }
-
-            return TryValidateLogFolderPath(selectedPath, confirmAdminWarning: true, out normalizedPath, out message, out _);
         }
 
         public static bool TryValidateLogFolderPath(
