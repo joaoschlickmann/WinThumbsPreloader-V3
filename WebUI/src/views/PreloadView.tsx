@@ -89,6 +89,7 @@ export function PreloadView({
   const threadsId = useId();
   const maxInstancesId = useId();
   const presetInputId = useId();
+  const presetLoadSeqRef = useRef(0);
 
   useEffect(() => {
     setLaunchWarning(initialLaunchWarning);
@@ -138,7 +139,7 @@ export function PreloadView({
         return next;
       });
     },
-    []
+    [setQueue]
   );
 
   const addRawPaths = useCallback(
@@ -220,6 +221,7 @@ export function PreloadView({
   };
 
   const handleClearQueue = () => {
+    presetLoadSeqRef.current += 1;
     setQueue([]);
   };
 
@@ -311,6 +313,40 @@ export function PreloadView({
   };
 
   const handleLoadPreset = async (preset: BulkPreset) => {
+    const seq = ++presetLoadSeqRef.current;
+    const cleaned = preset.paths
+      .map((p) => p.trim().replace(/^"+|"+$/g, ''))
+      .filter(Boolean);
+
+    let validatedItems: PreloadPathValidationItem[] = [];
+    if (cleaned.length > 0) {
+      try {
+        const res = await bridge.preload.validatePaths(cleaned);
+        validatedItems = res.items;
+      } catch (err) {
+        if (presetLoadSeqRef.current === seq) {
+          onNotify(
+            'error',
+            err instanceof Error ? err.message : 'Failed to validate preset paths.'
+          );
+        }
+        return;
+      }
+    }
+
+    if (presetLoadSeqRef.current !== seq) {
+      return;
+    }
+
+    const seen = new Set<string>();
+    const deduped: PreloadPathValidationItem[] = [];
+    for (const item of validatedItems) {
+      const key = (item.normalizedPath ?? item.input).toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(item);
+    }
+
     setPresetName(preset.name);
     setRecursive(preset.recursive);
     setMultithreaded(preset.multiThreaded);
@@ -319,8 +355,7 @@ export function PreloadView({
       preset.method === 'Simultaneously' ? 'Simultaneously' : 'Sequentially'
     );
     setMaximumInstances(preset.maximumInstances);
-    setQueue([]);
-    await addRawPaths(preset.paths);
+    setQueue(deduped);
     onNotify('info', `Loaded preset '${preset.name}'.`);
   };
 

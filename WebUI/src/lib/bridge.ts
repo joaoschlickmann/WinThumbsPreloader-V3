@@ -46,7 +46,15 @@ import type {
   UpdateInstallResult,
   UpdateStatusDto,
 } from './types';
-import { emitMockEvent, handleMockCommand } from './mockBridge';
+
+export class HostBridgeUnavailableError extends Error {
+  constructor(cmd: string) {
+    super(
+      `WinThumbsPreloader host WebView2 bridge is unavailable for command '${cmd}'.`
+    );
+    this.name = 'HostBridgeUnavailableError';
+  }
+}
 
 export const TRUSTED_ORIGIN = 'https://app.winthumbspreloader.local';
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -262,6 +270,14 @@ function sendCorrelatedRequest<T>(
   });
 }
 
+async function invokeMockFallback<T>(cmd: string, payload: unknown): Promise<T> {
+  if (import.meta.env.DEV || import.meta.env.MODE === 'test') {
+    const mod = await import('./mockBridge');
+    return mod.handleMockCommand<T>(cmd, payload, dispatchSyntheticBridgeEvent);
+  }
+  throw new HostBridgeUnavailableError(cmd);
+}
+
 export async function invoke<T = unknown>(
   cmd: string,
   payload: Record<string, unknown> | object | null = null,
@@ -269,7 +285,7 @@ export async function invoke<T = unknown>(
 ): Promise<T> {
   const webview = ensureWebViewListener();
   if (!webview) {
-    return handleMockCommand<T>(cmd, payload);
+    return invokeMockFallback<T>(cmd, payload);
   }
 
   return sendCorrelatedRequest<T>(
@@ -299,7 +315,7 @@ export async function invokeWithFiles<T = unknown>(
         ...filePaths,
       ],
     };
-    return handleMockCommand<T>(cmd, mergedPayload);
+    return invokeMockFallback<T>(cmd, mergedPayload);
   }
 
   const postFiles = webview.postMessageWithAdditionalObjects;
@@ -342,11 +358,14 @@ export function subscribe<T = unknown>(
 export function dispatchSyntheticBridgeEvent(eventName: string, payload: unknown): void {
   const handlers = subscribers.get(eventName);
   if (handlers) {
-    for (const handler of handlers) {
-      handler(payload);
+    for (const handler of [...handlers]) {
+      try {
+        handler(payload);
+      } catch {
+        // Keep event fan-out isolated per subscriber.
+      }
     }
   }
-  emitMockEvent(eventName, payload);
 }
 
 /* Typed convenience IPC methods matching WebBridge.cs */

@@ -59,7 +59,7 @@ export function DraftNumberInput({
         const trimmed = raw.trim();
         if (trimmed !== '') {
           const parsed = Math.trunc(Number(trimmed));
-          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          if (Number.isFinite(parsed) && parsed >= min && parsed <= max && parsed !== value) {
             onCommit(parsed);
           }
         }
@@ -68,7 +68,9 @@ export function DraftNumberInput({
         setFocused(false);
         const committed = clampValue(draft);
         setDraft(String(committed));
-        onCommit(committed);
+        if (committed !== value) {
+          onCommit(committed);
+        }
         onBlur?.(e);
       }}
     />

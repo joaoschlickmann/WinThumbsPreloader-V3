@@ -117,6 +117,19 @@ export function SettingsView({
             <LoggingTab
               logging={state.logging}
               onStateUpdated={setState}
+              onLogsSizeCleared={(formatted) =>
+                setState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        logging: {
+                          ...prev.logging,
+                          logsSizeFormatted: formatted,
+                        },
+                      }
+                    : prev
+                )
+              }
               onNotify={onNotify}
             />
           )}

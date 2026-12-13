@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
 import { App } from '../../App';
+import { bridge } from '../../lib/bridge';
 import { resetMockState } from '../../lib/mockBridge';
 
 function setThemeAttribute(mode: 'dark' | 'light') {
@@ -196,6 +197,11 @@ describe('System Views (CodecsView, OptimizeView, SettingsView)', () => {
     const logsInput = screen.getByLabelText(/Logs Folder/i);
     await user.clear(logsInput);
     await user.type(logsInput, 'C:\\Program Files\\WinThumbsLogs');
+    expect(
+      await screen.findByText(
+        /Status: Administrator privileges may be required to write logs here\./i
+      )
+    ).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /Save Logging/i }));
 
     expect(
@@ -242,6 +248,196 @@ describe('System Views (CodecsView, OptimizeView, SettingsView)', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('-apply-optimizations')).toBeInTheDocument();
     expect(screen.getByText('-reopencodecs')).toBeInTheDocument();
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('CodecsView shows single primary Apply System-Wide button when elevated, LoggingTab debounces/drops stale probes & persists cleared size, and AboutTab handles openExternalUrl failures', async () => {
+    const user = userEvent.setup();
+
+    // 1. Elevated CodecsView renders single primary button (Apply System-Wide) without duplicate apply button
+    const initialCodecs = await bridge.codecs.getState();
+    const codecsSpy = vi.spyOn(bridge.codecs, 'getState').mockResolvedValue({
+      ...initialCodecs,
+      isElevated: true,
+    });
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: /^Codecs$/i }));
+    await screen.findByText(/Administrator \(HKLM \+ HKCU\)/i);
+    expect(screen.getByRole('button', { name: /Apply System-Wide \(HKLM\)/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Apply Selection$/i })).not.toBeInTheDocument();
+    codecsSpy.mockRestore();
+
+    // 2. LoggingTab debounces 250ms, drops stale out-of-order responses, and retains cleared logs size across tab switches
+    let resolveFirstProbe!: (val: Awaited<ReturnType<typeof bridge.settings.getLogFolderStatus>>) => void;
+    let resolveSecondProbe!: (val: Awaited<ReturnType<typeof bridge.settings.getLogFolderStatus>>) => void;
+    const probeSpy = vi.spyOn(bridge.settings, 'getLogFolderStatus')
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirstProbe = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecondProbe = r; }));
+
+    await user.click(screen.getByRole('button', { name: /^Settings$/i }));
+    await user.click(await screen.findByRole('tab', { name: /^Logging$/i }));
+
+    const logsInput = await screen.findByLabelText(/Logs Folder/i);
+    await user.clear(logsInput);
+    await user.type(logsInput, 'D:\\LogsA');
+    expect(probeSpy).toHaveBeenCalledTimes(0); // debounced 250ms
+    await new Promise((r) => setTimeout(r, 300));
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    await user.type(logsInput, 'B');
+    await new Promise((r) => setTimeout(r, 300));
+    expect(probeSpy).toHaveBeenCalledTimes(2);
+
+    // Resolve second (newer) probe first, then stale first probe -> stale result must be discarded
+    await act(async () => {
+      resolveSecondProbe({
+        status: 'Writable',
+        message: 'Status: Writable newest.',
+        normalizedPath: 'D:\\LogsAB',
+        isRunningAsAdmin: false,
+        usesDefaultPath: false,
+        canUseForLogging: true,
+      });
+    });
+    expect(await screen.findByText('Status: Writable newest.')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirstProbe({
+        status: 'InvalidPath',
+        message: 'Status: Stale error.',
+        normalizedPath: '',
+        isRunningAsAdmin: false,
+        usesDefaultPath: false,
+        canUseForLogging: false,
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText('Status: Stale error.')).not.toBeInTheDocument();
+    expect(screen.getByText('Status: Writable newest.')).toBeInTheDocument();
+    probeSpy.mockRestore();
+
+    // Clear logs and verify logsSizeFormatted survives switching to General tab and back
+    const clearSpy = vi.spyOn(bridge.settings, 'clearLogs').mockResolvedValueOnce({
+      ok: true,
+      deletedCount: 3,
+      failedCount: 0,
+      message: 'Logs cleared.',
+      logsSizeBytes: 0,
+      logsSizeFormatted: '0 B',
+    });
+    await user.click(screen.getByRole('button', { name: /^Clear All Logs$/i }));
+    const clearDlg = await screen.findByRole('dialog');
+    await user.click(within(clearDlg).getByRole('button', { name: /^Clear All Logs$/i }));
+    expect(await screen.findByText(/Logs Size: 0 B/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /General & Preloader/i }));
+    await user.click(screen.getByRole('tab', { name: /^Logging$/i }));
+    expect(await screen.findByText(/Logs Size: 0 B/i)).toBeInTheDocument();
+    clearSpy.mockRestore();
+
+    // 3. AboutTab handles openExternalUrl failure gracefully with error notification
+    await user.click(screen.getByRole('tab', { name: /About & Updates/i }));
+    const openSpy = vi.spyOn(bridge, 'openExternalUrl').mockRejectedValueOnce(new Error('Browser launch blocked'));
+    await user.click(screen.getByRole('button', { name: /GitHub Repository/i }));
+    expect((await screen.findAllByText(/Browser launch blocked/i)).length).toBeGreaterThanOrEqual(1);
+    openSpy.mockRestore();
+  });
+
+  it('CodecsView exposes extension chips as accessible lists and SystemViews handle apply/save/checkForUpdates bridge rejections with 0 axe violations', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    // 1. CodecsView extension chips have role="list" and role="listitem", and apply() rejection surfaces error
+    await user.click(screen.getByRole('button', { name: /^Codecs$/i }));
+    await screen.findByRole('heading', { name: /Thumbnail Codecs/i });
+
+    const extLists = screen.getAllByRole('list', { name: /Supported extensions/i });
+    expect(extLists.length).toBe(10);
+    expect(within(extLists[0]).getAllByRole('listitem').length).toBeGreaterThan(0);
+
+    const codecsApplySpy = vi
+      .spyOn(bridge.codecs, 'apply')
+      .mockRejectedValueOnce(new Error('Codecs apply IPC rejected.'));
+    await user.click(screen.getByRole('button', { name: /^Apply Selection$/i }));
+    expect(
+      (await screen.findAllByText(/Codecs apply IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    codecsApplySpy.mockRestore();
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('dark');
+
+    // 2. OptimizeView apply() rejection surfaces error with 0 axe violations
+    await user.click(screen.getByRole('button', { name: /^Optimize$/i }));
+    await screen.findByRole('heading', { name: /Windows Optimizer/i });
+
+    const optApplySpy = vi
+      .spyOn(bridge.optimizer, 'apply')
+      .mockRejectedValueOnce(new Error('Optimizer apply IPC rejected.'));
+    await user.click(screen.getByRole('button', { name: /Apply Optimizations/i }));
+    expect(
+      (await screen.findAllByText(/Optimizer apply IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    optApplySpy.mockRestore();
+
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('dark');
+
+    // 3. SettingsView saveGeneral, saveExtensions, saveLogging, and checkForUpdates rejections
+    await user.click(screen.getByRole('button', { name: /^Settings$/i }));
+    await screen.findByRole('heading', { name: /^Settings$/i });
+
+    const saveGenSpy = vi
+      .spyOn(bridge.settings, 'saveGeneral')
+      .mockRejectedValueOnce(new Error('General save IPC rejected.'));
+    await user.click(
+      await screen.findByRole('button', { name: /Save General Settings/i })
+    );
+    expect(
+      (await screen.findAllByText(/General save IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    saveGenSpy.mockRestore();
+
+    await user.click(screen.getByRole('tab', { name: /^Extensions$/i }));
+    const saveExtSpy = vi
+      .spyOn(bridge.settings, 'saveExtensions')
+      .mockRejectedValueOnce(new Error('Extensions save IPC rejected.'));
+    await user.click(
+      await screen.findByRole('button', { name: /Save Extensions/i })
+    );
+    expect(
+      (await screen.findAllByText(/Extensions save IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    saveExtSpy.mockRestore();
+
+    await user.click(screen.getByRole('tab', { name: /^Logging$/i }));
+    const saveLogSpy = vi
+      .spyOn(bridge.settings, 'saveLogging')
+      .mockRejectedValueOnce(new Error('Logging save IPC rejected.'));
+    await user.click(await screen.findByRole('button', { name: /Save Logging/i }));
+    expect(
+      (await screen.findAllByText(/Logging save IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    saveLogSpy.mockRestore();
+
+    await user.click(screen.getByRole('tab', { name: /About & Updates/i }));
+    const checkUpdatesSpy = vi
+      .spyOn(bridge, 'checkForUpdates')
+      .mockRejectedValueOnce(new Error('Update check IPC rejected.'));
+    await user.click(
+      await screen.findByRole('button', { name: /Check for Updates/i })
+    );
+    expect(
+      (await screen.findAllByText(/Update check IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    checkUpdatesSpy.mockRestore();
 
     expect(await axe(container)).toHaveNoViolations();
     setThemeAttribute('light');

@@ -41,6 +41,7 @@
   --ds-muted: #888888;
   --ds-glass-bg: rgba(255, 255, 255, 0.02);
   --ds-glass-border: rgba(255, 255, 255, 0.08);
+  --ds-control-border: #767676;
   --ds-glass-active: rgba(255, 255, 255, 0.15);
   --ds-error: #ffb4ab;
   --ds-error-bg: rgba(255, 180, 171, 0.1);
@@ -80,6 +81,7 @@
   --ds-muted: #888888;
   --ds-glass-bg: rgba(255, 255, 255, 0.02);
   --ds-glass-border: rgba(255, 255, 255, 0.08);
+  --ds-control-border: #767676;
   --ds-glass-active: rgba(255, 255, 255, 0.15);
   --ds-error: #ffb4ab;
   --ds-error-bg: rgba(255, 180, 171, 0.1);
@@ -110,6 +112,7 @@
     --ds-muted: #475569;
     --ds-glass-bg: rgba(0, 0, 0, 0.03);
     --ds-glass-border: rgba(0, 0, 0, 0.08);
+    --ds-control-border: #64748b;
     --ds-glass-active: rgba(0, 0, 0, 0.15);
     --ds-error: #ba1a1a;
     --ds-error-bg: rgba(186, 26, 26, 0.1);
@@ -140,6 +143,7 @@
   --ds-muted: #475569;
   --ds-glass-bg: rgba(0, 0, 0, 0.03);
   --ds-glass-border: rgba(0, 0, 0, 0.08);
+  --ds-control-border: #64748b;
   --ds-glass-active: rgba(0, 0, 0, 0.15);
   --ds-error: #ba1a1a;
   --ds-error-bg: rgba(186, 26, 26, 0.1);

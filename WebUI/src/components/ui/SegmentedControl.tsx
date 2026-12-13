@@ -13,6 +13,7 @@ export interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void;
   ariaLabel: string;
   mode?: 'tablist' | 'group';
+  disabled?: boolean;
   idPrefix?: string;
   className?: string;
 }
@@ -23,6 +24,7 @@ export function SegmentedControl<T extends string>({
   onChange,
   ariaLabel,
   mode = 'group',
+  disabled = false,
   idPrefix,
   className = '',
 }: SegmentedControlProps<T>) {
@@ -32,6 +34,7 @@ export function SegmentedControl<T extends string>({
   const isTablist = mode === 'tablist';
 
   const moveFocusAndSelect = (targetIndex: number) => {
+    if (disabled) return;
     const enabledIndices = options
       .map((opt, idx) => (!opt.disabled ? idx : -1))
       .filter((idx) => idx >= 0);
@@ -50,7 +53,7 @@ export function SegmentedControl<T extends string>({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number
   ) => {
-    if (!isTablist) return;
+    if (!isTablist || disabled) return;
 
     const enabledIndices = options
       .map((opt, idx) => (!opt.disabled ? idx : -1))
@@ -99,9 +102,13 @@ export function SegmentedControl<T extends string>({
             aria-controls={isTablist ? `${resolvedPrefix}-panel-${opt.value}` : undefined}
             aria-pressed={!isTablist ? selected : undefined}
             tabIndex={isTablist ? (selected ? 0 : -1) : undefined}
-            disabled={opt.disabled}
+            disabled={disabled || opt.disabled}
             className="ds-segmented-btn"
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (!disabled && !opt.disabled) {
+                onChange(opt.value);
+              }
+            }}
             onKeyDown={(e) => handleKeyDown(e, index)}
           >
             {opt.icon}

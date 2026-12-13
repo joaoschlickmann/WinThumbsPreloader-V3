@@ -27,7 +27,6 @@ import type {
   SettingsStateDto,
   ThemeMode,
 } from './types';
-import { dispatchSyntheticBridgeEvent } from './bridge';
 import {
   buildInitialCodecsState,
   buildInitialOptimizerState,
@@ -462,13 +461,10 @@ function evaluateMockLogFolderStatus(rawPath: string): LogFolderStatusDto {
   };
 }
 
-export function emitMockEvent(_eventName: string, _payload: unknown): void {
-  // Hook point for browser tests
-}
-
 export async function handleMockCommand<T>(
   cmd: string,
-  payload: unknown
+  payload: unknown,
+  emitEvent?: (eventName: string, payload: unknown) => void
 ): Promise<T> {
   const p = (payload && typeof payload === 'object' ? payload : {}) as Record<
     string,
@@ -700,7 +696,7 @@ export async function handleMockCommand<T>(
           snapshot: { ...mockState.cache },
         } as T;
       }
-      dispatchSyntheticBridgeEvent('cache:progress', {
+      emitEvent?.('cache:progress', {
         operation: 'backup',
         percent: 50,
       });
@@ -708,7 +704,7 @@ export async function handleMockCommand<T>(
       mockState.cache.lastBackupDateTimeIso = new Date().toISOString();
       mockState.cache.resetRecognized = false;
       syncCacheFormatting();
-      dispatchSyntheticBridgeEvent('cache:progress', {
+      emitEvent?.('cache:progress', {
         operation: 'backup',
         percent: 100,
       });
@@ -976,7 +972,7 @@ export async function handleMockCommand<T>(
         message: `Found ${nextReport.confirmedOrphanCount} confirmed orphans and ${nextReport.protectedOfflineCount} protected offline entries.`,
         lastAnalysis: nextReport,
       };
-      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      emitEvent?.('cache:orphanProgress', mockState.orphanStatus);
       return { started: true, status: { ...mockState.orphanStatus } } as T;
     }
 
@@ -1011,7 +1007,7 @@ export async function handleMockCommand<T>(
           failureReason: null,
         },
       };
-      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      emitEvent?.('cache:orphanProgress', mockState.orphanStatus);
       return { started: true, status: { ...mockState.orphanStatus } } as T;
     }
 
@@ -1083,8 +1079,8 @@ export async function handleMockCommand<T>(
           failureReason: null,
         },
       };
-      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
-      dispatchSyntheticBridgeEvent('cache:telemetry', { ...mockState.cache });
+      emitEvent?.('cache:orphanProgress', mockState.orphanStatus);
+      emitEvent?.('cache:telemetry', { ...mockState.cache });
       return { started: true, status: { ...mockState.orphanStatus } } as T;
     }
 
@@ -1097,7 +1093,7 @@ export async function handleMockCommand<T>(
         message: 'Orphan maintenance job canceled.',
         canceling: false,
       };
-      dispatchSyntheticBridgeEvent('cache:orphanProgress', { ...mockState.orphanStatus });
+      emitEvent?.('cache:orphanProgress', { ...mockState.orphanStatus });
       return { ok: true, status: { ...mockState.orphanStatus } } as T;
 
     case 'cache.setVolumePinned': {
@@ -1128,7 +1124,7 @@ export async function handleMockCommand<T>(
           },
         };
       }
-      dispatchSyntheticBridgeEvent('cache:orphanProgress', mockState.orphanStatus);
+      emitEvent?.('cache:orphanProgress', mockState.orphanStatus);
       return { ok: true, status: { ...mockState.orphanStatus } } as T;
     }
 
@@ -1378,7 +1374,7 @@ export async function handleMockCommand<T>(
         statusMessage: 'Scheduled task started.',
         executionStatus: nextExec,
       };
-      dispatchSyntheticBridgeEvent('schedule:progress', nextExec);
+      emitEvent?.('schedule:progress', nextExec);
       return {
         ok: true,
         message: 'Scheduled task started.',
@@ -1413,7 +1409,7 @@ export async function handleMockCommand<T>(
         statusMessage: 'Stop signal sent to active preload.',
         executionStatus: nextExec,
       };
-      dispatchSyntheticBridgeEvent('schedule:progress', nextExec);
+      emitEvent?.('schedule:progress', nextExec);
       return {
         ok: true,
         message: 'Stop signal sent to active preload.',

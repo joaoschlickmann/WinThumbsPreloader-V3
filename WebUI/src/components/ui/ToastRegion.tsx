@@ -18,7 +18,7 @@ export function ToastRegion({ toasts, onDismiss }: ToastRegionProps) {
   }
 
   return (
-    <div className="ds-toast-region" aria-label="Notifications">
+    <div className="ds-toast-region" role="region" aria-label="Notifications">
       {toasts.map((toast) => {
         const toneClass =
           toast.tone === 'warning'

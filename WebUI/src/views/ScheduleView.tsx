@@ -85,6 +85,37 @@ function getRunPhaseLabel(run: PreloadRunSnapshot): string {
   }
 }
 
+function migrateDriveSelectionState(
+  nextEnabled: boolean,
+  currentDrives: string[],
+  currentCustomPaths: string[]
+): { drives: string[]; customPaths: string[] } {
+  if (!nextEnabled) {
+    const merged = [...currentCustomPaths];
+    for (const letter of currentDrives) {
+      const root = `${letter.toUpperCase()}:\\`;
+      if (!merged.some((p) => p.toLowerCase() === root.toLowerCase())) {
+        merged.push(root);
+      }
+    }
+    return { drives: [], customPaths: merged };
+  }
+
+  const extractedDrives = [...currentDrives];
+  const remainingLines: string[] = [];
+  for (const line of currentCustomPaths) {
+    if (/^[a-zA-Z]:\\$/.test(line)) {
+      const letter = line[0].toUpperCase();
+      if (!extractedDrives.includes(letter)) {
+        extractedDrives.push(letter);
+      }
+    } else {
+      remainingLines.push(line);
+    }
+  }
+  return { drives: extractedDrives, customPaths: remainingLines };
+}
+
 export function ScheduleView({
   executionStatus,
   onExecutionStatusUpdated,
@@ -173,26 +204,18 @@ export function ScheduleView({
 
   useEffect(() => {
     let active = true;
-    Promise.allSettled([
-      bridge.schedule.getState(),
-      bridge.schedule.getProgress(),
-    ])
-      .then(([stateRes, progressRes]) => {
+    bridge.schedule
+      .getState()
+      .then((nextState) => {
         if (!active) return;
-        if (stateRes.status === 'fulfilled') {
-          applyServerState(stateRes.value);
-        } else {
-          callbacksRef.current.onNotify(
-            'error',
-            stateRes.reason instanceof Error
-              ? stateRes.reason.message
-              : 'Failed to load scheduled task.'
-          );
-        }
-        if (progressRes.status === 'fulfilled') {
-          setLocalExecution(progressRes.value);
-          callbacksRef.current.onExecutionStatusUpdated?.(progressRes.value);
-        }
+        applyServerState(nextState);
+      })
+      .catch((err) => {
+        if (!active) return;
+        callbacksRef.current.onNotify(
+          'error',
+          err instanceof Error ? err.message : 'Failed to load scheduled task.'
+        );
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -299,33 +322,9 @@ export function ScheduleView({
   const handleToggleDriveSelection = (nextEnabled: boolean) => {
     setDriveSelectionEnabled(nextEnabled);
     const lines = parseCustomPaths(customPathsText);
-
-    if (!nextEnabled) {
-      const merged = [...lines];
-      for (const letter of selectedDrives) {
-        const root = `${letter.toUpperCase()}:\\`;
-        if (!merged.some((p) => p.toLowerCase() === root.toLowerCase())) {
-          merged.push(root);
-        }
-      }
-      setSelectedDrives([]);
-      setCustomPathsText(merged.join('\n'));
-    } else {
-      const extractedDrives = [...selectedDrives];
-      const remainingLines: string[] = [];
-      for (const line of lines) {
-        if (/^[a-zA-Z]:\\$/.test(line)) {
-          const letter = line[0].toUpperCase();
-          if (!extractedDrives.includes(letter)) {
-            extractedDrives.push(letter);
-          }
-        } else {
-          remainingLines.push(line);
-        }
-      }
-      setSelectedDrives(extractedDrives);
-      setCustomPathsText(remainingLines.join('\n'));
-    }
+    const migrated = migrateDriveSelectionState(nextEnabled, selectedDrives, lines);
+    setSelectedDrives(migrated.drives);
+    setCustomPathsText(migrated.customPaths.join('\n'));
 
     void persistPreferences({
       driveSelectionEnabled: nextEnabled,
@@ -336,15 +335,39 @@ export function ScheduleView({
   };
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const previousEnabled = enabled;
     setEnabled(nextEnabled);
     if (!state?.taskExists) return;
     try {
       const res = await bridge.schedule.setEnabled(nextEnabled);
-      if (res.state) {
-        applyServerState(res.state);
+      if (res.ok && res.state) {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                taskExists: res.state!.taskExists,
+                enabled: res.state!.enabled,
+                lastRunTimeText: res.state!.lastRunTimeText,
+                nextRunTimeText: res.state!.nextRunTimeText,
+                statusMessage: res.state!.statusMessage,
+                executionStatus: res.state!.executionStatus,
+              }
+            : res.state
+        );
+        callbacksRef.current.onScheduleUpdated?.(res.state);
+        if (res.state.executionStatus) {
+          setLocalExecution(res.state.executionStatus);
+          callbacksRef.current.onExecutionStatusUpdated?.(
+            res.state.executionStatus
+          );
+        }
+        setEnabled(res.state.enabled);
+      } else {
+        setEnabled(previousEnabled);
       }
       onNotify(res.ok ? 'info' : 'error', res.message);
     } catch (err) {
+      setEnabled(previousEnabled);
       onNotify(
         'error',
         err instanceof Error ? err.message : 'Failed to update task state.'
@@ -431,9 +454,19 @@ export function ScheduleView({
   };
 
   const handleResetDisplayDefaults = async () => {
+    const previousEnabled = driveSelectionEnabled;
     try {
       const res = await bridge.schedule.resetPreferences();
-      if (res.state) {
+      if (res.ok && res.state) {
+        if (res.state.driveSelectionEnabled !== previousEnabled) {
+          const migrated = migrateDriveSelectionState(
+            res.state.driveSelectionEnabled,
+            selectedDrives,
+            parseCustomPaths(customPathsText)
+          );
+          setSelectedDrives(migrated.drives);
+          setCustomPathsText(migrated.customPaths.join('\n'));
+        }
         setDriveSelectionEnabled(res.state.driveSelectionEnabled);
         setDriveSortChoice(res.state.driveSortChoice);
         setTwentyFourHourMode(res.state.twentyFourHourMode);

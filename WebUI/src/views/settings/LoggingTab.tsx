@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   AlertTriangle,
   FolderOpen,
@@ -22,6 +22,7 @@ import { Switch } from '../../components/ui/Switch';
 export interface LoggingTabProps {
   logging: LoggingSettingsDto;
   onStateUpdated: (next: SettingsStateDto) => void;
+  onLogsSizeCleared?: (formatted: string) => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
 }
 
@@ -52,6 +53,7 @@ function getFolderStatusTone(status: string): StatusTone {
 export function LoggingTab({
   logging,
   onStateUpdated,
+  onLogsSizeCleared,
   onNotify,
 }: LoggingTabProps) {
   const [frequency, setFrequency] = useState(logging.loggingFrequency);
@@ -78,6 +80,20 @@ export function LoggingTab({
   const folderId = useId();
   const retentionId = useId();
   const maxSizeId = useId();
+  const mountedRef = useRef(true);
+  const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current);
+        probeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setFrequency(logging.loggingFrequency);
@@ -89,13 +105,34 @@ export function LoggingTab({
     setMaxSizeMb(logging.maxLogFileSizeMB);
   }, [logging]);
 
-  const checkFolderStatus = async (candidatePath: string) => {
-    try {
-      const next = await bridge.settings.getLogFolderStatus(candidatePath);
-      setFolderStatus(next);
-    } catch {
-      // Non-fatal status probe failure
+  const checkFolderStatus = async (candidatePath: string, immediate = false) => {
+    if (probeTimerRef.current) {
+      clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = null;
     }
+
+    const runProbe = async () => {
+      const seq = ++probeSeqRef.current;
+      try {
+        const next = await bridge.settings.getLogFolderStatus(candidatePath);
+        if (!mountedRef.current || seq !== probeSeqRef.current) {
+          return;
+        }
+        setFolderStatus(next);
+      } catch {
+        // Non-fatal status probe failure
+      }
+    };
+
+    if (immediate) {
+      await runProbe();
+      return;
+    }
+
+    probeTimerRef.current = setTimeout(() => {
+      probeTimerRef.current = null;
+      void runProbe();
+    }, 250);
   };
 
   const handleBrowse = async () => {
@@ -106,7 +143,7 @@ export function LoggingTab({
         if (res.logFolderStatus) {
           setFolderStatus(res.logFolderStatus);
         } else {
-          await checkFolderStatus(res.path);
+          await checkFolderStatus(res.path, true);
         }
       }
     } catch (err) {
@@ -184,6 +221,9 @@ export function LoggingTab({
     try {
       const res = await bridge.settings.clearLogs();
       setLogsSizeFormatted(res.logsSizeFormatted);
+      if (res.ok) {
+        onLogsSizeCleared?.(res.logsSizeFormatted);
+      }
       onNotify(res.ok ? 'info' : 'error', res.message);
     } catch (err) {
       onNotify(
@@ -263,7 +303,7 @@ export function LoggingTab({
               variant="secondary"
               onClick={() => {
                 setFolderPath(logging.recommendedDefaultLogPath);
-                void checkFolderStatus(logging.recommendedDefaultLogPath);
+                void checkFolderStatus(logging.recommendedDefaultLogPath, true);
               }}
             >
               Use Recommended Default
@@ -272,7 +312,7 @@ export function LoggingTab({
               variant="ghost"
               onClick={() => {
                 setFolderPath('');
-                void checkFolderStatus('');
+                void checkFolderStatus('', true);
               }}
             >
               Clear Path

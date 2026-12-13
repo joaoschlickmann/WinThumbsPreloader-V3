@@ -3,7 +3,12 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
 import { App } from './App';
+import { ModalDialog } from './components/ui/ModalDialog';
+import { ToastRegion } from './components/ui/ToastRegion';
+import componentsCssRaw from './styles/components.css?raw';
+import tokensCssRaw from './styles/tokens.css?raw';
 import {
+  bridge,
   dispatchSyntheticBridgeEvent,
   isTrustedMessageOrigin,
   TRUSTED_ORIGIN,
@@ -499,5 +504,404 @@ describe('Shell, Core Views & Theme Accessibility', () => {
     const updatedSizes = await screen.findAllByText('954 MB');
     expect(updatedSizes.length).toBeGreaterThanOrEqual(1);
     expect(folderInput.value).toBe('D:\\\\CustomBackupDraft');
+  });
+
+  it('deduplicates identical cache:telemetry ticks and isolates non-telemetry views from re-rendering', async () => {
+    const user = userEvent.setup();
+    const onRenderSpy = vi.fn();
+    const React = await import('react');
+    const { Profiler } = React;
+    const { bridge } = await import('./lib/bridge');
+    const { CacheTelemetryProvider, useCacheTelemetry } = await import('./contexts/CacheTelemetryContext');
+
+    render(
+      <Profiler id="AppRoot" onRender={(id, phase) => onRenderSpy(id, phase)}>
+        <App />
+      </Profiler>
+    );
+
+    await user.click(screen.getByRole('button', { name: /^Preload$/i }));
+    await screen.findByRole('heading', { name: /Preload & Batch Queue/i });
+
+    const snap = await bridge.cache.getState();
+    // Wait for all initial App + CacheTelemetryProvider async mount updates to settle
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Open Cache Manager/i })).toHaveTextContent(snap.explorerSizeFormatted);
+      expect(screen.getByText('ON')).toBeInTheDocument();
+      expect(screen.getByText(/\d+\/10/)).toBeInTheDocument();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const rendersBeforeTelemetry = onRenderSpy.mock.calls.length;
+
+    // 1. Emit 10 identical cache:telemetry ticks -> 0 re-renders across the entire App tree
+    act(() => {
+      for (let i = 0; i < 10; i++) {
+        dispatchSyntheticBridgeEvent('cache:telemetry', JSON.parse(JSON.stringify(snap)));
+      }
+    });
+    expect(onRenderSpy.mock.calls.length).toBe(rendersBeforeTelemetry);
+
+    // 2. Verify CacheTelemetryProvider isolates non-telemetry views even when cache:telemetry changes
+    let consumerRenders = 0;
+    let siblingRenders = 0;
+    function TelemetryConsumer() {
+      const { cacheSnapshot } = useCacheTelemetry();
+      consumerRenders += 1;
+      return <span data-testid="telemetry-consumer">{cacheSnapshot?.explorerSizeFormatted ?? 'none'}</span>;
+    }
+    function NonTelemetrySibling() {
+      siblingRenders += 1;
+      return <span data-testid="non-telemetry-sibling">static</span>;
+    }
+    function IsolatedHost() {
+      return (
+        <CacheTelemetryProvider>
+          <TelemetryConsumer />
+          <NonTelemetrySibling />
+        </CacheTelemetryProvider>
+      );
+    }
+
+    render(<IsolatedHost />);
+    await waitFor(() => {
+      expect(screen.getByTestId('telemetry-consumer')).toHaveTextContent(snap.explorerSizeFormatted);
+    });
+    const baseConsumerRenders = consumerRenders;
+    const baseSiblingRenders = siblingRenders;
+
+    act(() => {
+      for (let i = 0; i < 10; i++) {
+        dispatchSyntheticBridgeEvent('cache:telemetry', JSON.parse(JSON.stringify(snap)));
+      }
+    });
+    expect(consumerRenders).toBe(baseConsumerRenders);
+    expect(siblingRenders).toBe(baseSiblingRenders);
+
+    act(() => {
+      dispatchSyntheticBridgeEvent('cache:telemetry', {
+        ...snap,
+        explorerSizeBytes: snap.explorerSizeBytes + 10_485_760,
+        explorerSizeFormatted: '946 MB',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('telemetry-consumer')).toHaveTextContent('946 MB');
+    });
+    expect(consumerRenders).toBeGreaterThan(baseConsumerRenders);
+    expect(siblingRenders).toBe(baseSiblingRenders);
+  });
+
+  it('ScheduleView loads with 1 getState call, preserves drafts & rolls back failed setEnabled, migrates drives on resetPreferences, and swaps drive grid CSS correctly', async () => {
+    const user = userEvent.setup();
+    const { bridge } = await import('./lib/bridge');
+    const getStateSpy = vi.spyOn(bridge.schedule, 'getState');
+    const getProgressSpy = vi.spyOn(bridge.schedule, 'getProgress');
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('ON')).toBeInTheDocument();
+    });
+    getStateSpy.mockClear();
+    getProgressSpy.mockClear();
+
+    await user.click(screen.getByRole('button', { name: /^Schedule$/i }));
+    await screen.findByRole('heading', { name: /Scheduled Preloading/i });
+
+    expect(getProgressSpy).toHaveBeenCalledTimes(0);
+    expect(getStateSpy).toHaveBeenCalledTimes(1);
+    getStateSpy.mockRestore();
+    getProgressSpy.mockRestore();
+
+    // Edit unsaved custom paths draft, then toggle Task Enabled when setEnabled fails -> draft intact & switch rolls back
+    const customPaths = screen.getByLabelText(/Custom Paths/i) as HTMLTextAreaElement;
+    await user.type(customPaths, '\nE:\\UnsavedScheduleDraft');
+    const enableSwitch = screen.getByRole('switch', { name: /Task Enabled/i });
+    expect(enableSwitch).toBeChecked();
+
+    const currentSched = await bridge.schedule.getState();
+    const setEnabledSpy = vi.spyOn(bridge.schedule, 'setEnabled').mockResolvedValueOnce({
+      ok: false,
+      message: 'Task toggle denied.',
+      state: currentSched,
+    });
+    await user.click(enableSwitch);
+    expect((await screen.findAllByText(/Task toggle denied\./i)).length).toBeGreaterThanOrEqual(1);
+    expect(enableSwitch).toBeChecked();
+    expect(customPaths.value).toContain('E:\\UnsavedScheduleDraft');
+    setEnabledSpy.mockRestore();
+
+    // Toggle Drive Selection OFF -> transfers D:\ into Custom Paths, then Reset Display Defaults restores D:\ back into grid
+    await user.click(screen.getByRole('switch', { name: /Enable Drive Selection/i }));
+    expect(customPaths.value).toContain('D:\\');
+    await user.click(screen.getByRole('button', { name: /Reset Display Defaults/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /D:\\/i })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // Check components.css has vertical column-flow and horizontal row-flow fixed
+    expect(componentsCssRaw).toMatch(/\.ds-drive-grid-vertical\s*\{[^}]*grid-auto-flow:\s*column/s);
+    expect(componentsCssRaw).toMatch(/\.ds-drive-grid-horizontal\s*\{[^}]*grid-auto-flow:\s*row/s);
+  });
+
+  it('UpdateModal clears stale progress on close/fail and PreloadView rapid preset clicks discard stale validations', async () => {
+    const user = userEvent.setup();
+    const { bridge } = await import('./lib/bridge');
+    const { PreloadView } = await import('./views/PreloadView');
+
+    render(<App />);
+    // Wait for initial checkForUpdates() mount check to settle before dispatching synthetic update:available
+    await waitFor(() => {
+      expect(screen.getByText('ON')).toBeInTheDocument();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Trigger update:available + update:progress, open UpdateModal, close -> re-open must NOT show stale progress
+    act(() => {
+      dispatchSyntheticBridgeEvent('update:available', {
+        state: 'UpdateAvailable',
+        currentVersion: '3.6.1',
+        latestVersion: '3.7.0',
+        releaseTag: 'v3.7.0',
+        releasePageUrl: 'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/tag/v3.7.0',
+        hasInstallerAsset: true,
+        installerFileName: 'WinThumbsPreloader-Setup-3.7.0.exe',
+        installerSize: 15_728_640,
+        isUpdateAvailable: true,
+      });
+      dispatchSyntheticBridgeEvent('update:progress', { percent: 55, status: 'Downloading 55%...' });
+    });
+
+    await user.click(await screen.findByRole('button', { name: /Update Available/i }));
+    await screen.findByRole('heading', { name: /Application Update/i });
+    expect(screen.getByText('Downloading 55%...')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^Dismiss$/i }));
+    await user.click(await screen.findByRole('button', { name: /Update Available/i }));
+    await screen.findByRole('heading', { name: /Application Update/i });
+    expect(screen.queryByText('Downloading 55%...')).not.toBeInTheDocument();
+
+    // 2. PreloadView rapid preset switching: slow preset A followed immediately by fast preset B keeps only B's queue
+    let resolveSlowA!: (val: Awaited<ReturnType<typeof bridge.preload.validatePaths>>) => void;
+    let resolveFastB!: (val: Awaited<ReturnType<typeof bridge.preload.validatePaths>>) => void;
+    const validateSpy = vi.spyOn(bridge.preload, 'validatePaths')
+      .mockImplementationOnce(() => new Promise((r) => { resolveSlowA = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveFastB = r; }));
+
+    const getStateSpy = vi.spyOn(bridge.preload, 'getState').mockResolvedValueOnce({
+      defaultMultithreaded: true,
+      defaultThreadCount: 0,
+      invalidLaunchPathWarning: null,
+      savedPresets: [
+        { name: 'SlowA', paths: ['C:\\SlowA'], recursive: true, multiThreaded: true, threads: 0, maximumInstances: 0, method: 'Sequentially' },
+        { name: 'FastB', paths: ['D:\\FastB'], recursive: false, multiThreaded: true, threads: 4, maximumInstances: 0, method: 'Sequentially' },
+      ],
+    });
+
+    render(<PreloadView initialLaunchWarning={null} onNotify={vi.fn()} />);
+    const loadButtons = await screen.findAllByRole('button', { name: /^Load$/i });
+    await user.click(loadButtons[0]);
+    await user.click(loadButtons[1]);
+
+    resolveFastB({ items: [{ input: 'D:\\FastB', normalizedPath: 'D:\\FastB', valid: true, isNetwork: false }] });
+    expect(await screen.findByText('D:\\FastB')).toBeInTheDocument();
+
+    resolveSlowA({ items: [{ input: 'C:\\SlowA', normalizedPath: 'C:\\SlowA', valid: true, isNetwork: false }] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText('C:\\SlowA')).not.toBeInTheDocument();
+    expect(screen.getByText('D:\\FastB')).toBeInTheDocument();
+
+    validateSpy.mockRestore();
+    getStateSpy.mockRestore();
+  });
+
+  it('ModalDialog with allowClose={false} sets closedby="none", prevents Escape cancel, and ignores backdrop pointer clicks even when lightDismiss={true}', () => {
+    const onClose = vi.fn();
+    const { container } = render(
+      <ModalDialog
+        open={true}
+        title="Locked Update Dialog"
+        onClose={onClose}
+        allowClose={false}
+        lightDismiss={true}
+      >
+        <p>Installing update...</p>
+      </ModalDialog>
+    );
+
+    const dialog = container.querySelector('dialog') as HTMLDialogElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute('closedby', 'none');
+    expect(
+      within(dialog).getByRole('button', { name: /Close dialog/i })
+    ).toBeDisabled();
+
+    // Escape / cancel event must be prevented
+    const cancelEvent = new Event('cancel', { cancelable: true });
+    dialog.dispatchEvent(cancelEvent);
+    expect(cancelEvent.defaultPrevented).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Backdrop pointer click outside dialog rect must be ignored even if lightDismiss={true}
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({
+      left: 100,
+      right: 400,
+      top: 100,
+      bottom: 300,
+      width: 300,
+      height: 200,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    });
+    dialog.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, clientX: 10, clientY: 10 })
+    );
+    dialog.dispatchEvent(
+      new MouseEvent('pointerup', { bubbles: true, clientX: 10, clientY: 10 })
+    );
+    expect(dialog).toHaveAttribute('open');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('Shell sidebar cache health button keeps Open Cache Manager prefix with live status, size, and bucket count in aria-label', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('ON')).toBeInTheDocument();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const snap = await bridge.cache.getState();
+    const expectedBuckets = snap.buckets.filter((b) => b.sizeBytes > 0).length;
+
+    const healthBtn = await waitFor(() => {
+      const btn = document.querySelector('.ds-sidebar-health') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn?.getAttribute('aria-label')).toContain(snap.explorerSizeFormatted);
+      return btn!;
+    });
+
+    expect(healthBtn.getAttribute('aria-label')).toMatch(/^Open Cache Manager\b/i);
+    expect(healthBtn.getAttribute('aria-label')).toContain('Synced');
+    expect(healthBtn.getAttribute('aria-label')).toContain(`${expectedBuckets} Bucket`);
+
+    // Push resetRecognized: true -> Reset Alert reflected in aria-label
+    act(() => {
+      dispatchSyntheticBridgeEvent('cache:telemetry', {
+        ...snap,
+        resetRecognized: true,
+        explorerSizeFormatted: '120 MB',
+      });
+    });
+    expect(healthBtn.getAttribute('aria-label')).toMatch(/^Open Cache Manager\b/i);
+    expect(healthBtn.getAttribute('aria-label')).toContain('Reset Alert');
+    expect(healthBtn.getAttribute('aria-label')).toContain('120 MB');
+
+    // Push cache:progress -> live percentage reflected in aria-label
+    act(() => {
+      dispatchSyntheticBridgeEvent('cache:progress', {
+        operation: 'backup',
+        percent: 64,
+      });
+    });
+    expect(healthBtn.getAttribute('aria-label')).toMatch(/^Open Cache Manager\b/i);
+    expect(healthBtn.getAttribute('aria-label')).toContain('64%');
+  });
+
+  it('LiveAnnouncer mounts fresh keyed <span> nodes on duplicate identical polite & assertive notify(...) calls and ToastRegion has role="region"', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Settings$/i }));
+    await user.click(await screen.findByRole('tab', { name: /^Extensions$/i }));
+
+    const formatBtn = await screen.findByRole('button', { name: /Format Now/i });
+    await user.click(formatBtn);
+
+    const politeRegion = document.querySelector(
+      '[role="status"][aria-live="polite"].visually-hidden'
+    ) as HTMLElement | null;
+    expect(politeRegion).not.toBeNull();
+    const firstPoliteSpan = await waitFor(() => {
+      const span = politeRegion!.querySelector('span');
+      expect(span).not.toBeNull();
+      expect(span).toHaveTextContent('Extensions formatted.');
+      return span!;
+    });
+
+    // ToastRegion uses role="region" with accessible label Notifications
+    expect(
+      screen.getByRole('region', { name: /Notifications/i })
+    ).toBeInTheDocument();
+
+    // Duplicate identical polite notification -> fresh <span> node mounted
+    await user.click(formatBtn);
+    await waitFor(() => {
+      const secondPoliteSpan = politeRegion!.querySelector('span');
+      expect(secondPoliteSpan).not.toBeNull();
+      expect(secondPoliteSpan).toHaveTextContent('Extensions formatted.');
+      expect(secondPoliteSpan).not.toBe(firstPoliteSpan);
+    });
+
+    // Duplicate identical assertive (error) notification -> fresh <span> node in alert live region
+    const saveSpy = vi
+      .spyOn(bridge.settings, 'saveExtensions')
+      .mockRejectedValue(new Error('Disk write protected.'));
+    const saveBtn = screen.getByRole('button', { name: /Save Extensions/i });
+    await user.click(saveBtn);
+
+    const assertiveRegion = document.querySelector(
+      '[role="alert"][aria-live="assertive"].visually-hidden'
+    ) as HTMLElement | null;
+    expect(assertiveRegion).not.toBeNull();
+    const firstAssertiveSpan = await waitFor(() => {
+      const span = assertiveRegion!.querySelector('span');
+      expect(span).not.toBeNull();
+      expect(span).toHaveTextContent('Disk write protected.');
+      return span!;
+    });
+
+    await user.click(saveBtn);
+    await waitFor(() => {
+      const secondAssertiveSpan = assertiveRegion!.querySelector('span');
+      expect(secondAssertiveSpan).not.toBeNull();
+      expect(secondAssertiveSpan).toHaveTextContent('Disk write protected.');
+      expect(secondAssertiveSpan).not.toBe(firstAssertiveSpan);
+    });
+    saveSpy.mockRestore();
+
+    // Direct ToastRegion check
+    const { unmount } = render(
+      <ToastRegion
+        toasts={[{ id: 't-1', tone: 'info', message: 'Direct toast' }]}
+        onDismiss={vi.fn()}
+      />
+    );
+    expect(screen.getAllByRole('region', { name: /Notifications/i }).length).toBeGreaterThanOrEqual(1);
+    unmount();
+  });
+
+  it('defines WCAG 2.2 AA --ds-control-border contrast tokens, applies them to inputs/switches, and restores .ds-title:focus-visible ring', () => {
+    expect(tokensCssRaw).toMatch(/--ds-control-border:\s*#767676\s*;/i);
+    expect(tokensCssRaw).toMatch(/--ds-control-border:\s*#64748b\s*;/i);
+
+    expect(componentsCssRaw).toMatch(
+      /\.ds-input,\s*\.ds-select,\s*\.ds-textarea\s*\{[^}]*border:\s*1px solid var\(--ds-control-border\)/s
+    );
+    expect(componentsCssRaw).toMatch(
+      /\.ds-switch-input\s*\{[^}]*border:\s*1px solid var\(--ds-control-border\)/s
+    );
+
+    expect(componentsCssRaw).not.toMatch(/\.ds-title:focus\s*\{[^}]*outline:\s*none/s);
+    expect(componentsCssRaw).toMatch(
+      /\.ds-title:focus:not\(:focus-visible\)\s*\{[^}]*outline:\s*none/s
+    );
+    expect(componentsCssRaw).toMatch(
+      /\.ds-title:focus-visible\s*\{[^}]*outline:/s
+    );
   });
 });

@@ -221,19 +221,20 @@ export function CodecsView({
             disabled={!bundleOk || busyAction !== null}
             onClick={() => requestApply(false)}
           >
-            <span>Apply Selection</span>
+            {isElevated && <Shield size={14} strokeWidth={2} aria-hidden="true" />}
+            <span>{isElevated ? 'Apply System-Wide (HKLM)' : 'Apply Selection'}</span>
           </Button>
-          <Button
-            variant="secondary"
-            loading={busyAction === 'elevateApply'}
-            disabled={!bundleOk || busyAction !== null}
-            onClick={() => requestApply(!isElevated)}
-          >
-            <Shield size={14} strokeWidth={2} aria-hidden="true" />
-            <span>
-              {isElevated ? 'Apply System-Wide (HKLM)' : 'Elevate & Apply (UAC)'}
-            </span>
-          </Button>
+          {!isElevated && (
+            <Button
+              variant="secondary"
+              loading={busyAction === 'elevateApply'}
+              disabled={!bundleOk || busyAction !== null}
+              onClick={() => requestApply(true)}
+            >
+              <Shield size={14} strokeWidth={2} aria-hidden="true" />
+              <span>Elevate &amp; Apply (UAC)</span>
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -376,14 +377,18 @@ export function CodecsView({
                     {family.description}
                   </p>
 
-                  <div className="ds-ext-chips" aria-label="Supported extensions">
+                  <div
+                    className="ds-ext-chips"
+                    role="list"
+                    aria-label="Supported extensions"
+                  >
                     {family.extensions.slice(0, 8).map((ext) => (
-                      <span key={ext} className="ds-ext-chip">
+                      <span key={ext} role="listitem" className="ds-ext-chip">
                         {ext}
                       </span>
                     ))}
                     {family.extensions.length > 8 && (
-                      <span className="ds-ext-chip">
+                      <span role="listitem" className="ds-ext-chip">
                         +{family.extensions.length - 8} more
                       </span>
                     )}

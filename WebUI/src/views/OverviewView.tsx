@@ -9,6 +9,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
+import { useCacheTelemetry } from '../contexts/CacheTelemetryContext';
 import { resolveDroppedPreloadPaths } from '../lib/dropPaths';
 import type {
   CacheProgressEvent,
@@ -25,15 +26,15 @@ import { ConfirmDialog } from '../components/ui/ModalDialog';
 import { StatusPill } from '../components/ui/StatusPill';
 
 export interface OverviewViewProps {
-  cacheSnapshot: CacheSnapshot | null;
-  cacheProgress: CacheProgressEvent | null;
+  cacheSnapshot?: CacheSnapshot | null;
+  cacheProgress?: CacheProgressEvent | null;
   codecsState: CodecsStateDto | null;
   optimizerState: OptimizerStateDto | null;
   scheduleState: ScheduleState | null;
   scheduleExecution?: ScheduleExecutionStatus | null;
   preloadQueueCount: number;
   onStagePreloadItems: (items: PreloadPathValidationItem[]) => void;
-  onCacheSnapshotUpdated: (next: CacheSnapshot) => void;
+  onCacheSnapshotUpdated?: (next: CacheSnapshot) => void;
   onNavigate: (view: ViewId) => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -55,8 +56,8 @@ function formatLastBackupShort(iso: string | null): string {
 }
 
 export function OverviewView({
-  cacheSnapshot,
-  cacheProgress,
+  cacheSnapshot: cacheSnapshotProp,
+  cacheProgress: cacheProgressProp,
   codecsState,
   optimizerState,
   scheduleState,
@@ -67,6 +68,12 @@ export function OverviewView({
   onNavigate,
   onNotify,
 }: OverviewViewProps) {
+  const telemetry = useCacheTelemetry();
+  const cacheSnapshot =
+    cacheSnapshotProp !== undefined ? cacheSnapshotProp : telemetry.cacheSnapshot;
+  const cacheProgress =
+    cacheProgressProp !== undefined ? cacheProgressProp : telemetry.cacheProgress;
+  const handleSnapshotUpdated = onCacheSnapshotUpdated ?? telemetry.setCacheSnapshot;
   const [busyAction, setBusyAction] = useState<'backup' | 'restore' | null>(null);
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -97,7 +104,7 @@ export function OverviewView({
     try {
       const res = await action();
       if (res.snapshot) {
-        onCacheSnapshotUpdated(res.snapshot);
+        handleSnapshotUpdated(res.snapshot);
       }
       onNotify(res.ok ? 'info' : 'error', res.message);
     } catch (err) {

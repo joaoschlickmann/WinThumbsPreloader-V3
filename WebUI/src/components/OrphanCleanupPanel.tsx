@@ -231,6 +231,13 @@ export function OrphanCleanupPanel({
     try {
       const res = await bridge.cache.startOrphanAnalysis();
       updateStatus(res.status);
+      if (!res.started) {
+        onNotify(
+          'warning',
+          res.status.message || 'Another cache or orphan maintenance job is already running.'
+        );
+        return;
+      }
       if (
         res.status.state === 'completed' ||
         res.status.state === 'failed' ||
@@ -247,6 +254,13 @@ export function OrphanCleanupPanel({
     try {
       const res = await bridge.cache.startCatalogIndex();
       updateStatus(res.status);
+      if (!res.started) {
+        onNotify(
+          'warning',
+          res.status.message || 'Another cache or orphan maintenance job is already running.'
+        );
+        return;
+      }
       if (
         res.status.state === 'completed' ||
         res.status.state === 'failed' ||
@@ -283,6 +297,13 @@ export function OrphanCleanupPanel({
         syncBackupAfterClean: syncBackup,
       });
       updateStatus(res.status);
+      if (!res.started) {
+        onNotify(
+          'warning',
+          res.status.message || 'Another cache or orphan maintenance job is already running.'
+        );
+        return;
+      }
       if (
         res.status.state === 'completed' ||
         res.status.state === 'failed' ||
@@ -354,8 +375,10 @@ export function OrphanCleanupPanel({
     try {
       const res = await bridge.cache.deleteOrphanSchedule();
       setSchedule(res.state);
-      setSchedEnabled(false);
-      scheduleDirtyRef.current = false;
+      if (res.ok) {
+        setSchedEnabled(false);
+        scheduleDirtyRef.current = false;
+      }
       onNotify(res.ok ? 'info' : 'error', res.message);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to remove orphan schedule.');
@@ -364,16 +387,19 @@ export function OrphanCleanupPanel({
     }
   };
 
-  const reclaimableTargetFormatted = analysis
-    ? includeLegacy
-      ? analysis.withLegacyReclaimableFormatted
-      : analysis.defaultReclaimableFormatted
-    : '0.00 MB';
+  const hasValidAnalysis = Boolean(analysis && analysis.valid);
+  const reclaimableTargetFormatted =
+    hasValidAnalysis && analysis
+      ? includeLegacy
+        ? analysis.withLegacyReclaimableFormatted
+        : analysis.defaultReclaimableFormatted
+      : '0.00 MB';
 
-  const removableTargetCount = analysis
-    ? analysis.confirmedOrphanCount +
-      (includeLegacy ? analysis.unattributedLegacyCount : 0)
-    : 0;
+  const removableTargetCount =
+    hasValidAnalysis && analysis
+      ? analysis.confirmedOrphanCount +
+        (includeLegacy ? analysis.unattributedLegacyCount : 0)
+      : 0;
 
   return (
     <>
@@ -446,6 +472,19 @@ export function OrphanCleanupPanel({
                 value={effectiveStatus.percent}
                 aria-label={effectiveStatus.phase || 'Orphan cleanup progress'}
               />
+            </div>
+          )}
+
+          {analysis && !analysis.valid && (
+            <div className="ds-alert" role="alert">
+              <div className="ds-alert-body">
+                <AlertTriangle size={16} strokeWidth={2} aria-hidden="true" />
+                <span>
+                  <strong>Orphan analysis failed:</strong>{' '}
+                  {analysis.failureReason ||
+                    'Unable to inspect thumbnail cache safely.'}
+                </span>
+              </div>
             </div>
           )}
 
@@ -608,6 +647,7 @@ export function OrphanCleanupPanel({
               <span className="ds-label">Cleanup Mode</span>
               <SegmentedControl<OrphanCleanupMode>
                 ariaLabel="Orphan cleanup mode"
+                disabled={disabled || isJobRunning}
                 value={cleanupMode}
                 onChange={setCleanupMode}
                 options={[
@@ -653,7 +693,7 @@ export function OrphanCleanupPanel({
                     : lastClean.failureReason ||
                       lastClean.message ||
                       'Orphan cleanup failed.'
-                  : analysis
+                  : hasValidAnalysis
                     ? `Ready to ${cleanupMode === 'compact' ? 'compact' : 'logically evict'} ${removableTargetCount.toLocaleString('en-US')} target entries (${reclaimableTargetFormatted} estimated savings).`
                     : `Ready to analyze and ${cleanupMode === 'compact' ? 'compact' : 'logically evict'} confirmed orphaned entries safely.`}
               </div>
@@ -678,9 +718,9 @@ export function OrphanCleanupPanel({
                   Scheduled Orphan Cleanup
                 </h3>
               </div>
-              <StatusPill tone={schedule?.taskExists && schedEnabled ? 'ok' : 'neutral'}>
+              <StatusPill tone={schedule?.taskExists && schedule.enabled ? 'ok' : 'neutral'}>
                 {schedule?.taskExists
-                  ? schedEnabled
+                  ? schedule.enabled
                     ? `Enabled (${schedule.nextRunTimeText})`
                     : 'Disabled'
                   : 'Not Scheduled'}
@@ -752,6 +792,7 @@ export function OrphanCleanupPanel({
                     </label>
                     <DraftNumberInput
                       id={schedHourId}
+                      className="ds-input"
                       disabled={schedBusy}
                       value={schedHour}
                       min={0}
@@ -768,6 +809,7 @@ export function OrphanCleanupPanel({
                     </label>
                     <DraftNumberInput
                       id={schedMinId}
+                      className="ds-input"
                       disabled={schedBusy}
                       value={schedMinute}
                       min={0}
@@ -814,6 +856,7 @@ export function OrphanCleanupPanel({
                   </label>
                   <DraftNumberInput
                     id={schedDomId}
+                    className="ds-input"
                     disabled={schedBusy}
                     value={schedDayOfMonth}
                     min={1}
@@ -887,7 +930,7 @@ export function OrphanCleanupPanel({
             : 'Clean confirmed orphaned thumbnails?'
         }
         description={
-          !analysis
+          !hasValidAnalysis || !analysis
             ? cleanupMode === 'compact'
               ? `WinThumbsPreloader will run a live safety analysis, stop Windows Explorer briefly, and swap compacted thumbcache_*.db files while strictly preserving disconnected USB and offline network drives.${includeLegacy ? ' WARNING: Unattributed legacy entries will also be removed.' : ''}`
               : `WinThumbsPreloader will run a live safety analysis and logically evict confirmed orphans inside thumbcache_idx.db while strictly preserving disconnected USB and offline network drives.`

@@ -2,12 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { bridge, subscribe } from './lib/bridge';
 import type {
   BootstrapData,
-  CacheProgressEvent,
-  CacheResetEvent,
-  CacheSnapshot,
   CodecsStateDto,
   OptimizerStateDto,
-  OrphanJobStatusDto,
   PreloadPathValidationItem,
   ScheduleExecutionStatus,
   ScheduleState,
@@ -15,10 +11,14 @@ import type {
   UpdateStatusDto,
   ViewId,
 } from './lib/types';
+import { CacheTelemetryProvider } from './contexts/CacheTelemetryContext';
 import { useTheme } from './hooks/useTheme';
 import { Shell } from './components/Shell';
 import { UpdateModal } from './components/UpdateModal';
-import { LiveAnnouncer } from './components/ui/LiveAnnouncer';
+import {
+  LiveAnnouncer,
+  type LiveAnnouncement,
+} from './components/ui/LiveAnnouncer';
 import { ToastRegion, type ToastItem } from './components/ui/ToastRegion';
 import { OverviewView } from './views/OverviewView';
 import { PreloadView } from './views/PreloadView';
@@ -41,11 +41,6 @@ const VIEW_TITLES: Record<ViewId, string> = {
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
   const [activeView, setActiveView] = useState<ViewId>('overview');
-  const [cacheSnapshot, setCacheSnapshot] = useState<CacheSnapshot | null>(null);
-  const [orphanStatus, setOrphanStatus] = useState<OrphanJobStatusDto | null>(null);
-  const [cacheProgress, setCacheProgress] = useState<CacheProgressEvent | null>(
-    null
-  );
   const [codecsState, setCodecsState] = useState<CodecsStateDto | null>(null);
   const [optimizerState, setOptimizerState] =
     useState<OptimizerStateDto | null>(null);
@@ -61,11 +56,11 @@ export function App() {
   const [launchWarningDismissed, setLaunchWarningDismissed] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [politeMessage, setPoliteMessage] = useState('');
-  const [assertiveMessage, setAssertiveMessage] = useState('');
-  const progressClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null
-  );
+  const [politeAnnouncement, setPoliteAnnouncement] =
+    useState<LiveAnnouncement | null>(null);
+  const [assertiveAnnouncement, setAssertiveAnnouncement] =
+    useState<LiveAnnouncement | null>(null);
+  const announceSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   );
@@ -77,10 +72,12 @@ export function App() {
     (tone: 'info' | 'warning' | 'error', message: string) => {
       const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
       setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+      const seq = ++announceSeqRef.current;
+      const announcement: LiveAnnouncement = { id: seq, text: message };
       if (tone === 'error') {
-        setAssertiveMessage(message);
+        setAssertiveAnnouncement(announcement);
       } else {
-        setPoliteMessage(message);
+        setPoliteAnnouncement(announcement);
       }
       const timerId = setTimeout(() => {
         toastTimersRef.current.delete(id);
@@ -107,9 +104,6 @@ export function App() {
         clearTimeout(t);
       }
       timers.clear();
-      if (progressClearTimerRef.current) {
-        clearTimeout(progressClearTimerRef.current);
-      }
     };
   }, []);
 
@@ -122,21 +116,16 @@ export function App() {
 
     Promise.allSettled([
       bridge.getBootstrap(),
-      bridge.cache.getState(),
       bridge.codecs.getState(),
       bridge.optimizer.getState(),
       bridge.schedule.getState(),
-      bridge.cache.getOrphanStatus(),
-    ]).then(([bootRes, cacheRes, codecsRes, optimizerRes, scheduleRes, orphanRes]) => {
+    ]).then(([bootRes, codecsRes, optimizerRes, scheduleRes]) => {
       if (!active) return;
       if (bootRes.status === 'fulfilled') {
         const b = bootRes.value;
         setBootstrap(b);
         setActiveView(b.initialView || 'overview');
         syncBootstrapTheme(b.theme);
-      }
-      if (cacheRes.status === 'fulfilled') {
-        setCacheSnapshot(cacheRes.value);
       }
       if (codecsRes.status === 'fulfilled') {
         setCodecsState(codecsRes.value);
@@ -149,9 +138,6 @@ export function App() {
         if (scheduleRes.value.executionStatus) {
           setScheduleExecution(scheduleRes.value.executionStatus);
         }
-      }
-      if (orphanRes.status === 'fulfilled') {
-        setOrphanStatus(orphanRes.value);
       }
     });
 
@@ -177,41 +163,6 @@ export function App() {
           setActiveView(payload.view);
         }
       }),
-      subscribe<CacheSnapshot>('cache:telemetry', (snap) => {
-        if (snap) {
-          setCacheSnapshot(snap);
-        }
-      }),
-      subscribe<OrphanJobStatusDto>('cache:orphanProgress', (ev) => {
-        if (ev) {
-          setOrphanStatus(ev);
-        }
-      }),
-      subscribe<CacheProgressEvent>('cache:progress', (ev) => {
-        if (!ev) return;
-        if (progressClearTimerRef.current) {
-          clearTimeout(progressClearTimerRef.current);
-          progressClearTimerRef.current = null;
-        }
-        if (ev.done || ev.percent >= 100) {
-          setCacheProgress(ev.done && ev.percent >= 100 ? null : ev);
-          if (!ev.done) {
-            progressClearTimerRef.current = setTimeout(() => {
-              setCacheProgress(null);
-            }, 600);
-          }
-          return;
-        }
-        setCacheProgress(ev);
-      }),
-      subscribe<CacheResetEvent>('cache:resetDetected', (ev) => {
-        if (!ev) return;
-        notify(ev.autoRestored && ev.restoreSucceeded ? 'info' : 'warning', ev.message);
-        void bridge.cache
-          .getState()
-          .then((snap) => setCacheSnapshot(snap))
-          .catch(() => {});
-      }),
       subscribe<ScheduleExecutionStatus>('schedule:progress', (status) => {
         if (status) {
           setScheduleExecution(status);
@@ -229,11 +180,8 @@ export function App() {
       for (const unsub of unsubs) {
         unsub();
       }
-      if (progressClearTimerRef.current) {
-        clearTimeout(progressClearTimerRef.current);
-      }
     };
-  }, [notify]);
+  }, []);
 
   const activeCodecsCount = (codecsState?.families ?? []).filter(
     (f) => f.isEnabled || f.isPartiallyEnabled
@@ -278,10 +226,10 @@ export function App() {
   }, []);
 
   return (
-    <>
+    <CacheTelemetryProvider onNotify={notify}>
       <LiveAnnouncer
-        politeMessage={politeMessage}
-        assertiveMessage={assertiveMessage}
+        politeAnnouncement={politeAnnouncement}
+        assertiveAnnouncement={assertiveAnnouncement}
       />
 
       <Shell
@@ -294,8 +242,6 @@ export function App() {
         onToggleTheme={() =>
           void setTheme(effectiveTheme === 'dark' ? 'light' : 'dark')
         }
-        cacheSnapshot={cacheSnapshot}
-        cacheProgress={cacheProgress}
         stagedQueueCount={preloadQueue.length}
         activeCodecsCount={activeCodecsCount}
         totalCodecsCount={totalCodecsCount}
@@ -310,15 +256,12 @@ export function App() {
       >
         {activeView === 'overview' && (
           <OverviewView
-            cacheSnapshot={cacheSnapshot}
-            cacheProgress={cacheProgress}
             codecsState={codecsState}
             optimizerState={optimizerState}
             scheduleState={scheduleState}
             scheduleExecution={scheduleExecution}
             preloadQueueCount={preloadQueue.length}
             onStagePreloadItems={mergePreloadItems}
-            onCacheSnapshotUpdated={setCacheSnapshot}
             onNavigate={setActiveView}
             onNotify={notify}
           />
@@ -336,17 +279,7 @@ export function App() {
             onNotify={notify}
           />
         )}
-        {activeView === 'cache' && (
-          <CacheView
-            snapshot={cacheSnapshot}
-            progress={cacheProgress}
-            orphanStatus={orphanStatus}
-            onOrphanStatusUpdated={setOrphanStatus}
-            onSnapshotUpdated={setCacheSnapshot}
-            onClearProgress={() => setCacheProgress(null)}
-            onNotify={notify}
-          />
-        )}
+        {activeView === 'cache' && <CacheView onNotify={notify} />}
         {activeView === 'schedule' && (
           <ScheduleView
             executionStatus={scheduleExecution}
@@ -390,9 +323,10 @@ export function App() {
         updateStatus={updateStatus}
         progress={updateProgress}
         onStatusUpdated={setUpdateStatus}
+        onClearProgress={() => setUpdateProgress(null)}
         onClose={() => setUpdateModalOpen(false)}
       />
-    </>
+    </CacheTelemetryProvider>
   );
 }
 export default App;

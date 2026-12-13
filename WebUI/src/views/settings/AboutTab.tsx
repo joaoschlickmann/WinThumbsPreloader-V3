@@ -185,6 +185,20 @@ export function AboutTab({
     }
   };
 
+  const handleOpenExternalUrl = async (url: string) => {
+    try {
+      const res = await bridge.openExternalUrl(url);
+      if (!res.ok) {
+        onNotify('error', 'Failed to open external link.');
+      }
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Failed to open external link.'
+      );
+    }
+  };
+
   return (
     <div className="ds-stack-md">
       <div className="ds-grid-2">
@@ -217,7 +231,7 @@ export function AboutTab({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void bridge.openExternalUrl(about.projectUrl)}
+              onClick={() => void handleOpenExternalUrl(about.projectUrl)}
             >
               <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
               <span>GitHub Repository</span>
@@ -225,7 +239,7 @@ export function AboutTab({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => void bridge.openExternalUrl(RELEASES_URL)}
+              onClick={() => void handleOpenExternalUrl(RELEASES_URL)}
             >
               <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
               <span>View Releases</span>
@@ -286,7 +300,7 @@ export function AboutTab({
                 variant="secondary"
                 size="sm"
                 onClick={() =>
-                  void bridge.openExternalUrl(
+                  void handleOpenExternalUrl(
                     credit.author === 'João Schlickmann'
                       ? about.projectUrl || credit.url
                       : credit.url

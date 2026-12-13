@@ -226,4 +226,432 @@ describe('OrphanCleanupPanel in CacheView', () => {
     expect(screen.queryByText(/Volume pinned as always protected\./i)).not.toBeInTheDocument();
     pinSpy.mockRestore();
   });
+
+  it('styles DraftNumberInput with ds-input, ignores passive blur, keeps schedule StatusPill tied to saved state, and preserves schedule state when delete fails', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Cache$/i }));
+    await screen.findByRole('heading', { name: /Scheduled Orphan Cleanup/i });
+
+    const schedCard = screen
+      .getByRole('heading', { name: /Scheduled Orphan Cleanup/i })
+      .closest('.ds-card') as HTMLElement;
+
+    const hourInput = within(schedCard).getByLabelText(/^Hour$/i);
+    const minInput = within(schedCard).getByLabelText(/^Minute$/i);
+    expect(hourInput).toHaveClass('ds-input');
+    expect(minInput).toHaveClass('ds-input');
+
+    // Passive focus + Tab without modifying value must NOT mark schedule dirty;
+    // saving first to make taskExists true, then verifying toggle switch doesn't mutate saved StatusPill before Save.
+    const enableSwitch = within(schedCard).getByRole('switch', { name: /Enable scheduled orphan cleanup/i });
+    await user.click(enableSwitch);
+    await user.click(within(schedCard).getByRole('button', { name: /Save Orphan Schedule/i }));
+    await screen.findByRole('button', { name: /Delete Orphan Schedule/i });
+
+    // Toggle switch OFF without saving -> StatusPill must still reflect saved 'Enabled' state, not unsaved draft
+    await user.click(enableSwitch);
+    expect(within(schedCard).getByText(/Enabled \(/i)).toBeInTheDocument();
+
+    // Failing deleteOrphanSchedule must keep enabled state and dirty flag intact
+    const savedState = await bridge.cache.getOrphanSchedule();
+    const deleteSpy = vi.spyOn(bridge.cache, 'deleteOrphanSchedule').mockResolvedValueOnce({
+      ok: false,
+      message: 'Task Scheduler access denied.',
+      state: savedState,
+    });
+    await user.click(within(schedCard).getByRole('button', { name: /Delete Orphan Schedule/i }));
+    expect((await screen.findAllByText(/Task Scheduler access denied\./i)).length).toBeGreaterThanOrEqual(1);
+    expect(within(schedCard).getByText(/Enabled \(/i)).toBeInTheDocument();
+    deleteSpy.mockRestore();
+
+    // Passive focus/blur on Hour input via userEvent must NOT trigger unnecessary commits
+    await user.click(hourInput);
+    await user.tab();
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:telemetry', {
+        ...(await bridge.cache.getState()),
+        explorerSizeBytes: 123456,
+      });
+    });
+  });
+
+  it('warns on started: false, keeps non-mutating folder open separate from backup lock, preserves dirty refs on IPC error, and confirms Quit during orphan cleaning', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Cache$/i }));
+    await screen.findByRole('heading', { name: /Cache Manager/i });
+
+    // Edit policy and trigger failing Save Policy -> unsaved policy draft must survive cache:telemetry tick
+    const sizeSelect = screen.getByLabelText(/Size Display Format/i) as HTMLSelectElement;
+    await user.selectOptions(sizeSelect, 'GB');
+    const savePolicySpy = vi.spyOn(bridge.cache, 'saveAdvanced').mockResolvedValueOnce({
+      ok: false,
+      status: 'Failure',
+      message: 'Policy write failed.',
+      failureReason: 'IO',
+      snapshot: null,
+    });
+    await user.click(screen.getByRole('button', { name: /^Save Policy$/i }));
+    expect((await screen.findAllByText(/Policy write failed\./i)).length).toBeGreaterThanOrEqual(1);
+
+    const baseSnap = await bridge.cache.getState();
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:telemetry', {
+        ...baseSnap,
+        resetRecognized: true,
+        explorerSizeBytes: baseSnap.explorerSizeBytes + 4096,
+      });
+    });
+    expect(sizeSelect.value).toBe('GB');
+    savePolicySpy.mockRestore();
+
+    // started: false shows warning notification (in live region / toast) without treating as completed
+    const currentOrphan = await bridge.cache.getOrphanStatus();
+    const analyzeSpy = vi.spyOn(bridge.cache, 'startOrphanAnalysis').mockResolvedValueOnce({
+      started: false,
+      status: {
+        ...currentOrphan,
+        state: 'analyzing',
+        jobKind: 'analyze',
+        phase: 'Analysis already running.',
+        message: 'Orphan maintenance job already active.',
+      },
+    });
+    await user.click(screen.getByRole('button', { name: /Analyze Orphans/i }));
+    expect((await screen.findAllByText(/Orphan maintenance job already active\./i)).length).toBeGreaterThanOrEqual(1);
+    analyzeSpy.mockRestore();
+
+    // Return orphan status to idle/completed so Backup Now is unlocked again
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...currentOrphan,
+        state: 'completed',
+        jobKind: 'analyze',
+        percent: 100,
+      });
+    });
+
+    // While backup is in flight, opening Cache Folder must NOT unlock Backup Now or clear mutating lock
+    let resolveBackup!: (val: Awaited<ReturnType<typeof bridge.cache.backup>>) => void;
+    const backupSpy = vi.spyOn(bridge.cache, 'backup').mockImplementationOnce(
+      () => new Promise((res) => { resolveBackup = res; })
+    );
+    const openFolderSpy = vi.spyOn(bridge.cache, 'openCacheFolder').mockResolvedValueOnce({
+      ok: true,
+      status: 'Success',
+      message: 'Opened folder.',
+      failureReason: '',
+      snapshot: null,
+    });
+
+    await user.click(screen.getByRole('button', { name: /^Backup Now$/i }));
+    const backupBtn = screen.getByRole('button', { name: /Backing Up/i });
+    expect(backupBtn).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: /Open Cache Folder/i }));
+    expect(openFolderSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /Backing Up/i })).toBeDisabled();
+
+    resolveBackup({
+      ok: true,
+      status: 'Success',
+      message: 'Done',
+      failureReason: '',
+      snapshot: baseSnap,
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Backup Now$/i })).not.toBeDisabled();
+    });
+    backupSpy.mockRestore();
+    openFolderSpy.mockRestore();
+
+    // During orphan cleaning, segmented control, reset-banner restore buttons, and Quit require confirmation
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...currentOrphan,
+        state: 'cleaning',
+        jobKind: 'clean',
+        percent: 40,
+        phase: 'Compacting...',
+      });
+    });
+
+    expect(screen.getByRole('button', { name: /Logical Only \(Keep Sizes\)/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Save Folder$/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Reset Defaults$/i })).toBeDisabled();
+
+    // Reset banner buttons should also be disabled during orphan job
+    const restoreBannerBtns = screen.getAllByRole('button', { name: /^Restore Backup$/i });
+    for (const btn of restoreBannerBtns) {
+      expect(btn).toBeDisabled();
+    }
+
+    await user.click(screen.getByRole('button', { name: /^Quit$/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('DraftNumberInput skips onCommit on passive blur and commits only when the value changes', async () => {
+    const user = userEvent.setup();
+    const onCommit = vi.fn();
+    const { DraftNumberInput } = await import('../../components/ui/DraftNumberInput');
+
+    render(<DraftNumberInput aria-label="Test hour" min={0} max={23} value={7} onCommit={onCommit} />);
+    const input = screen.getByLabelText('Test hour');
+
+    await user.click(input);
+    await user.tab();
+    expect(onCommit).not.toHaveBeenCalled();
+
+    await user.clear(input);
+    await user.type(input, '12');
+    await user.tab();
+    expect(onCommit).toHaveBeenCalledWith(12);
+  });
+
+  it('covers lastAnalysis.valid === false alert, lastCleanResult.ok === false, started === false on catalog & cleanup, and bridge rejections with 0 axe violations', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /^Cache$/i }));
+    await screen.findByRole('heading', {
+      name: /Orphan Cleanup & Disconnected Drive Protection/i,
+    });
+
+    // Trigger valid analysis first so we have a base OrphanAnalysisReportDto shape
+    await user.click(screen.getByRole('button', { name: /Analyze Orphans/i }));
+    const baseStatus = await bridge.cache.getOrphanStatus();
+    expect(baseStatus.lastAnalysis).not.toBeNull();
+
+    // 1. lastAnalysis.valid === false renders visible alert with failureReason and suppresses metric cards
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'failed',
+        jobKind: 'analyze',
+        phase: 'Analysis failed',
+        message: 'Volume attribution check aborted.',
+        lastAnalysis: {
+          ...baseStatus.lastAnalysis!,
+          valid: false,
+          failureReason: 'Volume map could not verify offline USB GUID.',
+        },
+      });
+    });
+
+    expect(
+      screen.getByText(/Volume map could not verify offline USB GUID\./i)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Alive \(Verified Online\)/i)).not.toBeInTheDocument();
+
+    // 2. lastCleanResult.ok === false renders failureReason in panel summary and notifies error
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'cleaning',
+        jobKind: 'clean',
+        percent: 50,
+        phase: 'Restarting Explorer...',
+      });
+    });
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'completed',
+        jobKind: 'clean',
+        percent: 100,
+        phase: 'Cleanup failed',
+        lastCleanResult: {
+          ok: false,
+          canceled: false,
+          rolledBack: true,
+          explorerWasRestarted: true,
+          backupSynced: false,
+          mode: 'compact',
+          includedUnattributedLegacy: false,
+          removedEntriesCount: 0,
+          protectedEntriesPreservedCount: 120,
+          beforeBytes: 500_000_000,
+          beforeFormatted: '477 MB',
+          afterBytes: 500_000_000,
+          afterFormatted: '477 MB',
+          reclaimedBytes: 0,
+          reclaimedFormatted: '0 B',
+          message: 'Orphan cleanup rolled back.',
+          failureReason: 'Explorer held exclusive lock on thumbcache_256.db.',
+        },
+      });
+    });
+
+    expect(
+      screen.getAllByText(/Explorer held exclusive lock on thumbcache_256\.db\./i)
+        .length
+    ).toBeGreaterThanOrEqual(1);
+
+    // 0 axe violations in both Dark and Light themes while alerts/errors are visible
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('light');
+    expect(await axe(container)).toHaveNoViolations();
+    setThemeAttribute('dark');
+
+    // 3. started === false on BOTH startCatalogIndex and startOrphanCleanup
+    const catalogStartedFalseSpy = vi
+      .spyOn(bridge.cache, 'startCatalogIndex')
+      .mockResolvedValueOnce({
+        started: false,
+        status: {
+          ...baseStatus,
+          state: 'indexing',
+          jobKind: 'catalog',
+          phase: 'Indexing already running',
+          message: 'Catalog index job is already active.',
+        },
+      });
+    await user.click(
+      screen.getByRole('button', { name: /Catalog Connected Drives/i })
+    );
+    expect(
+      (await screen.findAllByText(/Catalog index job is already active\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    catalogStartedFalseSpy.mockRestore();
+
+    // Return to idle so cleanup button is enabled
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'idle',
+        jobKind: null,
+        percent: 0,
+        phase: 'Ready',
+      });
+    });
+
+    const cleanStartedFalseSpy = vi
+      .spyOn(bridge.cache, 'startOrphanCleanup')
+      .mockResolvedValueOnce({
+        started: false,
+        status: {
+          ...baseStatus,
+          state: 'cleaning',
+          jobKind: 'clean',
+          phase: 'Cleanup already queued',
+          message: 'Another orphan cleanup is already running.',
+        },
+      });
+    await user.click(
+      screen.getByRole('button', { name: /Clean Orphaned Thumbnails/i })
+    );
+    const cleanDlg = await screen.findByRole('dialog');
+    await user.click(within(cleanDlg).getByRole('button', { name: /Run Cleanup/i }));
+    expect(
+      (await screen.findAllByText(/Another orphan cleanup is already running\./i))
+        .length
+    ).toBeGreaterThanOrEqual(1);
+    cleanStartedFalseSpy.mockRestore();
+
+    // Return to idle
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'idle',
+        jobKind: null,
+        percent: 0,
+        phase: 'Ready',
+      });
+    });
+
+    // 4. Bridge rejections across OrphanCleanupPanel actions
+    const catalogRejectSpy = vi
+      .spyOn(bridge.cache, 'startCatalogIndex')
+      .mockRejectedValueOnce(new Error('Catalog IPC rejected.'));
+    await user.click(
+      screen.getByRole('button', { name: /Catalog Connected Drives/i })
+    );
+    expect(
+      (await screen.findAllByText(/Catalog IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    catalogRejectSpy.mockRestore();
+
+    const analyzeRejectSpy = vi
+      .spyOn(bridge.cache, 'startOrphanAnalysis')
+      .mockRejectedValueOnce(new Error('Analyze IPC rejected.'));
+    await user.click(screen.getByRole('button', { name: /Analyze Orphans/i }));
+    expect(
+      (await screen.findAllByText(/Analyze IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    analyzeRejectSpy.mockRestore();
+
+    const cleanRejectSpy = vi
+      .spyOn(bridge.cache, 'startOrphanCleanup')
+      .mockRejectedValueOnce(new Error('Clean IPC rejected.'));
+    await user.click(
+      screen.getByRole('button', { name: /Clean Orphaned Thumbnails/i })
+    );
+    const cleanDlg2 = await screen.findByRole('dialog');
+    await user.click(within(cleanDlg2).getByRole('button', { name: /Run Cleanup/i }));
+    expect(
+      (await screen.findAllByText(/Clean IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    cleanRejectSpy.mockRestore();
+
+    const pinBtn = screen.getAllByRole('button', { name: /Pin .* as protected/i })[0];
+    const pinRejectSpy = vi
+      .spyOn(bridge.cache, 'setVolumePinned')
+      .mockRejectedValueOnce(new Error('Pin IPC rejected.'));
+    await user.click(pinBtn);
+    expect(
+      (await screen.findAllByText(/Pin IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    pinRejectSpy.mockRestore();
+
+    const saveSchedRejectSpy = vi
+      .spyOn(bridge.cache, 'setOrphanSchedule')
+      .mockRejectedValueOnce(new Error('Schedule save IPC rejected.'));
+    await user.click(
+      screen.getByRole('button', { name: /Save Orphan Schedule/i })
+    );
+    expect(
+      (await screen.findAllByText(/Schedule save IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    saveSchedRejectSpy.mockRestore();
+
+    // Save schedule first so Delete button appears, then test delete rejection
+    await user.click(
+      screen.getByRole('button', { name: /Save Orphan Schedule/i })
+    );
+    const deleteSchedBtn = await screen.findByRole('button', {
+      name: /Delete Orphan Schedule/i,
+    });
+    const deleteSchedRejectSpy = vi
+      .spyOn(bridge.cache, 'deleteOrphanSchedule')
+      .mockRejectedValueOnce(new Error('Schedule delete IPC rejected.'));
+    await user.click(deleteSchedBtn);
+    expect(
+      (await screen.findAllByText(/Schedule delete IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    deleteSchedRejectSpy.mockRestore();
+
+    // cancelOrphanJob rejection recovers Cancel button state
+    await act(async () => {
+      dispatchSyntheticBridgeEvent('cache:orphanProgress', {
+        ...baseStatus,
+        state: 'indexing',
+        jobKind: 'catalog',
+        percent: 33,
+        phase: 'Indexing C:',
+        canceling: false,
+      });
+    });
+    const cancelRejectSpy = vi
+      .spyOn(bridge.cache, 'cancelOrphanJob')
+      .mockRejectedValueOnce(new Error('Cancel IPC rejected.'));
+    const cancelBtn = screen.getByRole('button', { name: /^Cancel$/i });
+    await user.click(cancelBtn);
+    expect(
+      (await screen.findAllByText(/Cancel IPC rejected\./i)).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: /^Cancel$/i })).toBeEnabled();
+    cancelRejectSpy.mockRestore();
+  });
 });

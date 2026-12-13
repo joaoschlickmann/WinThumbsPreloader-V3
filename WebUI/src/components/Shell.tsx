@@ -18,10 +18,12 @@ import {
 import type {
   CacheProgressEvent,
   CacheSnapshot,
+  OrphanJobStatusDto,
   ScheduleExecutionStatus,
   UpdateStatusDto,
   ViewId,
 } from '../lib/types';
+import { useCacheTelemetry } from '../contexts/CacheTelemetryContext';
 import { Button } from './ui/Button';
 import { ConfirmDialog } from './ui/ModalDialog';
 import { StatusPill } from './ui/StatusPill';
@@ -59,8 +61,9 @@ export interface ShellProps {
   isAdmin: boolean;
   effectiveTheme: 'dark' | 'light';
   onToggleTheme: () => void;
-  cacheSnapshot: CacheSnapshot | null;
-  cacheProgress: CacheProgressEvent | null;
+  cacheSnapshot?: CacheSnapshot | null;
+  cacheProgress?: CacheProgressEvent | null;
+  orphanStatus?: OrphanJobStatusDto | null;
   stagedQueueCount: number;
   activeCodecsCount: number;
   totalCodecsCount: number;
@@ -83,8 +86,9 @@ export function Shell({
   isAdmin,
   effectiveTheme,
   onToggleTheme,
-  cacheSnapshot,
-  cacheProgress,
+  cacheSnapshot: cacheSnapshotProp,
+  cacheProgress: cacheProgressProp,
+  orphanStatus: orphanStatusProp,
   stagedQueueCount,
   activeCodecsCount,
   totalCodecsCount,
@@ -99,9 +103,16 @@ export function Shell({
   children,
 }: ShellProps) {
   const [confirmQuitOpen, setConfirmQuitOpen] = useState(false);
+  const telemetry = useCacheTelemetry();
+  const cacheSnapshot =
+    cacheSnapshotProp !== undefined ? cacheSnapshotProp : telemetry.cacheSnapshot;
+  const cacheProgress =
+    cacheProgressProp !== undefined ? cacheProgressProp : telemetry.cacheProgress;
+  const orphanStatus =
+    orphanStatusProp !== undefined ? orphanStatusProp : telemetry.orphanStatus;
 
   const handleQuitClick = () => {
-    if (cacheProgress !== null) {
+    if (cacheProgress !== null || orphanStatus?.state === 'cleaning') {
       setConfirmQuitOpen(true);
     } else {
       onQuit();
@@ -141,6 +152,15 @@ export function Shell({
     (b) => b.sizeBytes > 0
   ).length;
   const healthWarning = Boolean(cacheSnapshot?.resetRecognized);
+  const healthStateLabel = cacheProgress
+    ? `${cacheProgress.percent}%`
+    : healthWarning
+      ? 'Reset Alert'
+      : 'Synced';
+  const healthMetricLabel = cacheSnapshot
+    ? `${cacheSnapshot.explorerSizeFormatted} · ${activeBucketsCount} Buckets`
+    : 'Loading cache...';
+  const healthAriaLabel = `Open Cache Manager — Cache Health: ${healthStateLabel}, ${healthMetricLabel}`;
 
   return (
     <div className="ds-shell">
@@ -196,7 +216,7 @@ export function Shell({
             type="button"
             className="ds-sidebar-health"
             data-warning={healthWarning}
-            aria-label="Open Cache Manager"
+            aria-label={healthAriaLabel}
             onClick={() => onNavigate('cache')}
           >
             <div className="ds-sidebar-health-head">
@@ -208,20 +228,10 @@ export function Shell({
                   }
                   aria-hidden="true"
                 />
-                <span>
-                  {cacheProgress
-                    ? `${cacheProgress.percent}%`
-                    : healthWarning
-                      ? 'Reset Alert'
-                      : 'Synced'}
-                </span>
+                <span>{healthStateLabel}</span>
               </span>
             </div>
-            <span className="ds-sidebar-health-metric">
-              {cacheSnapshot
-                ? `${cacheSnapshot.explorerSizeFormatted} · ${activeBucketsCount} Buckets`
-                : 'Loading cache...'}
-            </span>
+            <span className="ds-sidebar-health-metric">{healthMetricLabel}</span>
             <progress
               className="ds-progress ds-progress-compact ds-progress-ok"
               value={cacheProgress ? cacheProgress.percent : 100}
@@ -300,8 +310,8 @@ export function Shell({
 
       <ConfirmDialog
         open={confirmQuitOpen}
-        title="Cache operation in progress"
-        description="A thumbnail cache backup or restore is still running. Quitting now may leave an incomplete operation."
+        title="Cache maintenance in progress"
+        description="A thumbnail cache backup, restore, or orphan cleanup compaction is still running. Quitting now may leave an incomplete operation."
         confirmLabel="Quit Anyway"
         destructive
         onConfirm={() => {

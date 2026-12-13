@@ -92,7 +92,7 @@ export function ModalDialog({
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || !lightDismiss) return;
+    if (!dialog || !allowClose || !lightDismiss) return;
     if ('closedBy' in HTMLDialogElement.prototype) return;
 
     let pressedOutside = false;
@@ -126,10 +126,10 @@ export function ModalDialog({
       dialog.removeEventListener('pointerdown', onPointerDown);
       dialog.removeEventListener('pointerup', onPointerUp);
     };
-  }, [lightDismiss]);
+  }, [allowClose, lightDismiss]);
 
   const closedByProps = {
-    closedby: lightDismiss ? 'any' : 'closerequest',
+    closedby: !allowClose ? 'none' : lightDismiss ? 'any' : 'closerequest',
   } as Record<string, string>;
 
   return (

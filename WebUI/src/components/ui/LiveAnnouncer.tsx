@@ -1,11 +1,16 @@
+export interface LiveAnnouncement {
+  id: number;
+  text: string;
+}
+
 export interface LiveAnnouncerProps {
-  politeMessage: string;
-  assertiveMessage: string;
+  politeAnnouncement: LiveAnnouncement | null;
+  assertiveAnnouncement: LiveAnnouncement | null;
 }
 
 export function LiveAnnouncer({
-  politeMessage,
-  assertiveMessage,
+  politeAnnouncement,
+  assertiveAnnouncement,
 }: LiveAnnouncerProps) {
   return (
     <>
@@ -15,7 +20,9 @@ export function LiveAnnouncer({
         aria-atomic="true"
         className="visually-hidden"
       >
-        {politeMessage}
+        {politeAnnouncement ? (
+          <span key={politeAnnouncement.id}>{politeAnnouncement.text}</span>
+        ) : null}
       </div>
       <div
         role="alert"
@@ -23,7 +30,11 @@ export function LiveAnnouncer({
         aria-atomic="true"
         className="visually-hidden"
       >
-        {assertiveMessage}
+        {assertiveAnnouncement ? (
+          <span key={assertiveAnnouncement.id}>
+            {assertiveAnnouncement.text}
+          </span>
+        ) : null}
       </div>
     </>
   );

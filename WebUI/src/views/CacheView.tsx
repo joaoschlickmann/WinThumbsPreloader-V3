@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
+import { useCacheTelemetry } from '../contexts/CacheTelemetryContext';
 import type {
   BackupRestoreSafetyMode,
   CacheProgressEvent,
@@ -28,11 +29,11 @@ import { StatusPill, type StatusTone } from '../components/ui/StatusPill';
 import { Switch } from '../components/ui/Switch';
 
 export interface CacheViewProps {
-  snapshot: CacheSnapshot | null;
-  progress: CacheProgressEvent | null;
+  snapshot?: CacheSnapshot | null;
+  progress?: CacheProgressEvent | null;
   orphanStatus?: OrphanJobStatusDto | null;
   onOrphanStatusUpdated?: (next: OrphanJobStatusDto) => void;
-  onSnapshotUpdated: (next: CacheSnapshot) => void;
+  onSnapshotUpdated?: (next: CacheSnapshot) => void;
   onClearProgress?: () => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -70,24 +71,36 @@ function formatBucketSizeMb(bytes: number): string {
 }
 
 export function CacheView({
-  snapshot,
-  progress,
-  orphanStatus = null,
+  snapshot: snapshotProp,
+  progress: progressProp,
+  orphanStatus: orphanStatusProp,
   onOrphanStatusUpdated,
   onSnapshotUpdated,
   onClearProgress,
   onNotify,
 }: CacheViewProps) {
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const telemetry = useCacheTelemetry();
+  const snapshot =
+    snapshotProp !== undefined ? snapshotProp : telemetry.cacheSnapshot;
+  const progress =
+    progressProp !== undefined ? progressProp : telemetry.cacheProgress;
+  const handleSnapshotUpdated = onSnapshotUpdated ?? telemetry.setCacheSnapshot;
+  const handleClearProgress = onClearProgress ?? telemetry.clearCacheProgress;
+  const [mutatingAction, setMutatingAction] = useState<string | null>(null);
+  const [openingFolder, setOpeningFolder] = useState<'cache' | 'backup' | null>(
+    null
+  );
   const [lastFeedback, setLastFeedback] = useState<string | null>(null);
-  const [localOrphanStatus, setLocalOrphanStatus] = useState<OrphanJobStatusDto | null>(orphanStatus);
+  const [localOrphanStatus, setLocalOrphanStatus] =
+    useState<OrphanJobStatusDto | null>(orphanStatusProp ?? null);
 
   const handleOrphanStatusUpdated = useCallback(
     (next: OrphanJobStatusDto) => {
       setLocalOrphanStatus(next);
+      telemetry.setOrphanStatus(next);
       onOrphanStatusUpdated?.(next);
     },
-    [onOrphanStatusUpdated]
+    [onOrphanStatusUpdated, telemetry]
   );
 
   const [backupFolderInput, setBackupFolderInput] = useState('');
@@ -151,14 +164,14 @@ export function CacheView({
   const refreshState = useCallback(async () => {
     try {
       const next = await bridge.cache.getState();
-      onSnapshotUpdated(next);
+      handleSnapshotUpdated(next);
     } catch (err) {
       onNotify(
         'error',
         err instanceof Error ? err.message : 'Failed to refresh cache telemetry.'
       );
     }
-  }, [onNotify, onSnapshotUpdated]);
+  }, [handleSnapshotUpdated, onNotify]);
 
   useEffect(() => {
     void refreshState();
@@ -166,13 +179,17 @@ export function CacheView({
 
   const runCacheOp = async (
     actionKey: string,
-    fn: () => Promise<{ ok: boolean; message: string; snapshot: CacheSnapshot | null }>
+    fn: () => Promise<{ ok: boolean; message: string; snapshot: CacheSnapshot | null }>,
+    onSuccessOk?: () => void
   ) => {
-    setBusyAction(actionKey);
+    setMutatingAction(actionKey);
     try {
       const res = await fn();
       if (res.snapshot) {
-        onSnapshotUpdated(res.snapshot);
+        handleSnapshotUpdated(res.snapshot);
+      }
+      if (res.ok) {
+        onSuccessOk?.();
       }
       setLastFeedback(res.message);
       onNotify(res.ok ? 'info' : 'error', res.message);
@@ -181,10 +198,28 @@ export function CacheView({
       setLastFeedback(msg);
       onNotify('error', msg);
     } finally {
-      setBusyAction(null);
+      setMutatingAction(null);
       if (actionKey === 'backup' || actionKey === 'restore' || actionKey === 'forceRestore') {
-        onClearProgress?.();
+        handleClearProgress();
       }
+    }
+  };
+
+  const handleOpenFolder = async (
+    target: 'cache' | 'backup',
+    fn: () => Promise<{ ok: boolean; message: string; snapshot: CacheSnapshot | null }>
+  ) => {
+    setOpeningFolder(target);
+    try {
+      const res = await fn();
+      setLastFeedback(res.message);
+      onNotify(res.ok ? 'info' : 'error', res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to open folder.';
+      setLastFeedback(msg);
+      onNotify('error', msg);
+    } finally {
+      setOpeningFolder(null);
     }
   };
 
@@ -192,7 +227,7 @@ export function CacheView({
     targetPath: string | null,
     confirmAdminWarning = false
   ) => {
-    setBusyAction('backupPath');
+    setMutatingAction('backupPath');
     try {
       const res = await bridge.cache.setBackupFolder(
         targetPath,
@@ -217,7 +252,7 @@ export function CacheView({
         err instanceof Error ? err.message : 'Failed to update backup folder.'
       );
     } finally {
-      setBusyAction(null);
+      setMutatingAction(null);
     }
   };
 
@@ -225,7 +260,7 @@ export function CacheView({
     try {
       const res = await bridge.cache.pickBackupFolder();
       if (!res.cancelled && res.path) {
-        backupPathDirtyRef.current = false;
+        backupPathDirtyRef.current = true;
         setBackupFolderInput(res.path);
         await handleSetBackupFolder(res.path, false);
       }
@@ -238,28 +273,36 @@ export function CacheView({
   };
 
   const handleSavePolicy = async () => {
-    policyDirtyRef.current = false;
-    await runCacheOp('savePolicy', () =>
-      bridge.cache.saveAdvanced({
-        autoBackupAfterPreload: snapshot?.autoBackupAfterPreload ?? true,
-        backupRestoreClearSafety: safetyMode,
-        explorerCacheDeletionMethod: deletionMethod,
-        explorerCloseFrequency: closeFrequency,
-        cacheSizeFormat: sizeFormat,
-        cacheUpdateIntervalMs: Math.max(50, Math.min(60000, refreshIntervalMs)),
-        autoBackupIntervalMs:
-          Math.max(1, Math.min(3600, autoBackupIntervalSec)) * 1000,
-        autoRestoreIntervalMs:
-          Math.max(1, Math.min(3600, autoRestoreIntervalSec)) * 1000,
-      })
+    await runCacheOp(
+      'savePolicy',
+      () =>
+        bridge.cache.saveAdvanced({
+          autoBackupAfterPreload: snapshot?.autoBackupAfterPreload ?? true,
+          backupRestoreClearSafety: safetyMode,
+          explorerCacheDeletionMethod: deletionMethod,
+          explorerCloseFrequency: closeFrequency,
+          cacheSizeFormat: sizeFormat,
+          cacheUpdateIntervalMs: Math.max(50, Math.min(60000, refreshIntervalMs)),
+          autoBackupIntervalMs:
+            Math.max(1, Math.min(3600, autoBackupIntervalSec)) * 1000,
+          autoRestoreIntervalMs:
+            Math.max(1, Math.min(3600, autoRestoreIntervalSec)) * 1000,
+        }),
+      () => {
+        policyDirtyRef.current = false;
+      }
     );
   };
 
-  const effectiveOrphanStatus = orphanStatus ?? localOrphanStatus;
+  const effectiveOrphanStatus =
+    orphanStatusProp !== undefined
+      ? orphanStatusProp
+      : (telemetry.orphanStatus ?? localOrphanStatus);
   const isOrphanJobRunning =
     effectiveOrphanStatus?.state === 'analyzing' ||
     effectiveOrphanStatus?.state === 'cleaning' ||
     effectiveOrphanStatus?.state === 'indexing';
+  const controlsLocked = mutatingAction !== null || isOrphanJobRunning;
 
   const hasBackupPath = Boolean(snapshot?.backupFolderPath?.trim());
   const saturatedBuckets = useMemo(
@@ -283,8 +326,8 @@ export function CacheView({
         <div className="ds-primary-actions">
           <Button
             variant="primary"
-            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
-            loading={busyAction === 'backup'}
+            disabled={controlsLocked || !hasBackupPath}
+            loading={mutatingAction === 'backup'}
             loadingLabel="Backing Up..."
             onClick={() => {
               if (snapshot?.backupLargerThanExplorer) {
@@ -299,8 +342,8 @@ export function CacheView({
           </Button>
           <Button
             variant="secondary"
-            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
-            loading={busyAction === 'restore'}
+            disabled={controlsLocked || !hasBackupPath}
+            loading={mutatingAction === 'restore'}
             onClick={() => setConfirmAction('restore')}
           >
             <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />
@@ -308,8 +351,8 @@ export function CacheView({
           </Button>
           <Button
             variant="secondary"
-            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
-            loading={busyAction === 'forceRestore'}
+            disabled={controlsLocked || !hasBackupPath}
+            loading={mutatingAction === 'forceRestore'}
             onClick={() => setConfirmAction('forceRestore')}
           >
             <span>Force Restore (Restart Explorer)</span>
@@ -318,7 +361,7 @@ export function CacheView({
             variant="ghost"
             size="sm"
             onClick={() => void refreshState()}
-            disabled={busyAction !== null}
+            disabled={mutatingAction !== null}
           >
             <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
             <span>Refresh</span>
@@ -342,7 +385,7 @@ export function CacheView({
               variant="primary"
               size="sm"
               onClick={() => setConfirmAction('restore')}
-              disabled={busyAction !== null || !hasBackupPath}
+              disabled={controlsLocked || !hasBackupPath}
             >
               Restore Backup
             </Button>
@@ -350,7 +393,7 @@ export function CacheView({
               variant="secondary"
               size="sm"
               onClick={() => setConfirmAction('forceRestore')}
-              disabled={busyAction !== null || !hasBackupPath}
+              disabled={controlsLocked || !hasBackupPath}
             >
               Force Restore
             </Button>
@@ -367,8 +410,10 @@ export function CacheView({
             <Button
               variant="secondary"
               size="sm"
+              loading={openingFolder === 'cache'}
+              disabled={openingFolder !== null}
               onClick={() =>
-                void runCacheOp('openCache', () =>
+                void handleOpenFolder('cache', () =>
                   bridge.cache.openCacheFolder()
                 )
               }
@@ -406,9 +451,10 @@ export function CacheView({
             <Button
               variant="secondary"
               size="sm"
-              disabled={!hasBackupPath}
+              loading={openingFolder === 'backup'}
+              disabled={!hasBackupPath || openingFolder !== null}
               onClick={() =>
-                void runCacheOp('openBackup', () =>
+                void handleOpenFolder('backup', () =>
                   bridge.cache.openBackupFolder()
                 )
               }
@@ -496,7 +542,7 @@ export function CacheView({
           label="Start with Windows"
           hint="Launch WinThumbsPreloader minimized to the tray at user sign-in."
           checked={snapshot?.startWithWindows ?? false}
-          disabled={busyAction !== null}
+          disabled={controlsLocked}
           onChange={(checked) =>
             void runCacheOp('startup', () =>
               bridge.cache.setStartWithWindows(checked)
@@ -512,7 +558,7 @@ export function CacheView({
               : 'Select and save a backup folder below to enable Auto Backup.'
           }
           checked={snapshot?.autoBackup ?? false}
-          disabled={!hasBackupPath || busyAction !== null}
+          disabled={!hasBackupPath || controlsLocked}
           onChange={(checked) =>
             void runCacheOp('autoBackup', () =>
               bridge.cache.setAutoFlags({ autoBackup: checked })
@@ -528,7 +574,7 @@ export function CacheView({
               : 'Select and save a backup folder below to enable Auto Restore.'
           }
           checked={snapshot?.autoRestore ?? false}
-          disabled={!hasBackupPath || busyAction !== null}
+          disabled={!hasBackupPath || controlsLocked}
           onChange={(checked) =>
             void runCacheOp('autoRestore', () =>
               bridge.cache.setAutoFlags({ autoRestore: checked })
@@ -540,7 +586,7 @@ export function CacheView({
           label="Alert on Cache Reset"
           hint="Show an alert when Windows wipes or shrinks the Explorer thumbnail cache."
           checked={snapshot?.alertOnReset ?? false}
-          disabled={busyAction !== null}
+          disabled={controlsLocked}
           onChange={(checked) =>
             void runCacheOp('alertOnReset', () =>
               bridge.cache.setAutoFlags({ alertOnReset: checked })
@@ -552,7 +598,7 @@ export function CacheView({
           label="Auto Backup After Preload"
           hint="Trigger a cache backup right after a preload run finishes."
           checked={snapshot?.autoBackupAfterPreload ?? true}
-          disabled={busyAction !== null}
+          disabled={controlsLocked}
           onChange={(checked) =>
             void runCacheOp('autoBackupPreload', () =>
               bridge.cache.saveAdvanced({ autoBackupAfterPreload: checked })
@@ -572,6 +618,7 @@ export function CacheView({
               type="text"
               className="ds-input ds-mono"
               style={{ flex: '1 1 300px' }}
+              disabled={controlsLocked}
               value={backupFolderInput}
               onChange={(e) => {
                 backupPathDirtyRef.current = true;
@@ -581,12 +628,14 @@ export function CacheView({
             />
             <Button
               variant="secondary"
+              disabled={controlsLocked}
               onClick={() => void handlePickBackupFolder()}
             >
               Browse
             </Button>
             <Button
               variant="secondary"
+              disabled={controlsLocked}
               onClick={() =>
                 void handleSetBackupFolder(
                   snapshot?.recommendedDefaultBackupPath ?? '',
@@ -598,12 +647,14 @@ export function CacheView({
             </Button>
             <Button
               variant="primary"
+              disabled={controlsLocked}
               onClick={() => void handleSetBackupFolder(backupFolderInput, false)}
             >
               Save Folder
             </Button>
             <Button
               variant="ghost"
+              disabled={controlsLocked}
               onClick={() => void handleSetBackupFolder('', false)}
             >
               Clear Path
@@ -621,6 +672,7 @@ export function CacheView({
             <select
               id={safetyId}
               className="ds-select"
+              disabled={controlsLocked}
               value={safetyMode}
               onChange={(e) => {
                 policyDirtyRef.current = true;
@@ -639,6 +691,7 @@ export function CacheView({
             <select
               id={deletionId}
               className="ds-select"
+              disabled={controlsLocked}
               value={deletionMethod}
               onChange={(e) => {
                 policyDirtyRef.current = true;
@@ -657,6 +710,7 @@ export function CacheView({
             <select
               id={closeFreqId}
               className="ds-select"
+              disabled={controlsLocked}
               value={closeFrequency}
               onChange={(e) => {
                 policyDirtyRef.current = true;
@@ -675,6 +729,7 @@ export function CacheView({
             <select
               id={formatId}
               className="ds-select"
+              disabled={controlsLocked}
               value={sizeFormat}
               onChange={(e) => {
                 policyDirtyRef.current = true;
@@ -697,6 +752,7 @@ export function CacheView({
               min={50}
               max={60000}
               fallback={250}
+              disabled={controlsLocked}
               className="ds-input"
               value={refreshIntervalMs}
               onCommit={(val) => {
@@ -715,6 +771,7 @@ export function CacheView({
               min={1}
               max={3600}
               fallback={5}
+              disabled={controlsLocked}
               className="ds-input"
               value={autoBackupIntervalSec}
               onCommit={(val) => {
@@ -733,6 +790,7 @@ export function CacheView({
               min={1}
               max={3600}
               fallback={5}
+              disabled={controlsLocked}
               className="ds-input"
               value={autoRestoreIntervalSec}
               onCommit={(val) => {
@@ -750,7 +808,8 @@ export function CacheView({
           </span>
           <Button
             variant="primary"
-            loading={busyAction === 'savePolicy'}
+            disabled={controlsLocked}
+            loading={mutatingAction === 'savePolicy'}
             onClick={() => void handleSavePolicy()}
           >
             <Save size={14} strokeWidth={2} aria-hidden="true" />
@@ -763,7 +822,7 @@ export function CacheView({
         status={effectiveOrphanStatus}
         onStatusUpdated={handleOrphanStatusUpdated}
         onNotify={onNotify}
-        disabled={busyAction !== null}
+        disabled={mutatingAction !== null}
       />
 
       <section className="ds-danger-zone" aria-label="Maintenance and danger zone">
@@ -780,6 +839,7 @@ export function CacheView({
             id={resetScopeId}
             aria-label="Reset scope"
             className="ds-select"
+            disabled={controlsLocked}
             style={{ width: 'auto', minBlockSize: 34, padding: '6px 12px' }}
             value={resetScope}
             onChange={(e) =>
@@ -796,6 +856,7 @@ export function CacheView({
           <Button
             variant="secondary"
             size="sm"
+            disabled={controlsLocked}
             onClick={() => setConfirmAction('resetDefaults')}
           >
             <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />
@@ -804,8 +865,8 @@ export function CacheView({
           <Button
             variant="danger"
             size="sm"
-            disabled={busyAction !== null || isOrphanJobRunning || !hasBackupPath}
-            loading={busyAction === 'clearBackup'}
+            disabled={controlsLocked || !hasBackupPath}
+            loading={mutatingAction === 'clearBackup'}
             onClick={() => setConfirmAction('clearBackup')}
           >
             <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
@@ -814,8 +875,8 @@ export function CacheView({
           <Button
             variant="danger"
             size="sm"
-            disabled={busyAction !== null || isOrphanJobRunning}
-            loading={busyAction === 'clearCache'}
+            disabled={controlsLocked}
+            loading={mutatingAction === 'clearCache'}
             onClick={() => setConfirmAction('clearCache')}
           >
             <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
@@ -896,10 +957,13 @@ export function CacheView({
         destructive
         onConfirm={() => {
           setConfirmAction(null);
-          backupPathDirtyRef.current = false;
-          policyDirtyRef.current = false;
-          void runCacheOp('resetDefaults', () =>
-            bridge.cache.resetAdvanced(resetScope)
+          void runCacheOp(
+            'resetDefaults',
+            () => bridge.cache.resetAdvanced(resetScope),
+            () => {
+              backupPathDirtyRef.current = false;
+              policyDirtyRef.current = false;
+            }
           );
         }}
         onCancel={() => setConfirmAction(null)}

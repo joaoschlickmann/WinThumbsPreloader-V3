@@ -18,6 +18,7 @@ export interface UpdateModalProps {
   updateStatus: UpdateStatusDto | null;
   progress: UpdateProgressEvent | null;
   onStatusUpdated: (next: UpdateStatusDto) => void;
+  onClearProgress?: () => void;
   onClose: () => void;
 }
 
@@ -33,6 +34,7 @@ export function UpdateModal({
   updateStatus,
   progress,
   onStatusUpdated,
+  onClearProgress,
   onClose,
 }: UpdateModalProps) {
   const [checking, setChecking] = useState(false);
@@ -48,6 +50,11 @@ export function UpdateModal({
     }
   }, [open]);
 
+  const handleClose = () => {
+    onClearProgress?.();
+    onClose();
+  };
+
   const releaseUrl =
     updateStatus?.releasePageUrl ||
     'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases';
@@ -55,6 +62,7 @@ export function UpdateModal({
   const handleCheckAgain = async () => {
     setChecking(true);
     setFeedback(null);
+    onClearProgress?.();
     try {
       const next = await bridge.checkForUpdates();
       onStatusUpdated(next);
@@ -96,6 +104,7 @@ export function UpdateModal({
       });
     } finally {
       setInstalling(false);
+      onClearProgress?.();
     }
   };
 
@@ -116,7 +125,7 @@ export function UpdateModal({
       open={open}
       title="Application Update"
       description="Check for new WinThumbsPreloader releases or install verified updates from GitHub."
-      onClose={onClose}
+      onClose={handleClose}
       lightDismiss={!installing}
       allowClose={!installing}
       icon={<Download size={20} strokeWidth={2} aria-hidden="true" />}
@@ -150,7 +159,7 @@ export function UpdateModal({
               <span>Download &amp; Install</span>
             </Button>
           )}
-          <Button variant="secondary" onClick={onClose} disabled={installing}>
+          <Button variant="secondary" onClick={handleClose} disabled={installing}>
             Dismiss
           </Button>
         </>
