@@ -11,7 +11,6 @@ import {
 import { bridge, subscribe } from '../lib/bridge';
 import type {
   CacheProgressEvent,
-  CacheResetEvent,
   CacheSnapshot,
   OrphanJobStatusDto,
 } from '../lib/types';
@@ -155,17 +154,17 @@ export function CacheTelemetryProvider({
     });
 
     const unsubs = [
-      subscribe<CacheSnapshot>('cache:telemetry', (snap) => {
+      subscribe('cache:telemetry', (snap) => {
         if (snap) {
           setCacheSnapshot(snap);
         }
       }),
-      subscribe<OrphanJobStatusDto>('cache:orphanProgress', (ev) => {
+      subscribe('cache:orphanProgress', (ev) => {
         if (ev) {
           setOrphanStatus(ev);
         }
       }),
-      subscribe<CacheProgressEvent>('cache:progress', (ev) => {
+      subscribe('cache:progress', (ev) => {
         if (!ev) return;
         if (progressClearTimerRef.current) {
           clearTimeout(progressClearTimerRef.current);
@@ -182,7 +181,7 @@ export function CacheTelemetryProvider({
         }
         setCacheProgress(ev);
       }),
-      subscribe<CacheResetEvent>('cache:resetDetected', (ev) => {
+      subscribe('cache:resetDetected', (ev) => {
         if (!ev) return;
         onNotifyRef.current?.(
           ev.autoRestored && ev.restoreSucceeded ? 'info' : 'warning',

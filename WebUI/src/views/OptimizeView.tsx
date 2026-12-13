@@ -2,12 +2,9 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
-  FolderCog,
-  RefreshCw,
   RotateCcw,
   Shield,
   Sparkles,
-  Wrench,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
 import type {
@@ -15,6 +12,7 @@ import type {
   OptimizerStateDto,
   OptimizerTweakDto,
 } from '../lib/types';
+import { OptimizeShellPanel } from '../components/optimize/OptimizeShellPanel';
 import { Button } from '../components/ui/Button';
 import { GlassPanel } from '../components/ui/GlassPanel';
 import { ConfirmDialog } from '../components/ui/ModalDialog';
@@ -405,114 +403,14 @@ export function OptimizeView({
           </div>
         </GlassPanel>
       ) : (
-        <GlassPanel title="Shell Integration &amp; Maintenance Tools">
-          <div className="ds-stack-md">
-            <article className="ds-card ds-stack-sm">
-              <div className="ds-row-between">
-                <div className="ds-row">
-                  <FolderCog size={18} strokeWidth={2} aria-hidden="true" />
-                  <span className="ds-resource-name">
-                    Explorer Context Menu
-                  </span>
-                </div>
-                <StatusPill
-                  tone={state?.contextMenuRegistered ? 'active' : 'neutral'}
-                >
-                  {state?.contextMenuRegistered
-                    ? state.contextMenuSystemWide
-                      ? 'Registered (System-Wide)'
-                      : 'Registered (Current User)'
-                    : 'Not Registered'}
-                </StatusPill>
-              </div>
-              <div className="ds-row">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={busyAction === 'registerMenu'}
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    void runShellTool('registerMenu', () =>
-                      bridge.optimizer.registerContextMenu()
-                    )
-                  }
-                >
-                  Register Context Menu
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  loading={busyAction === 'unregisterMenu'}
-                  disabled={busyAction !== null || !state?.contextMenuRegistered}
-                  onClick={() =>
-                    void runShellTool('unregisterMenu', () =>
-                      bridge.optimizer.unregisterContextMenu()
-                    )
-                  }
-                >
-                  Remove Context Menu
-                </Button>
-              </div>
-              {shellToolMap.contextMenu &&
-                renderDisclosure(
-                  'tool-contextMenu',
-                  shellToolMap.contextMenu.whatItDoes,
-                  shellToolMap.contextMenu.pros,
-                  shellToolMap.contextMenu.cons
-                )}
-            </article>
-
-            <article className="ds-card ds-stack-sm">
-              <div className="ds-row-between">
-                <div className="ds-row">
-                  <Wrench size={18} strokeWidth={2} aria-hidden="true" />
-                  <span className="ds-resource-name">
-                    Icon Cache &amp; Explorer Shell
-                  </span>
-                </div>
-              </div>
-              <div className="ds-row">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={busyAction === 'rebuildIconCache'}
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    void runShellTool('rebuildIconCache', () =>
-                      bridge.optimizer.rebuildIconCache()
-                    )
-                  }
-                >
-                  <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
-                  <span>Rebuild Icon Cache Only</span>
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={busyAction === 'restartExplorer'}
-                  disabled={busyAction !== null}
-                  onClick={() => setConfirmAction('restartExplorer')}
-                >
-                  Restart Windows Explorer
-                </Button>
-              </div>
-              {shellToolMap.rebuildIconCache &&
-                renderDisclosure(
-                  'tool-rebuildIconCache',
-                  shellToolMap.rebuildIconCache.whatItDoes,
-                  shellToolMap.rebuildIconCache.pros,
-                  shellToolMap.rebuildIconCache.cons
-                )}
-              {shellToolMap.restartExplorer &&
-                renderDisclosure(
-                  'tool-restartExplorer',
-                  shellToolMap.restartExplorer.whatItDoes,
-                  shellToolMap.restartExplorer.pros,
-                  shellToolMap.restartExplorer.cons
-                )}
-            </article>
-          </div>
-        </GlassPanel>
+        <OptimizeShellPanel
+          state={state}
+          busyAction={busyAction}
+          shellToolMap={shellToolMap}
+          onRunShellTool={(key, fn) => void runShellTool(key, fn)}
+          onConfirmRestartExplorer={() => setConfirmAction('restartExplorer')}
+          renderDisclosure={renderDisclosure}
+        />
       )}
       </div>
 
@@ -536,31 +434,35 @@ export function OptimizeView({
       </section>
 
       <ConfirmDialog
-        open={confirmAction === 'restartExplorer'}
-        title="Restart Windows Explorer?"
-        description="Closes open File Explorer windows and relaunches explorer.exe so ShellBag, Folder Type Discovery, and Icon Cache updates take effect immediately."
-        confirmLabel="Restart Explorer"
+        open={confirmAction !== null}
+        title={
+          confirmAction === 'restartExplorer'
+            ? 'Restart Windows Explorer?'
+            : 'Restore Windows default settings?'
+        }
+        description={
+          confirmAction === 'restartExplorer'
+            ? 'Closes open File Explorer windows and relaunches explorer.exe so ShellBag, Folder Type Discovery, and Icon Cache updates take effect immediately.'
+            : 'Removes all registry policies and restores stock Windows 10/11 defaults (including Automatic Maintenance thumbnail cache cleanup).'
+        }
+        confirmLabel={
+          confirmAction === 'restartExplorer'
+            ? 'Restart Explorer'
+            : 'Restore Windows Defaults'
+        }
         destructive
         onConfirm={() => {
+          const action = confirmAction;
           setConfirmAction(null);
-          void runShellTool('restartExplorer', () =>
-            bridge.optimizer.restartExplorer()
-          );
-        }}
-        onCancel={() => setConfirmAction(null)}
-      />
-
-      <ConfirmDialog
-        open={confirmAction === 'restoreDefaults'}
-        title="Restore Windows default settings?"
-        description="Removes all registry policies and restores stock Windows 10/11 defaults (including Automatic Maintenance thumbnail cache cleanup)."
-        confirmLabel="Restore Windows Defaults"
-        destructive
-        onConfirm={() => {
-          setConfirmAction(null);
-          void runShellTool('restoreDefaults', () =>
-            bridge.optimizer.restoreDefaults()
-          );
+          if (action === 'restartExplorer') {
+            void runShellTool('restartExplorer', () =>
+              bridge.optimizer.restartExplorer()
+            );
+          } else if (action === 'restoreDefaults') {
+            void runShellTool('restoreDefaults', () =>
+              bridge.optimizer.restoreDefaults()
+            );
+          }
         }}
         onCancel={() => setConfirmAction(null)}
       />

@@ -7,13 +7,22 @@ export const THEME_STORAGE_KEY = 'wtp-theme';
 function readStoredTheme(): ThemeMode | null {
   try {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
-    if (val === 'dark' || val === 'light') {
-      return val;
+    return val === 'dark' || val === 'light' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistThemePreference(mode: ThemeMode): void {
+  try {
+    if (mode === 'system') {
+      localStorage.removeItem(THEME_STORAGE_KEY);
+    } else {
+      localStorage.setItem(THEME_STORAGE_KEY, mode);
     }
   } catch {
-    // Ignore storage read restrictions
+    // Ignore storage write restriction
   }
-  return null;
 }
 
 function getSystemPrefersDark(): boolean {
@@ -38,28 +47,23 @@ export function resolveEffectiveTheme(mode: ThemeMode): 'dark' | 'light' {
 function applyThemeToDom(mode: ThemeMode): 'dark' | 'light' {
   const effective = resolveEffectiveTheme(mode);
   if (typeof document !== 'undefined') {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) {
-      meta.setAttribute('content', mode === 'system' ? 'light dark' : mode);
-    }
+    document
+      .querySelector('meta[name="color-scheme"]')
+      ?.setAttribute('content', mode === 'system' ? 'light dark' : mode);
     document.documentElement.dataset.theme = effective;
   }
   return effective;
 }
 
 export function useTheme(initialTheme?: ThemeMode) {
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
-    const stored = readStoredTheme();
-    if (stored) return stored;
-    return initialTheme ?? 'system';
-  });
-
-  const [systemDark, setSystemDark] = useState<boolean>(() =>
-    getSystemPrefersDark()
+  const [themeMode, setThemeMode] = useState<ThemeMode>(
+    () => readStoredTheme() ?? initialTheme ?? 'system'
   );
+  const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
 
+  const systemTheme: 'dark' | 'light' = systemDark ? 'dark' : 'light';
   const effectiveTheme: 'dark' | 'light' =
-    themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode;
+    themeMode === 'system' ? systemTheme : themeMode;
 
   useEffect(() => {
     applyThemeToDom(themeMode);
@@ -71,9 +75,7 @@ export function useTheme(initialTheme?: ThemeMode) {
       return;
     }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (event: MediaQueryListEvent) => {
-      setSystemDark(event.matches);
-    };
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
@@ -83,11 +85,8 @@ export function useTheme(initialTheme?: ThemeMode) {
     if (typeof window === 'undefined') return;
     const onStorage = (event: StorageEvent) => {
       if (event.key !== THEME_STORAGE_KEY) return;
-      if (event.newValue === 'light' || event.newValue === 'dark') {
-        setThemeMode(event.newValue);
-      } else {
-        setThemeMode('system');
-      }
+      const val = event.newValue;
+      setThemeMode(val === 'light' || val === 'dark' ? val : 'system');
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -100,29 +99,13 @@ export function useTheme(initialTheme?: ThemeMode) {
       return;
     }
     setThemeMode(serverTheme);
-    try {
-      if (serverTheme === 'system') {
-        localStorage.removeItem(THEME_STORAGE_KEY);
-      } else {
-        localStorage.setItem(THEME_STORAGE_KEY, serverTheme);
-      }
-    } catch {
-      // Ignore storage write restriction
-    }
+    persistThemePreference(serverTheme);
     applyThemeToDom(serverTheme);
   }, []);
 
   const setTheme = useCallback(async (nextMode: ThemeMode) => {
     setThemeMode(nextMode);
-    try {
-      if (nextMode === 'system') {
-        localStorage.removeItem(THEME_STORAGE_KEY);
-      } else {
-        localStorage.setItem(THEME_STORAGE_KEY, nextMode);
-      }
-    } catch {
-      // Ignore storage write restriction
-    }
+    persistThemePreference(nextMode);
     applyThemeToDom(nextMode);
     try {
       await bridge.setTheme(nextMode);
@@ -134,7 +117,7 @@ export function useTheme(initialTheme?: ThemeMode) {
   return {
     themeMode,
     effectiveTheme,
-    systemTheme: (systemDark ? 'dark' : 'light') as 'dark' | 'light',
+    systemTheme,
     setTheme,
     syncBootstrapTheme,
   };

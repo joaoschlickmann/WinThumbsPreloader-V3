@@ -5,7 +5,10 @@ import { axe } from 'vitest-axe';
 import { App } from './App';
 import { ModalDialog } from './components/ui/ModalDialog';
 import { ToastRegion } from './components/ui/ToastRegion';
-import componentsCssRaw from './styles/components.css?raw';
+import baseCssRaw from './styles/base.css?raw';
+import layoutCssRaw from './styles/layout.css?raw';
+import primitivesCssRaw from './styles/primitives.css?raw';
+import viewsCssRaw from './styles/views.css?raw';
 import tokensCssRaw from './styles/tokens.css?raw';
 import {
   bridge,
@@ -641,9 +644,9 @@ describe('Shell, Core Views & Theme Accessibility', () => {
       expect(screen.getByRole('button', { name: /D:\\/i })).toHaveAttribute('aria-pressed', 'true');
     });
 
-    // Check components.css has vertical column-flow and horizontal row-flow fixed
-    expect(componentsCssRaw).toMatch(/\.ds-drive-grid-vertical\s*\{[^}]*grid-auto-flow:\s*column/s);
-    expect(componentsCssRaw).toMatch(/\.ds-drive-grid-horizontal\s*\{[^}]*grid-auto-flow:\s*row/s);
+    // Check views.css has vertical column-flow and horizontal row-flow fixed
+    expect(viewsCssRaw).toMatch(/\.ds-drive-grid-vertical\s*\{[^}]*grid-auto-flow:\s*column/s);
+    expect(viewsCssRaw).toMatch(/\.ds-drive-grid-horizontal\s*\{[^}]*grid-auto-flow:\s*row/s);
   });
 
   it('UpdateModal clears stale progress on close/fail and PreloadView rapid preset clicks discard stale validations', async () => {
@@ -889,18 +892,19 @@ describe('Shell, Core Views & Theme Accessibility', () => {
     expect(tokensCssRaw).toMatch(/--ds-control-border:\s*#767676\s*;/i);
     expect(tokensCssRaw).toMatch(/--ds-control-border:\s*#64748b\s*;/i);
 
-    expect(componentsCssRaw).toMatch(
+    expect(primitivesCssRaw).toMatch(
       /\.ds-input,\s*\.ds-select,\s*\.ds-textarea\s*\{[^}]*border:\s*1px solid var\(--ds-control-border\)/s
     );
-    expect(componentsCssRaw).toMatch(
+    expect(primitivesCssRaw).toMatch(
       /\.ds-switch-input\s*\{[^}]*border:\s*1px solid var\(--ds-control-border\)/s
     );
 
-    expect(componentsCssRaw).not.toMatch(/\.ds-title:focus\s*\{[^}]*outline:\s*none/s);
-    expect(componentsCssRaw).toMatch(
+    const allStylesCssRaw = [baseCssRaw, layoutCssRaw, primitivesCssRaw, viewsCssRaw].join('\n');
+    expect(allStylesCssRaw).not.toMatch(/\.ds-title:focus\s*\{[^}]*outline:\s*none/s);
+    expect(baseCssRaw).toMatch(
       /\.ds-title:focus:not\(:focus-visible\)\s*\{[^}]*outline:\s*none/s
     );
-    expect(componentsCssRaw).toMatch(
+    expect(baseCssRaw).toMatch(
       /\.ds-title:focus-visible\s*\{[^}]*outline:/s
     );
   });

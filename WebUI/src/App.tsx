@@ -158,20 +158,20 @@ export function App() {
 
   useEffect(() => {
     const unsubs = [
-      subscribe<{ view: ViewId }>('shell:navigate', (payload) => {
+      subscribe('shell:navigate', (payload) => {
         if (payload?.view) {
           setActiveView(payload.view);
         }
       }),
-      subscribe<ScheduleExecutionStatus>('schedule:progress', (status) => {
+      subscribe('schedule:progress', (status) => {
         if (status) {
           setScheduleExecution(status);
         }
       }),
-      subscribe<UpdateProgressEvent>('update:progress', (ev) => {
+      subscribe('update:progress', (ev) => {
         if (ev) setUpdateProgress(ev);
       }),
-      subscribe<UpdateStatusDto>('update:available', (status) => {
+      subscribe('update:available', (status) => {
         if (status) setUpdateStatus(status);
       }),
     ];
@@ -236,7 +236,7 @@ export function App() {
         activeView={activeView}
         onNavigate={setActiveView}
         appName={bootstrap?.appName ?? 'WinThumbsPreloader'}
-        version={bootstrap?.version ?? '3.6.1'}
+        version={bootstrap?.version ?? ''}
         isAdmin={bootstrap?.isRunningAsAdmin ?? false}
         effectiveTheme={effectiveTheme}
         onToggleTheme={() =>
@@ -319,7 +319,7 @@ export function App() {
 
       <UpdateModal
         open={updateModalOpen}
-        currentVersion={bootstrap?.version ?? '3.6.1'}
+        currentVersion={bootstrap?.version ?? ''}
         updateStatus={updateStatus}
         progress={updateProgress}
         onStatusUpdated={setUpdateStatus}

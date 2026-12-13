@@ -12,7 +12,6 @@
   --ds-space-6: 24px;
   --ds-space-8: 32px;
   --ds-space-10: 40px;
-  --ds-space-20: 80px;
 
   /* Category radii */
   --ds-radius-item: 8px;
@@ -31,34 +30,8 @@
   --ds-duration-modal: 240ms;
   --ds-duration-progress: 300ms;
 
-  /* Dark theme base tokens (Polished Obsidian) */
-  --ds-base-black: #000000;
-  --ds-obsidian: #050505;
-  --ds-surface: #131313;
-  --ds-surface-dim: #0e0e0e;
-  --ds-surface-bright: #2a2a2a;
-  --ds-primary: #ffffff;
-  --ds-muted: #888888;
-  --ds-glass-bg: rgba(255, 255, 255, 0.02);
-  --ds-glass-border: rgba(255, 255, 255, 0.08);
-  --ds-control-border: #767676;
-  --ds-glass-active: rgba(255, 255, 255, 0.15);
-  --ds-error: #ffb4ab;
-  --ds-error-bg: rgba(255, 180, 171, 0.1);
-  --ds-error-border: rgba(255, 180, 171, 0.3);
-  --ds-danger-zone-bg: rgba(244, 63, 94, 0.065);
-  --ds-danger-zone-border: rgba(244, 63, 94, 0.26);
-  --ds-ok: #5eead4;
-  --ds-ok-dot: #34d399;
-  --ds-ok-bg: rgba(52, 211, 153, 0.1);
-  --ds-ok-border: rgba(52, 211, 153, 0.25);
-  --ds-warning: #ffdc9c;
-  --ds-warning-bg: rgba(255, 170, 50, 0.1);
-  --ds-warning-border: rgba(255, 170, 50, 0.3);
+  /* Shared theme-invariant tokens */
   --ds-backdrop: rgba(0, 0, 0, 0.7);
-  --ds-shadow-popover: 0 10px 40px rgba(0, 0, 0, 0.5);
-  --ds-scrollbar-thumb: #6b6b6b;
-  --ds-scrollbar-track: #0e0e0e;
 
   color-scheme: light dark;
 
@@ -71,12 +44,12 @@
   }
 }
 
+/* Dark theme base tokens (Polished Obsidian) */
+:root,
 :root[data-theme="dark"] {
   --ds-base-black: #000000;
   --ds-obsidian: #050505;
   --ds-surface: #131313;
-  --ds-surface-dim: #0e0e0e;
-  --ds-surface-bright: #2a2a2a;
   --ds-primary: #ffffff;
   --ds-muted: #888888;
   --ds-glass-bg: rgba(255, 255, 255, 0.02);
@@ -95,19 +68,17 @@
   --ds-warning: #ffdc9c;
   --ds-warning-bg: rgba(255, 170, 50, 0.1);
   --ds-warning-border: rgba(255, 170, 50, 0.3);
-  --ds-backdrop: rgba(0, 0, 0, 0.7);
   --ds-shadow-popover: 0 10px 40px rgba(0, 0, 0, 0.5);
   --ds-scrollbar-thumb: #6b6b6b;
   --ds-scrollbar-track: #0e0e0e;
 }
 
+/* Light theme tokens (Liquid Light) — OS fallback before explicit data-theme */
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
     --ds-base-black: #f8fafc;
     --ds-obsidian: #ffffff;
     --ds-surface: #f1f5f9;
-    --ds-surface-dim: #e2e8f0;
-    --ds-surface-bright: #ffffff;
     --ds-primary: #0f172a;
     --ds-muted: #475569;
     --ds-glass-bg: rgba(0, 0, 0, 0.03);
@@ -126,7 +97,6 @@
     --ds-warning: #995500;
     --ds-warning-bg: rgba(230, 120, 0, 0.1);
     --ds-warning-border: rgba(230, 120, 0, 0.3);
-    --ds-backdrop: rgba(0, 0, 0, 0.7);
     --ds-shadow-popover: 0 10px 40px rgba(15, 23, 42, 0.14);
     --ds-scrollbar-thumb: #64748b;
     --ds-scrollbar-track: #e2e8f0;
@@ -137,8 +107,6 @@
   --ds-base-black: #f8fafc;
   --ds-obsidian: #ffffff;
   --ds-surface: #f1f5f9;
-  --ds-surface-dim: #e2e8f0;
-  --ds-surface-bright: #ffffff;
   --ds-primary: #0f172a;
   --ds-muted: #475569;
   --ds-glass-bg: rgba(0, 0, 0, 0.03);
@@ -157,7 +125,6 @@
   --ds-warning: #995500;
   --ds-warning-bg: rgba(230, 120, 0, 0.1);
   --ds-warning-border: rgba(230, 120, 0, 0.3);
-  --ds-backdrop: rgba(0, 0, 0, 0.7);
   --ds-shadow-popover: 0 10px 40px rgba(15, 23, 42, 0.14);
   --ds-scrollbar-thumb: #64748b;
   --ds-scrollbar-track: #e2e8f0;

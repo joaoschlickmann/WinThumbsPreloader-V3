@@ -175,7 +175,7 @@ export function Shell({
               <Layers size={20} strokeWidth={2} aria-hidden="true" />
               <span className="ds-brand-title">{appName}</span>
             </div>
-            <span className="ds-version-tag">v{version}</span>
+            {version && <span className="ds-version-tag">v{version}</span>}
           </div>
 
           <nav aria-label="Primary" className="ds-nav">

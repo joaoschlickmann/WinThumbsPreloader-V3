@@ -15,22 +15,17 @@ import type {
   CodecsStateDto,
   ViewId,
 } from '../lib/types';
+import { CodecFamilyCard } from '../components/codecs/CodecFamilyCard';
 import { Button } from '../components/ui/Button';
 import { GlassPanel } from '../components/ui/GlassPanel';
 import { ConfirmDialog } from '../components/ui/ModalDialog';
-import { StatusPill, type StatusTone } from '../components/ui/StatusPill';
+import { StatusPill } from '../components/ui/StatusPill';
 import { Switch } from '../components/ui/Switch';
 
 export interface CodecsViewProps {
   onNavigate: (view: ViewId) => void;
   onCodecsUpdated: (next: CodecsStateDto) => void;
   onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
-}
-
-function getStatusTone(family: CodecFamilyDto): StatusTone {
-  if (family.isEnabled) return 'ok';
-  if (family.isPartiallyEnabled || family.hasExternalHandler) return 'warning';
-  return 'neutral';
 }
 
 export function CodecsView({
@@ -264,7 +259,7 @@ export function CodecsView({
         <div role="status" className="ds-card ds-row-between">
           <div className="ds-row">
             <FileImage size={18} strokeWidth={2} aria-hidden="true" />
-            <span className="ds-hint" style={{ margin: 0 }}>
+            <span className="ds-hint">
               Bundled <span className="ds-mono">WinThumbsCodecs.dll</span> and{' '}
               <span className="ds-mono">pdfium.dll</span> verified. Use{' '}
               <strong>Elevate &amp; Apply (UAC)</strong> for system-wide
@@ -331,9 +326,7 @@ export function CodecsView({
 
         {filteredFamilies.length === 0 ? (
           <div className="ds-card ds-stack-sm" role="status">
-            <p className="ds-resource-name" style={{ margin: 0 }}>
-              No matching codec families
-            </p>
+            <p className="ds-resource-name">No matching codec families</p>
             <p className="ds-hint">
               Clear or adjust your filter query to view all 10 bundled codec
               families.
@@ -341,68 +334,14 @@ export function CodecsView({
           </div>
         ) : (
           <div className="ds-grid-2">
-            {filteredFamilies.map((family) => {
-              const checked = (selectedMask & (1 << family.bitIndex)) !== 0;
-              const checkId = `codec-family-${family.id}`;
-              return (
-                <article
-                  key={family.id}
-                  className="ds-codec-card"
-                  data-selected={checked}
-                >
-                  <div className="ds-row-between">
-                    <label htmlFor={checkId} className="ds-checkbox-label">
-                      <input
-                        id={checkId}
-                        type="checkbox"
-                        className="ds-checkbox"
-                        checked={checked}
-                        onChange={() => toggleBit(family.bitIndex)}
-                      />
-                      <span>{family.displayName}</span>
-                    </label>
-                    <div className="ds-row" style={{ gap: 6 }}>
-                      {family.recommended && (
-                        <StatusPill tone="neutral" showDefaultIcon={false}>
-                          Recommended
-                        </StatusPill>
-                      )}
-                      <StatusPill tone={getStatusTone(family)}>
-                        {family.statusText}
-                      </StatusPill>
-                    </div>
-                  </div>
-
-                  <p className="ds-hint" style={{ margin: 0 }}>
-                    {family.description}
-                  </p>
-
-                  <div
-                    className="ds-ext-chips"
-                    role="list"
-                    aria-label="Supported extensions"
-                  >
-                    {family.extensions.slice(0, 8).map((ext) => (
-                      <span key={ext} role="listitem" className="ds-ext-chip">
-                        {ext}
-                      </span>
-                    ))}
-                    {family.extensions.length > 8 && (
-                      <span role="listitem" className="ds-ext-chip">
-                        +{family.extensions.length - 8} more
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="ds-row-between">
-                    <span className="ds-label">Current Handler</span>
-                    <span className="ds-hint ds-ellipsis" style={{ margin: 0 }}>
-                      {family.currentHandlerName}
-                    </span>
-                  </div>
-                </article>
-              );
-            })}
+            {filteredFamilies.map((family) => (
+              <CodecFamilyCard
+                key={family.id}
+                family={family}
+                checked={(selectedMask & (1 << family.bitIndex)) !== 0}
+                onToggle={toggleBit}
+              />
+            ))}
           </div>
         )}
       </GlassPanel>

@@ -125,16 +125,16 @@ describe('bridge WebView2 transport & production fail-closed guard', () => {
 
     const receivedA: number[] = [];
     const receivedB: number[] = [];
-    const unsubThrowing = subscribe<{ n: number }>('cache:progress', () => {
+    const unsubThrowing = subscribe('cache:progress', () => {
       throw new Error('subscriber bug');
     });
-    const unsubA = subscribe<{ n: number }>('cache:progress', (p) => receivedA.push(p.n));
-    const unsubB = subscribe<{ n: number }>('cache:progress', (p) => receivedB.push(p.n));
+    const unsubA = subscribe('cache:progress', (p) => receivedA.push(p.percent));
+    const unsubB = subscribe('cache:progress', (p) => receivedB.push(p.percent));
 
     dispatchHostMessage(
       new MessageEvent('message', {
         origin: TRUSTED_ORIGIN,
-        data: { event: 'cache:progress', payload: { n: 10 } },
+        data: { event: 'cache:progress', payload: { operation: 'backup', percent: 10 } },
       })
     );
     expect(receivedA).toEqual([10]);
@@ -145,7 +145,7 @@ describe('bridge WebView2 transport & production fail-closed guard', () => {
     dispatchHostMessage(
       new MessageEvent('message', {
         origin: TRUSTED_ORIGIN,
-        data: { event: 'cache:progress', payload: { n: 20 } },
+        data: { event: 'cache:progress', payload: { operation: 'backup', percent: 20 } },
       })
     );
     expect(receivedA).toEqual([10]);

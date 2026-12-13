@@ -8,6 +8,7 @@ import {
   Shield,
 } from 'lucide-react';
 import { bridge } from '../../lib/bridge';
+import { copyWithToast, type NotifyFn } from '../../lib/format';
 import type { AboutInfoDto, UpdateStatusDto } from '../../lib/types';
 import { Button } from '../../components/ui/Button';
 import { GlassPanel } from '../../components/ui/GlassPanel';
@@ -18,7 +19,7 @@ export interface AboutTabProps {
   updateStatus: UpdateStatusDto | null;
   onUpdateStatusChanged: (next: UpdateStatusDto) => void;
   onOpenUpdateModal: () => void;
-  onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
+  onNotify: NotifyFn;
 }
 
 const RELEASES_URL = 'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases';
@@ -174,17 +175,6 @@ export function AboutTab({
     }
   };
 
-  const handleCopyExample = async (example: string) => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(example);
-        onNotify('info', 'CLI example copied to clipboard.');
-      }
-    } catch {
-      onNotify('warning', 'Clipboard access is unavailable.');
-    }
-  };
-
   const handleOpenExternalUrl = async (url: string) => {
     try {
       const res = await bridge.openExternalUrl(url);
@@ -313,7 +303,7 @@ export function AboutTab({
             </div>
           ))}
         </div>
-        <p className="ds-hint" style={{ margin: 0 }}>
+        <p className="ds-hint">
           Built-in native codecs and desktop shell powered by{' '}
           <strong>craft-libs</strong>, <strong>PDFium</strong>,{' '}
           <strong>resvg</strong>, <strong>Microsoft Edge WebView2</strong>,{' '}
@@ -346,7 +336,13 @@ export function AboutTab({
                         variant="ghost"
                         size="icon"
                         aria-label={`Copy CLI example for ${row.flag}`}
-                        onClick={() => void handleCopyExample(row.example)}
+                        onClick={() =>
+                          void copyWithToast(
+                            row.example,
+                            'CLI example copied to clipboard.',
+                            onNotify
+                          )
+                        }
                       >
                         <Copy size={14} strokeWidth={2} aria-hidden="true" />
                       </Button>

@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent } from 'react';
+import { useCallback, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,7 +10,12 @@ import {
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
 import { useCacheTelemetry } from '../contexts/CacheTelemetryContext';
-import { resolveDroppedPreloadPaths } from '../lib/dropPaths';
+import { useDropzone } from '../hooks/useDropzone';
+import {
+  formatShortIso,
+  getFolderStatusTone,
+  type NotifyFn,
+} from '../lib/format';
 import type {
   CacheProgressEvent,
   CacheSnapshot,
@@ -36,23 +41,7 @@ export interface OverviewViewProps {
   onStagePreloadItems: (items: PreloadPathValidationItem[]) => void;
   onCacheSnapshotUpdated?: (next: CacheSnapshot) => void;
   onNavigate: (view: ViewId) => void;
-  onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
-}
-
-function formatLastBackupShort(iso: string | null): string {
-  if (!iso) return 'Never backed up';
-  try {
-    const dt = new Date(iso);
-    if (Number.isNaN(dt.getTime())) return iso;
-    return dt.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    });
-  } catch {
-    return iso;
-  }
+  onNotify: NotifyFn;
 }
 
 export function OverviewView({
@@ -76,8 +65,25 @@ export function OverviewView({
   const handleSnapshotUpdated = onCacheSnapshotUpdated ?? telemetry.setCacheSnapshot;
   const [busyAction, setBusyAction] = useState<'backup' | 'restore' | null>(null);
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const dragDepthRef = useRef(0);
+
+  const handleDropItems = useCallback(
+    (items: PreloadPathValidationItem[]) => {
+      onStagePreloadItems(items);
+      onNavigate('preload');
+    },
+    [onNavigate, onStagePreloadItems]
+  );
+
+  const handleDropError = useCallback(
+    (msg: string) => onNotify('error', msg),
+    [onNotify]
+  );
+
+  const { dropzoneProps } = useDropzone<HTMLButtonElement>({
+    onItems: handleDropItems,
+    onError: handleDropError,
+    errorMessage: 'Failed to inspect dropped paths.',
+  });
 
   const activeBuckets = (cacheSnapshot?.buckets ?? []).filter(
     (b) => b.sizeBytes > 0
@@ -132,34 +138,8 @@ export function OverviewView({
     }
   };
 
-  const handleQuickDrop = async (e: DragEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    dragDepthRef.current = 0;
-    setDragging(false);
-    try {
-      const items = await resolveDroppedPreloadPaths(e.dataTransfer);
-      if (items.length === 0) return;
-      onStagePreloadItems(items);
-      onNavigate('preload');
-    } catch (err) {
-      onNotify(
-        'error',
-        err instanceof Error ? err.message : 'Failed to inspect dropped paths.'
-      );
-    }
-  };
-
   const backupStatus = cacheSnapshot?.backupFolderStatus;
-  const backupPillTone =
-    backupStatus?.status === 'Writable' || backupStatus?.status === 'WillBeCreated'
-      ? 'ok'
-      : backupStatus?.status === 'WritableAdmin' ||
-          backupStatus?.status === 'WillBeCreatedAdmin'
-        ? 'warning'
-        : backupStatus?.status === 'NotWritable' ||
-            backupStatus?.status === 'InvalidPath'
-          ? 'error'
-          : 'neutral';
+  const backupPillTone = getFolderStatusTone(backupStatus?.status);
 
   const isSchedulePreloading = Boolean(scheduleExecution?.isPreloadingActive);
   const primaryScheduleRun = scheduleExecution?.activeRuns?.[0] ?? null;
@@ -246,9 +226,7 @@ export function OverviewView({
       <div className="ds-grid-2">
         <section className="ds-glass ds-card ds-stack-sm">
           <div className="ds-row-between">
-            <h2 className="ds-label" style={{ margin: 0 }}>
-              Explorer Thumbnail Cache
-            </h2>
+            <h2 className="ds-label">Explorer Thumbnail Cache</h2>
             {saturatedBuckets > 0 ? (
               <StatusPill tone="warning">Spillover Active</StatusPill>
             ) : cacheSnapshot?.resetRecognized ? (
@@ -280,9 +258,7 @@ export function OverviewView({
 
         <section className="ds-glass ds-card ds-stack-sm">
           <div className="ds-row-between">
-            <h2 className="ds-label" style={{ margin: 0 }}>
-              Backup Mirror Snapshot
-            </h2>
+            <h2 className="ds-label">Backup Mirror Snapshot</h2>
             <StatusPill tone={backupPillTone}>
               {backupStatus?.status === 'Writable'
                 ? 'Writable'
@@ -295,7 +271,11 @@ export function OverviewView({
             </span>
             <span className="ds-hint">
               Last backup:{' '}
-              {formatLastBackupShort(cacheSnapshot?.lastBackupDateTimeIso ?? null)}
+              {formatShortIso(cacheSnapshot?.lastBackupDateTimeIso ?? null, {
+                emptyLabel: 'Never backed up',
+                invalidFallback: 'raw',
+                format: 'compact',
+              })}
             </span>
           </div>
           <span className="ds-hint ds-mono ds-ellipsis">
@@ -312,23 +292,8 @@ export function OverviewView({
       <button
         type="button"
         className="ds-overview-dropzone"
-        data-dragging={dragging}
         onClick={() => void handleQuickPickFolders()}
-        onDragEnter={(e) => {
-          e.preventDefault();
-          dragDepthRef.current += 1;
-          setDragging(true);
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-          setDragging(true);
-        }}
-        onDragLeave={() => {
-          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-          if (dragDepthRef.current === 0) setDragging(false);
-        }}
-        onDrop={(e) => void handleQuickDrop(e)}
+        {...dropzoneProps}
       >
         <div className="ds-overview-dropzone-lead">
           <span className="ds-overview-dropzone-icon" aria-hidden="true">

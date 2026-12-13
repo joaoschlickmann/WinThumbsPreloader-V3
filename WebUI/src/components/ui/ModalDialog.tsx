@@ -164,7 +164,7 @@ export function ModalDialog({
         </div>
 
         {description && (
-          <p id={descId} className="ds-dialog-body" style={{ margin: 0 }}>
+          <p id={descId} className="ds-dialog-body">
             {description}
           </p>
         )}
@@ -184,7 +184,6 @@ export interface ConfirmDialogProps {
   confirmLabel: string;
   cancelLabel?: string;
   destructive?: boolean;
-  loading?: boolean;
   children?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
@@ -197,7 +196,6 @@ export function ConfirmDialog({
   confirmLabel,
   cancelLabel = 'Cancel',
   destructive = false,
-  loading = false,
   children,
   onConfirm,
   onCancel,
@@ -246,7 +244,6 @@ export function ConfirmDialog({
         <Button
           type="button"
           variant="secondary"
-          disabled={loading}
           autoFocus={destructive}
           data-dialog-autofocus={destructive ? 'true' : undefined}
           onClick={(e) => handleChoice(e, 'cancel')}
@@ -256,7 +253,6 @@ export function ConfirmDialog({
         <Button
           type="button"
           variant={destructive ? 'danger' : 'primary'}
-          loading={loading}
           autoFocus={!destructive}
           data-dialog-autofocus={!destructive ? 'true' : undefined}
           onClick={(e) => handleChoice(e, 'confirm')}

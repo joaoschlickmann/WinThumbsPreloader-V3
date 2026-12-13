@@ -1,6 +1,8 @@
 import type {
   AdvancedCacheSettingsRequest,
   BootstrapData,
+  BridgeEventMap,
+  BridgeEventName,
   BulkPreset,
   CacheFolderPickResult,
   CacheOperationSummary,
@@ -160,7 +162,7 @@ interface PendingRequest {
 }
 
 const pending = new Map<string, PendingRequest>();
-const subscribers = new Map<string, Set<(payload: unknown) => void>>();
+const subscribers = new Map<BridgeEventName, Set<(payload: unknown) => void>>();
 let listenerAttached = false;
 
 function handleWebViewMessage(event: MessageEvent): void {
@@ -186,7 +188,7 @@ function handleWebViewMessage(event: MessageEvent): void {
   const record = msg as Record<string, unknown>;
 
   if (typeof record.event === 'string') {
-    const handlers = subscribers.get(record.event);
+    const handlers = subscribers.get(record.event as BridgeEventName);
     if (handlers) {
       for (const handler of handlers) {
         try {
@@ -227,10 +229,6 @@ function ensureWebViewListener(): WebView2Bridge | null {
     listenerAttached = true;
   }
   return webview;
-}
-
-export function isWebView2Host(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.chrome?.webview);
 }
 
 function sendCorrelatedRequest<T>(
@@ -331,9 +329,9 @@ export async function invokeWithFiles<T = unknown>(
   );
 }
 
-export function subscribe<T = unknown>(
-  eventName: string,
-  handler: (payload: T) => void
+export function subscribe<K extends BridgeEventName>(
+  eventName: K,
+  handler: (payload: BridgeEventMap[K]) => void
 ): () => void {
   ensureWebViewListener();
 
@@ -344,7 +342,7 @@ export function subscribe<T = unknown>(
   }
 
   const targetSet = set;
-  const wrapped = (payload: unknown) => handler(payload as T);
+  const wrapped = (payload: unknown) => handler(payload as BridgeEventMap[K]);
   targetSet.add(wrapped);
 
   return () => {
@@ -355,7 +353,10 @@ export function subscribe<T = unknown>(
   };
 }
 
-export function dispatchSyntheticBridgeEvent(eventName: string, payload: unknown): void {
+export function dispatchSyntheticBridgeEvent<K extends BridgeEventName>(
+  eventName: K,
+  payload: BridgeEventMap[K]
+): void {
   const handlers = subscribers.get(eventName);
   if (handlers) {
     for (const handler of [...handlers]) {

@@ -4,11 +4,11 @@ import {
   Monitor,
   Moon,
   RotateCcw,
-  Save,
   Shield,
   Sun,
 } from 'lucide-react';
 import { bridge } from '../../lib/bridge';
+import type { NotifyFn } from '../../lib/format';
 import type {
   GeneralSettingsDto,
   SettingsStateDto,
@@ -21,18 +21,8 @@ import { ConfirmDialog } from '../../components/ui/ModalDialog';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { StatusPill } from '../../components/ui/StatusPill';
 import { Switch } from '../../components/ui/Switch';
-
-const THUMBNAIL_SIZES = [
-  '16',
-  '32',
-  '48',
-  '96',
-  '256',
-  '768',
-  '1280',
-  '1920',
-  '2560',
-] as const;
+import { GeneralDelaysPanel } from './GeneralDelaysPanel';
+import { GeneralSizesPanel, THUMBNAIL_SIZES } from './GeneralSizesPanel';
 
 const PROCESS_PRIORITIES = [
   'Realtime',
@@ -43,15 +33,13 @@ const PROCESS_PRIORITIES = [
   'Idle',
 ] as const;
 
-const TIME_UNITS = ['Seconds', 'Minutes', 'Hours'] as const;
-
 export interface GeneralTabProps {
   general: GeneralSettingsDto;
   themeMode: ThemeMode;
   systemTheme: 'dark' | 'light';
   onThemeChange: (next: ThemeMode) => void;
   onStateUpdated: (next: SettingsStateDto) => void;
-  onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
+  onNotify: NotifyFn;
 }
 
 export function GeneralTab({
@@ -98,11 +86,6 @@ export function GeneralTab({
   const threadsId = useId();
   const priorityId = useId();
   const speedId = useId();
-  const presetId = useId();
-  const waitPreloadValId = useId();
-  const waitPreloadUnitId = useId();
-  const waitCacheValId = useId();
-  const waitCacheUnitId = useId();
 
   useEffect(() => {
     setAdmin(general.admin);
@@ -140,15 +123,6 @@ export function GeneralTab({
       return THUMBNAIL_SIZES.filter((s) => s === size || prev.includes(s));
     });
   };
-
-  const currentPresetValue =
-    selectedSizes.join(',') === '96,256'
-      ? '96,256'
-      : selectedSizes.join(',') === '256'
-        ? '256'
-        : selectedSizes.join(',') === '768'
-          ? '768'
-          : 'custom';
 
   const applyPreset = (value: string) => {
     if (value === '96,256') setSelectedSizes(['96', '256']);
@@ -402,152 +376,28 @@ export function GeneralTab({
         </div>
       </GlassPanel>
 
-      <GlassPanel title="Requested Thumbnail Sizes">
-        <div className="ds-field">
-          <label htmlFor={presetId} className="ds-label">
-            Size Presets
-          </label>
-          <select
-            id={presetId}
-            className="ds-select"
-            value={currentPresetValue}
-            onChange={(e) => applyPreset(e.target.value)}
-          >
-            <option value="96,256">Most Common Sizes (96, 256)</option>
-            <option value="256">Explorer Size / Photos Small (256)</option>
-            <option value="768">Photos Large / Medium (768)</option>
-            {currentPresetValue === 'custom' && (
-              <option value="custom">Custom Selection</option>
-            )}
-          </select>
-        </div>
+      <GeneralSizesPanel
+        selectedSizes={selectedSizes}
+        onToggleSize={toggleSize}
+        onApplyPreset={applyPreset}
+      />
 
-        <div
-          className="ds-size-grid"
-          role="group"
-          aria-label="Requested thumbnail sizes"
-        >
-          {THUMBNAIL_SIZES.map((size) => (
-            <label key={size} className="ds-size-option">
-              <input
-                type="checkbox"
-                className="ds-checkbox"
-                checked={selectedSizes.includes(size)}
-                onChange={() => toggleSize(size)}
-              />
-              <span>{size} px</span>
-            </label>
-          ))}
-        </div>
-      </GlassPanel>
-
-      <GlassPanel title="Completion &amp; Backup Delays">
-        <div className="ds-stack-md">
-          <Switch
-            label="Wait After Preload Completion"
-            hint="Pause briefly before closing the progress dialog (0 = wait indefinitely)."
-            checked={waitPreload}
-            onChange={setWaitPreload}
-          />
-          <div className="ds-row">
-            <div className="ds-field" style={{ flex: '1 1 140px' }}>
-              <label htmlFor={waitPreloadValId} className="ds-label">
-                Delay (0 = wait indefinitely)
-              </label>
-              <DraftNumberInput
-                id={waitPreloadValId}
-                min={0}
-                max={waitPreloadUnit === 'Hours' ? 24 : 60}
-                fallback={0}
-                className="ds-input"
-                disabled={!waitPreload}
-                value={waitPreloadTime}
-                onCommit={setWaitPreloadTime}
-              />
-            </div>
-            <div className="ds-field" style={{ flex: '1 1 160px' }}>
-              <label htmlFor={waitPreloadUnitId} className="ds-label">
-                Unit
-              </label>
-              <select
-                id={waitPreloadUnitId}
-                className="ds-select"
-                disabled={!waitPreload}
-                value={waitPreloadUnit}
-                onChange={(e) => setWaitPreloadUnit(e.target.value)}
-              >
-                {TIME_UNITS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <hr className="ds-divider" />
-
-          <Switch
-            label="Wait After Cache Backup"
-            hint="Delay between finishing preload and triggering post-preload cache backup (0 = wait indefinitely)."
-            checked={waitCache}
-            onChange={setWaitCache}
-          />
-          <div className="ds-row">
-            <div className="ds-field" style={{ flex: '1 1 140px' }}>
-              <label htmlFor={waitCacheValId} className="ds-label">
-                Delay (0 = wait indefinitely)
-              </label>
-              <DraftNumberInput
-                id={waitCacheValId}
-                min={0}
-                max={waitCacheUnit === 'Hours' ? 24 : 60}
-                fallback={0}
-                className="ds-input"
-                disabled={!waitCache}
-                value={waitCacheTime}
-                onCommit={setWaitCacheTime}
-              />
-            </div>
-            <div className="ds-field" style={{ flex: '1 1 160px' }}>
-              <label htmlFor={waitCacheUnitId} className="ds-label">
-                Unit
-              </label>
-              <select
-                id={waitCacheUnitId}
-                className="ds-select"
-                disabled={!waitCache}
-                value={waitCacheUnit}
-                onChange={(e) => setWaitCacheUnit(e.target.value)}
-              >
-                {TIME_UNITS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <hr className="ds-divider" />
-
-        <div className="ds-row-between">
-          <span className="ds-hint">
-            Saves concurrency, thumbnail size, priority, and wait timer defaults.
-          </span>
-          <Button
-            variant="primary"
-            loading={busyAction === 'save'}
-            loadingLabel="Saving..."
-            disabled={busyAction !== null}
-            onClick={() => void handleSaveGeneral()}
-          >
-            <Save size={14} strokeWidth={2} aria-hidden="true" />
-            <span>Save General Settings</span>
-          </Button>
-        </div>
-      </GlassPanel>
+      <GeneralDelaysPanel
+        waitPreload={waitPreload}
+        onWaitPreloadChange={setWaitPreload}
+        waitPreloadTime={waitPreloadTime}
+        onWaitPreloadTimeChange={setWaitPreloadTime}
+        waitPreloadUnit={waitPreloadUnit}
+        onWaitPreloadUnitChange={setWaitPreloadUnit}
+        waitCache={waitCache}
+        onWaitCacheChange={setWaitCache}
+        waitCacheTime={waitCacheTime}
+        onWaitCacheTimeChange={setWaitCacheTime}
+        waitCacheUnit={waitCacheUnit}
+        onWaitCacheUnitChange={setWaitCacheUnit}
+        busyAction={busyAction}
+        onSave={() => void handleSaveGeneral()}
+      />
 
       <section className="ds-danger-zone" aria-label="Reset general defaults">
         <div className="ds-danger-zone-meta">

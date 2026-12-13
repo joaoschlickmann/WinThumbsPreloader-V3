@@ -7,6 +7,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { bridge } from '../../lib/bridge';
+import { getFolderStatusTone, type NotifyFn } from '../../lib/format';
 import type {
   LogFolderStatusDto,
   LoggingSettingsDto,
@@ -16,14 +17,14 @@ import { Button } from '../../components/ui/Button';
 import { DraftNumberInput } from '../../components/ui/DraftNumberInput';
 import { GlassPanel } from '../../components/ui/GlassPanel';
 import { ConfirmDialog } from '../../components/ui/ModalDialog';
-import { StatusPill, type StatusTone } from '../../components/ui/StatusPill';
+import { StatusPill } from '../../components/ui/StatusPill';
 import { Switch } from '../../components/ui/Switch';
 
 export interface LoggingTabProps {
   logging: LoggingSettingsDto;
   onStateUpdated: (next: SettingsStateDto) => void;
   onLogsSizeCleared?: (formatted: string) => void;
-  onNotify: (tone: 'info' | 'warning' | 'error', message: string) => void;
+  onNotify: NotifyFn;
 }
 
 const LOG_LEVELS = [
@@ -33,22 +34,6 @@ const LOG_LEVELS = [
   { value: 3, label: '3: All Logging' },
   { value: 4, label: '4: Debug Logging' },
 ] as const;
-
-function getFolderStatusTone(status: string): StatusTone {
-  switch (status) {
-    case 'Writable':
-    case 'WillBeCreated':
-      return 'active';
-    case 'WritableAdmin':
-    case 'WillBeCreatedAdmin':
-      return 'warning';
-    case 'NotWritable':
-    case 'InvalidPath':
-      return 'error';
-    default:
-      return 'neutral';
-  }
-}
 
 export function LoggingTab({
   logging,
@@ -278,7 +263,7 @@ export function LoggingTab({
             <label htmlFor={folderId} className="ds-label">
               Logs Folder
             </label>
-            <StatusPill tone={getFolderStatusTone(folderStatus.status)}>
+            <StatusPill tone={getFolderStatusTone(folderStatus.status, 'active')}>
               {folderStatus.message || folderStatus.status}
             </StatusPill>
           </div>

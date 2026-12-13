@@ -7,6 +7,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { bridge } from '../lib/bridge';
+import { formatInstallerSize } from '../lib/format';
 import type { UpdateProgressEvent, UpdateStatusDto } from '../lib/types';
 import { Button } from './ui/Button';
 import { ModalDialog } from './ui/ModalDialog';
@@ -20,12 +21,6 @@ export interface UpdateModalProps {
   onStatusUpdated: (next: UpdateStatusDto) => void;
   onClearProgress?: () => void;
   onClose: () => void;
-}
-
-function formatInstallerSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '';
-  const mb = bytes / (1024 * 1024);
-  return `${mb.toFixed(1)} MB`;
 }
 
 export function UpdateModal({
@@ -67,12 +62,13 @@ export function UpdateModal({
       const next = await bridge.checkForUpdates();
       onStatusUpdated(next);
       if (!next.isUpdateAvailable) {
+        const displayVer = next.currentVersion || currentVersion;
         setFeedback({
           tone: next.state === 'Error' ? 'error' : 'info',
           message:
             next.state === 'Error'
               ? 'Could not reach GitHub releases. Check your internet connection.'
-              : `WinThumbsPreloader v${next.currentVersion || currentVersion} is up to date.`,
+              : `WinThumbsPreloader${displayVer ? ` v${displayVer}` : ''} is up to date.`,
         });
       }
     } catch (err) {
@@ -170,7 +166,9 @@ export function UpdateModal({
           <div className="ds-row-between">
             <span className="ds-label">Installed Version</span>
             <span className="ds-mono">
-              v{updateStatus?.currentVersion || currentVersion}
+              {updateStatus?.currentVersion || currentVersion
+                ? `v${updateStatus?.currentVersion || currentVersion}`
+                : '—'}
             </span>
           </div>
           <div className="ds-row-between">
