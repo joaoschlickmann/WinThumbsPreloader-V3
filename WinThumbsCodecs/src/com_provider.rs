@@ -11,7 +11,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::{IThumbnailProvider, IThumbnailProvider_Impl, WTS_ALPHATYPE};
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result as WinResult, implement};
 
-use crate::{CodecKind, LOCK_COUNT, OBJECT_COUNT, bitmap, decoders};
+use crate::bitmap;
+use crate::decoders;
+use crate::runtime::{CodecKind, LOCK_COUNT, OBJECT_COUNT, dec_saturating};
 
 #[implement(IClassFactory)]
 pub(crate) struct CodecClassFactory {
@@ -27,7 +29,7 @@ impl CodecClassFactory {
 
 impl Drop for CodecClassFactory {
     fn drop(&mut self) {
-        crate::dec_saturating(&OBJECT_COUNT);
+        dec_saturating(&OBJECT_COUNT);
     }
 }
 
@@ -93,7 +95,7 @@ impl IClassFactory_Impl for CodecClassFactory_Impl {
         if flock.as_bool() {
             LOCK_COUNT.fetch_add(1, Ordering::Relaxed);
         } else {
-            crate::dec_saturating(&LOCK_COUNT);
+            dec_saturating(&LOCK_COUNT);
         }
         Ok(())
     }
@@ -117,7 +119,7 @@ impl ThumbnailProvider {
 
 impl Drop for ThumbnailProvider {
     fn drop(&mut self) {
-        crate::dec_saturating(&OBJECT_COUNT);
+        dec_saturating(&OBJECT_COUNT);
     }
 }
 

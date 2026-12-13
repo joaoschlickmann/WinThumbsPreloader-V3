@@ -1,7 +1,7 @@
 use windows::Win32::System::Com::IStream;
 
-use crate::CodecKind;
 use crate::bitmap::ThumbBitmap;
+use crate::runtime::CodecKind;
 
 pub mod affinity;
 pub mod cdr;

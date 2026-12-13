@@ -1,5 +1,6 @@
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use WinThumbsCodecs::{
@@ -11,15 +12,21 @@ use WinThumbsCodecs::{
 use craft_psd::{ColorMode, ImageResource, LayerSpec, PixelData, PsdBuilder, Version, resources};
 use flate2::{Compression as GzCompression, write::GzEncoder};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, E_UNEXPECTED,
-    HGLOBAL, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER,
+    E_UNEXPECTED, HGLOBAL, S_FALSE, S_OK,
 };
-use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+    GetObjectW, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{IClassFactory, IStream};
+use windows::Win32::System::Com::{
+    IClassFactory, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG,
+    STGC, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
 use windows::Win32::UI::Shell::{IThumbnailProvider, WTS_ALPHATYPE};
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface, Ref, Result as WinResult, implement};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
@@ -837,4 +844,327 @@ fn com_negative_contracts_return_standard_hresults() {
     let double_init_err = unsafe { init.Initialize(&stream, 0) }
         .expect_err("expected E_UNEXPECTED on double Initialize");
     assert_eq!(double_init_err.code(), E_UNEXPECTED);
+}
+
+#[implement(IStream)]
+struct SpyStream {
+    data: Vec<u8>,
+    pos: std::sync::Mutex<usize>,
+    bytes_read: AtomicU64,
+    seek_zero_calls: AtomicUsize,
+}
+
+impl SpyStream {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            pos: std::sync::Mutex::new(0),
+            bytes_read: AtomicU64::new(0),
+            seek_zero_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Acquire)
+    }
+
+    fn seek_zero_count(&self) -> usize {
+        self.seek_zero_calls.load(Ordering::Acquire)
+    }
+}
+
+impl ISequentialStream_Impl for SpyStream_Impl {
+    fn Read(&self, pv: *mut core::ffi::c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+        if pv.is_null() {
+            return E_POINTER;
+        }
+        let mut guard = self.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let avail = self.data.len().saturating_sub(*guard);
+        let n = (cb as usize).min(avail);
+        if n > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.data[*guard..].as_ptr(), pv.cast::<u8>(), n);
+            }
+            *guard += n;
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if !pcbread.is_null() {
+            unsafe { *pcbread = n as u32 };
+        }
+        if n < cb as usize { S_FALSE } else { S_OK }
+    }
+
+    fn Write(&self, _pv: *const core::ffi::c_void, _cb: u32, _pcbwritten: *mut u32) -> HRESULT {
+        E_NOTIMPL
+    }
+}
+
+impl IStream_Impl for SpyStream_Impl {
+    fn Seek(
+        &self,
+        dlibmove: i64,
+        dworigin: STREAM_SEEK,
+        plibnewposition: *mut u64,
+    ) -> WinResult<()> {
+        let mut guard = self.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let base: i128 = match dworigin {
+            STREAM_SEEK_SET => 0,
+            STREAM_SEEK_CUR => *guard as i128,
+            STREAM_SEEK_END => self.data.len() as i128,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        let target = base + i128::from(dlibmove);
+        if target < 0 || target > self.data.len() as i128 {
+            return Err(E_INVALIDARG.into());
+        }
+        if dworigin == STREAM_SEEK_SET && dlibmove == 0 {
+            self.seek_zero_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        *guard = target as usize;
+        if !plibnewposition.is_null() {
+            unsafe { *plibnewposition = *guard as u64 };
+        }
+        Ok(())
+    }
+
+    fn SetSize(&self, _libnewsize: u64) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn CopyTo(
+        &self,
+        _pstm: Ref<'_, IStream>,
+        _cb: u64,
+        _pcbread: *mut u64,
+        _pcbwritten: *mut u64,
+    ) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Commit(&self, _grfcommitflags: &STGC) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Revert(&self) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn LockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: &LOCKTYPE) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Stat(&self, pstatstg: *mut STATSTG, _grfstatflag: &STATFLAG) -> WinResult<()> {
+        if pstatstg.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe {
+            *pstatstg = STATSTG {
+                cbSize: self.data.len() as u64,
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn Clone(&self) -> WinResult<IStream> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+fn make_indd_with_tag(tag_name: &str, padding_bytes: usize, jpeg: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut out = vec![0u8; padding_bytes];
+    out.extend_from_slice(b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>");
+    out.extend_from_slice(format!("<{tag_name}>").as_bytes());
+    out.extend_from_slice(b64.as_bytes());
+    out.extend_from_slice(format!("</{tag_name}><?xpacket end=\"w\"?>").as_bytes());
+    out
+}
+
+fn gdi_bitmap_is_alive(hbmp: HBITMAP) -> bool {
+    if hbmp.is_invalid() {
+        return false;
+    }
+    let mut bm = BITMAP::default();
+    let res = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        )
+    };
+    res > 0
+}
+
+fn create_test_dib(width: i32, height: i32) -> HBITMAP {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = core::ptr::null_mut();
+    unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .expect("CreateDIBSection")
+}
+
+#[test]
+fn indd_single_pass_xmp_scan_handles_both_prefixes_without_rewinding() {
+    let jpeg = encode_jpeg_rgb(16, 12, &[40u8, 120, 210].repeat(16 * 12));
+
+    // Place payloads well past the 256 KiB chunk boundary and test both prefixes.
+    for tag in ["xmpGImg:image", "xapGImg:image"] {
+        let indd = make_indd_with_tag(tag, 300 * 1024, &jpeg);
+        let spy = SpyStream::new(indd.clone());
+        let stream: IStream = spy.into();
+        let impl_ref: &SpyStream = unsafe { windows::core::AsImpl::as_impl(&stream) };
+
+        let bmp = indd_xd::decode_indd_or_idml_stream(&stream)
+            .unwrap_or_else(|e| panic!("single-pass INDD decode failed for {tag}: {e}"));
+        assert_eq!((bmp.width, bmp.height), (16, 12));
+
+        // 4-byte prefix read + single forward scan => at most 2 seeks to 0 and 1 pass of bytes.
+        assert_eq!(
+            impl_ref.seek_zero_count(),
+            2,
+            "expected single stream scan for {tag}"
+        );
+        assert!(
+            impl_ref.total_bytes_read() <= indd.len() as u64 + 4,
+            "stream scanned more than once for {tag}: read {} vs len {}",
+            impl_ref.total_bytes_read(),
+            indd.len()
+        );
+
+        let slice_bmp = indd_xd::decode_indd_bytes(&indd)
+            .unwrap_or_else(|e| panic!("slice INDD decode failed for {tag}: {e}"));
+        assert_eq!((slice_bmp.width, slice_bmp.height), (16, 12));
+    }
+
+    // Corrupt <xmpGImg:image> followed by valid <xapGImg:image> in slice path.
+    let mut fallback_slice = b"<xmpGImg:image>not-valid-base64!!!</xmpGImg:image>".to_vec();
+    fallback_slice.extend_from_slice(&make_indd_with_tag("xapGImg:image", 128, &jpeg));
+    let recovered = indd_xd::decode_indd_bytes(&fallback_slice).expect("fallback to xapGImg");
+    assert_eq!((recovered.width, recovered.height), (16, 12));
+}
+
+#[test]
+fn scoped_bitmap_handle_frees_hbmp_on_drop_and_unwind_unless_disarmed() {
+    // 1. Normal scope drop deletes HBITMAP.
+    let raw_drop = create_test_dib(8, 8);
+    assert!(gdi_bitmap_is_alive(raw_drop));
+    {
+        let guard = bitmap::ScopedBitmapHandle::new(raw_drop);
+        assert!(guard.is_valid());
+        assert_eq!(guard.as_raw(), raw_drop);
+    }
+    assert!(
+        !gdi_bitmap_is_alive(raw_drop),
+        "ScopedBitmapHandle failed to delete HBITMAP on drop"
+    );
+
+    // 2. Panic/unwind deletes HBITMAP.
+    let raw_panic = create_test_dib(8, 8);
+    assert!(gdi_bitmap_is_alive(raw_panic));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = bitmap::ScopedBitmapHandle::new(raw_panic);
+        panic!("simulated failure during DIB pixel copy");
+    }));
+    assert!(caught.is_err());
+    assert!(
+        !gdi_bitmap_is_alive(raw_panic),
+        "ScopedBitmapHandle leaked HBITMAP across panic unwind"
+    );
+
+    // 3. into_raw() disarms guard so caller retains ownership.
+    let raw_owned = create_test_dib(8, 8);
+    let returned = {
+        let guard = bitmap::ScopedBitmapHandle::new(raw_owned);
+        guard.into_raw().expect("expected disarmed HBITMAP")
+    };
+    assert_eq!(returned, raw_owned);
+    assert!(gdi_bitmap_is_alive(returned));
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(returned.0));
+    }
+    assert!(!gdi_bitmap_is_alive(returned));
+
+    // 4. Invalid/null handle drops safely as a no-op.
+    let empty = bitmap::ScopedBitmapHandle::new(HBITMAP::default());
+    assert!(!empty.is_valid());
+    drop(empty);
+}
+
+#[test]
+fn overflow_and_clamp_cx_edge_cases_across_bitmap_raw_and_pdf() {
+    ensure_test_codecs_dir();
+
+    // clamp_cx bounds
+    assert_eq!(bitmap::clamp_cx(0), 1);
+    assert_eq!(bitmap::clamp_cx(1), 1);
+    assert_eq!(bitmap::clamp_cx(256), 256);
+    assert_eq!(bitmap::clamp_cx(u32::MAX), bitmap::MAX_THUMB_DIM);
+
+    // bitmap overflow & dimension cap checks
+    assert!(bitmap::validate_dimensions(u32::MAX, u32::MAX, 0).is_err());
+    assert!(bitmap::validate_dimensions(0, 16, 0).is_err());
+    assert!(bitmap::validate_dimensions(4, 4, 16).is_err());
+    assert_eq!(bitmap::validate_dimensions(4, 4, 64).expect("valid dims"), 64);
+
+    let oversized_bmp = bitmap::ThumbBitmap {
+        width: bitmap::MAX_THUMB_DIM + 1,
+        height: 1,
+        pixels: vec![0u8; (bitmap::MAX_THUMB_DIM as usize + 1) * 4],
+        layout: bitmap::PixelLayout::RgbaStraight,
+        has_alpha: false,
+    };
+    assert!(bitmap::to_hbitmap(&oversized_bmp).is_err());
+
+    // pdf_ai clamp_cx + checked_mul layout edge cases
+    assert!(pdf_ai::checked_bgra_buffer_len(u32::MAX, u32::MAX).is_err());
+    let (min_w, min_h, min_stride, min_len) =
+        pdf_ai::compute_render_layout(100.0, 50.0, 0).expect("cx=0 clamps to 1");
+    assert_eq!((min_w, min_h, min_stride, min_len), (1, 1, 4, 4));
+
+    let (max_w, max_h, max_stride, max_len) =
+        pdf_ai::compute_render_layout(100.0, 50.0, u32::MAX).expect("cx=MAX clamps to MAX_THUMB_DIM");
+    assert_eq!(max_w, bitmap::MAX_THUMB_DIM);
+    assert_eq!(max_h, bitmap::MAX_THUMB_DIM / 2);
+    assert_eq!(max_stride, (max_w as usize) * 4);
+    assert_eq!(max_len, max_stride * (max_h as usize));
+
+    assert!(pdf_ai::compute_render_layout(f32::NAN, 100.0, 128).is_err());
+    assert!(pdf_ai::compute_render_layout(0.0, 100.0, 128).is_err());
+
+    let pdf = make_minimal_pdf();
+    let pdf_min = pdf_ai::render_pdf_bytes(&pdf, 0).expect("render pdf cx=0");
+    assert_eq!((pdf_min.width, pdf_min.height), (1, 1));
+    let pdf_max = pdf_ai::render_pdf_bytes(&pdf, u32::MAX).expect("render pdf cx=u32::MAX");
+    assert_eq!((pdf_max.width, pdf_max.height), (bitmap::MAX_THUMB_DIM, bitmap::MAX_THUMB_DIM));
+
+    // raw checked_mul + clamp_cx edge cases
+    assert!(raw::checked_jxl_rgba_len(u32::MAX, u32::MAX).is_err());
+    assert!(raw::jxl_rgb_to_rgba_checked(bitmap::MAX_DECODE_DIM + 1, 1, 8, &[]).is_err());
+    assert!(raw::jxl_rgb_to_rgba_checked(4, 4, 8, &[0u16; 3]).is_err());
+    let jxl_rgba = raw::jxl_rgb_to_rgba_checked(2, 1, 10, &[0x3FF, 0x200, 0x000, 0x100, 0x3FF, 0x200])
+        .expect("10-bit jxl rgb conversion");
+    assert_eq!(jxl_rgba, vec![255, 128, 0, 255, 64, 255, 128, 255]);
+
+    let raw_jpeg = encode_jpeg_rgb(32, 16, &[20u8, 140, 230].repeat(32 * 16));
+    let dng = make_synthetic_dng_with_jpeg(32, 16, 1, &raw_jpeg);
+    let raw_min = raw::decode_bytes(&dng, 0).expect("decode raw cx=0");
+    assert_eq!((raw_min.width, raw_min.height), (1, 1));
+    let raw_max = raw::decode_bytes(&dng, u32::MAX).expect("decode raw cx=u32::MAX");
+    assert_eq!((raw_max.width, raw_max.height), (32, 16));
 }

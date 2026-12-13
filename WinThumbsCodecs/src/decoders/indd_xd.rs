@@ -5,13 +5,19 @@ use windows::Win32::System::Com::IStream;
 use zip::ZipArchive;
 
 use crate::bitmap::{ThumbBitmap, decode_image_capped, default_image_limits};
-use crate::stream::{SMALL_MAX_STREAM_BYTES, StreamReader, find_subslice};
+use crate::stream::{
+    SMALL_MAX_STREAM_BYTES, StreamReader, find_earliest_subslice, find_subslice,
+};
 
 const MAX_INDD_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_XMP_IMAGE_B64_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 256;
 const MAX_ZIP_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDML_TOTAL_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+const XMP_IMAGE_TAGS: [(&[u8], &[u8]); 2] = [
+    (b"<xmpGImg:image>", b"</xmpGImg:image>"),
+    (b"<xapGImg:image>", b"</xapGImg:image>"),
+];
 
 pub fn decode_indd_or_idml_stream(stream: &IStream) -> Result<ThumbBitmap, String> {
     let reader = StreamReader::open(stream)?;
@@ -22,18 +28,12 @@ pub fn decode_indd_or_idml_stream(stream: &IStream) -> Result<ThumbBitmap, Strin
         return decode_idml_bytes(&bytes);
     }
 
-    for (start_tag, end_tag) in [
-        (&b"<xmpGImg:image>"[..], &b"</xmpGImg:image>"[..]),
-        (&b"<xapGImg:image>"[..], &b"</xapGImg:image>"[..]),
-    ] {
-        if let Some(payload) = reader.scan_for_bounded_tag(
-            MAX_INDD_SCAN_BYTES,
-            start_tag,
-            end_tag,
-            MAX_XMP_IMAGE_B64_BYTES,
-        )? {
-            return decode_xmp_base64_jpeg(&payload);
-        }
+    if let Some(payload) = reader.scan_for_any_bounded_tag(
+        MAX_INDD_SCAN_BYTES,
+        &XMP_IMAGE_TAGS,
+        MAX_XMP_IMAGE_B64_BYTES,
+    )? {
+        return decode_xmp_base64_jpeg(&payload);
     }
 
     Err("No embedded XMP thumbnail found in INDD file".to_string())
@@ -153,20 +153,20 @@ fn read_zip_entry_capped<R: Read>(
 }
 
 fn extract_xmp_jpeg_from_slice(bytes: &[u8]) -> Option<ThumbBitmap> {
-    for (start_tag, end_tag) in [
-        (&b"<xmpGImg:image>"[..], &b"</xmpGImg:image>"[..]),
-        (&b"<xapGImg:image>"[..], &b"</xapGImg:image>"[..]),
-    ] {
-        let Some(start) = find_subslice(bytes, start_tag) else {
-            continue;
-        };
-        let after = &bytes[start + start_tag.len()..];
+    let start_tags = [XMP_IMAGE_TAGS[0].0, XMP_IMAGE_TAGS[1].0];
+    let mut offset = 0usize;
+    while let Some((rel_start, tag_idx)) = find_earliest_subslice(&bytes[offset..], &start_tags) {
+        let (start_tag, end_tag) = XMP_IMAGE_TAGS[tag_idx];
+        let after_idx = offset + rel_start + start_tag.len();
+        let after = &bytes[after_idx..];
         let search_slice = &after[..after.len().min(MAX_XMP_IMAGE_B64_BYTES)];
-        let Some(end) = find_subslice(search_slice, end_tag) else {
-            continue;
-        };
-        if let Ok(bmp) = decode_xmp_base64_jpeg(&search_slice[..end]) {
-            return Some(bmp);
+        if let Some(end) = find_subslice(search_slice, end_tag) {
+            if let Ok(bmp) = decode_xmp_base64_jpeg(&search_slice[..end]) {
+                return Some(bmp);
+            }
+            offset = after_idx + end + end_tag.len();
+        } else {
+            offset = after_idx;
         }
     }
     None
@@ -201,4 +201,36 @@ fn decode_xmp_base64_jpeg(raw_b64: &[u8]) -> Result<ThumbBitmap, String> {
     )
     .map_err(|e| format!("Invalid JPEG XMP thumbnail: {e}"))?;
     ThumbBitmap::from_dynamic_image(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_jpeg_b64() -> String {
+        let img = image::RgbImage::from_raw(2, 2, vec![200u8, 40, 20, 20, 200, 40, 40, 20, 200, 255, 255, 255])
+            .expect("rgb");
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .expect("jpeg");
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    }
+
+    #[test]
+    fn extract_xmp_jpeg_from_slice_supports_both_prefixes_in_single_pass() {
+        let b64 = tiny_jpeg_b64();
+        let xmp = format!("<xmpGImg:image>{b64}</xmpGImg:image>");
+        let xap = format!("<xapGImg:image>{b64}</xapGImg:image>");
+
+        let bmp_xmp = extract_xmp_jpeg_from_slice(xmp.as_bytes()).expect("xmpGImg");
+        let bmp_xap = extract_xmp_jpeg_from_slice(xap.as_bytes()).expect("xapGImg");
+        assert_eq!((bmp_xmp.width, bmp_xmp.height), (2, 2));
+        assert_eq!((bmp_xap.width, bmp_xap.height), (2, 2));
+
+        let unclosed_then_valid = format!("<xmpGImg:image><xapGImg:image>{b64}</xapGImg:image>");
+        let recovered = extract_xmp_jpeg_from_slice(unclosed_then_valid.as_bytes())
+            .expect("skip unclosed tag and decode xapGImg");
+        assert_eq!((recovered.width, recovered.height), (2, 2));
+    }
 }

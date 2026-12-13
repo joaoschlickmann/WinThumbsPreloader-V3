@@ -11,8 +11,8 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{HSTRING, PCSTR};
 
-use crate::bitmap::{ThumbBitmap, fit_dimensions};
-use crate::dll_directory;
+use crate::bitmap::{ThumbBitmap, clamp_cx, fit_dimensions};
+use crate::runtime::{dll_directory, pin_module_for_global_state};
 use crate::stream::{DEFAULT_MAX_STREAM_BYTES, StreamReader};
 
 type FpdfDocument = *mut c_void;
@@ -162,7 +162,7 @@ fn ensure_pdfium_loaded(slot: &mut Option<PdfiumApi>) -> Result<&PdfiumApi, Stri
             }
         };
 
-        crate::pin_module_for_global_state();
+        pin_module_for_global_state();
 
         let config = FpdfLibraryConfig {
             version: 2,
@@ -261,6 +261,35 @@ pub fn render_pdf_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
     render_pdf_bytes_with_timeout(bytes, cx, DEFAULT_PDF_RENDER_TIMEOUT)
 }
 
+pub fn checked_bgra_buffer_len(width: u32, height: u32) -> Result<(usize, usize), String> {
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "Stride overflow".to_string())?;
+    let buf_len = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Buffer length overflow".to_string())?;
+    Ok((stride, buf_len))
+}
+
+pub fn compute_render_layout(
+    raw_w: f32,
+    raw_h: f32,
+    cx: u32,
+) -> Result<(u32, u32, usize, usize), String> {
+    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
+        return Err("Invalid PDF page dimensions".to_string());
+    }
+    let target_cx = clamp_cx(cx);
+    // Scale page points up cleanly before fitting so small point pages render sharply at `target_cx`.
+    let max_pt = f64::from(raw_w).max(f64::from(raw_h));
+    let scale = f64::from(target_cx) / max_pt;
+    let src_w = ((f64::from(raw_w) * scale).round().max(1.0)) as u32;
+    let src_h = ((f64::from(raw_h) * scale).round().max(1.0)) as u32;
+    let (dst_w, dst_h) = fit_dimensions(src_w, src_h, target_cx)?;
+    let (stride, buf_len) = checked_bgra_buffer_len(dst_w, dst_h)?;
+    Ok((dst_w, dst_h, stride, buf_len))
+}
+
 pub fn render_pdf_bytes_with_timeout(
     bytes: &[u8],
     cx: u32,
@@ -296,32 +325,22 @@ pub fn render_pdf_bytes_with_timeout(
 
     let raw_w = unsafe { (api.get_page_width_f)(page_guard.page) };
     let raw_h = unsafe { (api.get_page_height_f)(page_guard.page) };
-    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
-        return Err("Invalid PDF page dimensions".to_string());
-    }
-
-    // Scale page points up cleanly before fitting so small point pages render sharply at `cx`.
-    let max_pt = raw_w.max(raw_h);
-    let scale = (cx.max(1) as f32) / max_pt;
-    let src_w = ((raw_w * scale).round().max(1.0)) as u32;
-    let src_h = ((raw_h * scale).round().max(1.0)) as u32;
-    let (dst_w, dst_h) = fit_dimensions(src_w, src_h, cx)?;
-
-    let stride = (dst_w as usize)
-        .checked_mul(4)
-        .ok_or_else(|| "Stride overflow".to_string())?;
-    let buf_len = stride
-        .checked_mul(dst_h as usize)
-        .ok_or_else(|| "Buffer length overflow".to_string())?;
-    let mut buf = vec![0u8; buf_len];
+    let (dst_w, dst_h, stride, buf_len) = compute_render_layout(raw_w, raw_h, cx)?;
+    let dst_w_i32 = c_int::try_from(dst_w).map_err(|_| "PDF width exceeds c_int".to_string())?;
+    let dst_h_i32 = c_int::try_from(dst_h).map_err(|_| "PDF height exceeds c_int".to_string())?;
+    let stride_i32 = c_int::try_from(stride).map_err(|_| "PDF stride exceeds c_int".to_string())?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_len)
+        .map_err(|_| "Out of memory allocating PDF render buffer".to_string())?;
+    buf.resize(buf_len, 0);
 
     let bmp = unsafe {
         (api.bitmap_create_ex)(
-            dst_w as c_int,
-            dst_h as c_int,
+            dst_w_i32,
+            dst_h_i32,
             FPDF_BITMAP_BGRA,
             buf.as_mut_ptr().cast(),
-            stride as c_int,
+            stride_i32,
         )
     };
     if bmp.is_null() {
@@ -330,7 +349,7 @@ pub fn render_pdf_bytes_with_timeout(
     let bmp_guard = ScopedBitmap { api, bmp };
 
     unsafe {
-        (api.bitmap_fill_rect)(bmp_guard.bmp, 0, 0, dst_w as c_int, dst_h as c_int, 0xFFFFFFFF);
+        (api.bitmap_fill_rect)(bmp_guard.bmp, 0, 0, dst_w_i32, dst_h_i32, 0xFFFFFFFF);
     }
 
     let mut deadline_state = RenderDeadline {
@@ -349,8 +368,8 @@ pub fn render_pdf_bytes_with_timeout(
             page_guard.page,
             0,
             0,
-            dst_w as c_int,
-            dst_h as c_int,
+            dst_w_i32,
+            dst_h_i32,
             0,
             FPDF_ANNOT | FPDF_PRINTING,
             &mut pause,
@@ -385,4 +404,27 @@ pub fn render_pdf_bytes_with_timeout(
     drop(doc_guard);
 
     ThumbBitmap::from_bgra_premul(dst_w, dst_h, buf, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitmap::MAX_THUMB_DIM;
+
+    #[test]
+    fn compute_render_layout_clamps_cx_and_checks_overflow() {
+        assert!(checked_bgra_buffer_len(u32::MAX, u32::MAX).is_err());
+        assert!(compute_render_layout(0.0, 100.0, 128).is_err());
+        assert!(compute_render_layout(100.0, f32::INFINITY, 128).is_err());
+
+        let (min_w, min_h, min_stride, min_len) =
+            compute_render_layout(10.0, 10.0, 0).expect("clamp cx=0");
+        assert_eq!((min_w, min_h, min_stride, min_len), (1, 1, 4, 4));
+
+        let (max_w, max_h, max_stride, max_len) =
+            compute_render_layout(10.0, 5.0, u32::MAX).expect("clamp cx=MAX");
+        assert_eq!((max_w, max_h), (MAX_THUMB_DIM, MAX_THUMB_DIM / 2));
+        assert_eq!(max_stride, (MAX_THUMB_DIM as usize) * 4);
+        assert_eq!(max_len, max_stride * ((MAX_THUMB_DIM / 2) as usize));
+    }
 }

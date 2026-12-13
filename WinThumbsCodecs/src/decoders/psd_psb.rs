@@ -58,7 +58,7 @@ pub fn decode_bytes(bytes: &[u8], cx: u32) -> Result<ThumbBitmap, String> {
 }
 
 fn decode_merged_composite(psd: &PsdFile, bytes: &[u8], cx: u32) -> Option<ThumbBitmap> {
-    crate::pin_module_for_global_state();
+    crate::runtime::pin_module_for_global_state();
     let h = &psd.header;
     if h.width == 0 || h.height == 0 {
         return None;

@@ -100,7 +100,22 @@ impl<'a> StreamReader<'a> {
         end_tag: &[u8],
         max_payload_bytes: usize,
     ) -> Result<Option<Vec<u8>>, String> {
-        if start_tag.is_empty() || end_tag.is_empty() {
+        self.scan_for_any_bounded_tag(max_scan_bytes, &[(start_tag, end_tag)], max_payload_bytes)
+    }
+
+    /// Streams through up to `max_scan_bytes` in a single forward pass looking for any
+    /// `(start_tag, end_tag)` pair, capping the extracted slice at `max_payload_bytes`.
+    pub fn scan_for_any_bounded_tag(
+        &self,
+        max_scan_bytes: u64,
+        tag_pairs: &[(&[u8], &[u8])],
+        max_payload_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if tag_pairs.is_empty()
+            || tag_pairs
+                .iter()
+                .any(|(start, end)| start.is_empty() || end.is_empty())
+        {
             return Ok(None);
         }
 
@@ -109,10 +124,16 @@ impl<'a> StreamReader<'a> {
             .map_err(|e| format!("IStream::Seek failed: {e}"))?;
 
         const CHUNK_SIZE: usize = 256 * 1024;
-        let overlap = start_tag.len().max(end_tag.len()).saturating_sub(1);
+        let start_tags: Vec<&[u8]> = tag_pairs.iter().map(|(s, _)| *s).collect();
+        let max_tag_len = tag_pairs
+            .iter()
+            .flat_map(|(s, e)| [s.len(), e.len()])
+            .max()
+            .unwrap_or(0);
+        let overlap = max_tag_len.saturating_sub(1);
         let mut window: Vec<u8> = Vec::with_capacity(CHUNK_SIZE + overlap);
         let mut scanned: u64 = 0;
-        let mut capturing = false;
+        let mut active_end_tag: Option<&[u8]> = None;
         let mut captured: Vec<u8> = Vec::new();
         let mut scratch = vec![0u8; CHUNK_SIZE];
 
@@ -139,31 +160,7 @@ impl<'a> StreamReader<'a> {
             scanned += read_usize as u64;
             window.extend_from_slice(&scratch[..read_usize]);
 
-            if !capturing {
-                if let Some(pos) = find_subslice(&window, start_tag) {
-                    capturing = true;
-                    let after_start = pos + start_tag.len();
-                    if let Some(end_rel) = find_subslice(&window[after_start..], end_tag) {
-                        if end_rel > max_payload_bytes {
-                            return Err("Tag payload exceeds maximum limit".to_string());
-                        }
-                        captured.extend_from_slice(&window[after_start..after_start + end_rel]);
-                        return Ok(Some(captured));
-                    }
-                    let tail = &window[after_start..];
-                    if tail.len() > max_payload_bytes.saturating_add(overlap) {
-                        return Err("Tag payload exceeds maximum limit".to_string());
-                    }
-                    captured
-                        .try_reserve(tail.len())
-                        .map_err(|_| "Out of memory reserving tag buffer".to_string())?;
-                    captured.extend_from_slice(tail);
-                    window.clear();
-                } else if window.len() > overlap {
-                    let keep_from = window.len() - overlap;
-                    window.drain(..keep_from);
-                }
-            } else {
+            if let Some(end_tag) = active_end_tag {
                 let prev_len = captured.len();
                 let max_total = max_payload_bytes.saturating_add(end_tag.len());
                 let take_len = window.len().min(max_total.saturating_sub(prev_len));
@@ -172,7 +169,8 @@ impl<'a> StreamReader<'a> {
                     .map_err(|_| "Out of memory growing tag buffer".to_string())?;
                 captured.extend_from_slice(&window[..take_len]);
 
-                let check_from = prev_len.saturating_sub(overlap);
+                let end_overlap = end_tag.len().saturating_sub(1);
+                let check_from = prev_len.saturating_sub(end_overlap);
                 if let Some(end_rel) = find_subslice(&captured[check_from..], end_tag) {
                     let payload_len = check_from + end_rel;
                     if payload_len > max_payload_bytes {
@@ -186,6 +184,30 @@ impl<'a> StreamReader<'a> {
                     return Err("Tag payload exceeds maximum limit".to_string());
                 }
                 window.clear();
+            } else if let Some((pos, pair_idx)) = find_earliest_subslice(&window, &start_tags) {
+                let (start_tag, end_tag) = tag_pairs[pair_idx];
+                active_end_tag = Some(end_tag);
+                let after_start = pos + start_tag.len();
+                if let Some(end_rel) = find_subslice(&window[after_start..], end_tag) {
+                    if end_rel > max_payload_bytes {
+                        return Err("Tag payload exceeds maximum limit".to_string());
+                    }
+                    captured.extend_from_slice(&window[after_start..after_start + end_rel]);
+                    return Ok(Some(captured));
+                }
+                let tail = &window[after_start..];
+                let end_overlap = end_tag.len().saturating_sub(1);
+                if tail.len() > max_payload_bytes.saturating_add(end_overlap) {
+                    return Err("Tag payload exceeds maximum limit".to_string());
+                }
+                captured
+                    .try_reserve(tail.len())
+                    .map_err(|_| "Out of memory reserving tag buffer".to_string())?;
+                captured.extend_from_slice(tail);
+                window.clear();
+            } else if window.len() > overlap {
+                let keep_from = window.len() - overlap;
+                window.drain(..keep_from);
             }
         }
 
@@ -198,4 +220,35 @@ pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Finds the earliest occurrence of any non-empty needle in `haystack` in a single forward pass,
+/// returning `(byte_offset, needle_index)`.
+pub fn find_earliest_subslice(haystack: &[u8], needles: &[&[u8]]) -> Option<(usize, usize)> {
+    let min_len = needles.iter().filter(|n| !n.is_empty()).map(|n| n.len()).min()?;
+    if haystack.len() < min_len {
+        return None;
+    }
+    for (pos, &first) in haystack[..=haystack.len() - min_len].iter().enumerate() {
+        let rem = &haystack[pos..];
+        for (idx, needle) in needles.iter().enumerate() {
+            if !needle.is_empty() && first == needle[0] && rem.starts_with(needle) {
+                return Some((pos, idx));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_earliest_subslice;
+
+    #[test]
+    fn find_earliest_subslice_picks_first_matching_tag_in_single_pass() {
+        let buf = b"prefix <xapGImg:image>1</xapGImg:image> <xmpGImg:image>2</xmpGImg:image>";
+        let needles = [&b"<xmpGImg:image>"[..], &b"<xapGImg:image>"[..]];
+        assert_eq!(find_earliest_subslice(buf, &needles), Some((7, 1)));
+        assert_eq!(find_earliest_subslice(b"short", &needles), None);
+    }
 }

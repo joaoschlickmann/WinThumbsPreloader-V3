@@ -1,6 +1,7 @@
 use std::ptr;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
+    HGDIOBJ,
 };
 use windows::Win32::UI::Shell::{WTS_ALPHATYPE, WTSAT_ARGB, WTSAT_RGB};
 
@@ -164,6 +165,44 @@ pub fn resize_fit(bitmap: ThumbBitmap, max_cx: u32) -> Result<ThumbBitmap, Strin
     })
 }
 
+/// RAII guard that owns a Win32 `HBITMAP` and frees it via `DeleteObject` on drop unless
+/// ownership is transferred to the caller via [`ScopedBitmapHandle::into_raw`].
+pub struct ScopedBitmapHandle(Option<HBITMAP>);
+
+impl ScopedBitmapHandle {
+    pub fn new(handle: HBITMAP) -> Self {
+        if handle.is_invalid() {
+            Self(None)
+        } else {
+            Self(Some(handle))
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn as_raw(&self) -> HBITMAP {
+        self.0.unwrap_or_default()
+    }
+
+    pub fn into_raw(mut self) -> Option<HBITMAP> {
+        self.0.take()
+    }
+}
+
+impl Drop for ScopedBitmapHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take()
+            && !handle.is_invalid()
+        {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(handle.0));
+            }
+        }
+    }
+}
+
 pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), String> {
     if bitmap.width == 0 || bitmap.height == 0 {
         return Err("Cannot allocate zero-sized HBITMAP".to_string());
@@ -171,7 +210,7 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
     if bitmap.width > MAX_THUMB_DIM || bitmap.height > MAX_THUMB_DIM {
         return Err("Bitmap dimensions exceed maximum thumbnail limit".to_string());
     }
-    validate_dimensions(bitmap.width, bitmap.height, bitmap.pixels.len())?;
+    let byte_len = validate_dimensions(bitmap.width, bitmap.height, bitmap.pixels.len())?;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -191,23 +230,16 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
     };
 
     let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
-    let hbmp = unsafe {
+    let guard = ScopedBitmapHandle::new(unsafe {
         CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
             .map_err(|e| format!("CreateDIBSection failed: {e}"))?
-    };
+    });
 
-    if hbmp.is_invalid() || bits_ptr.is_null() {
+    if !guard.is_valid() || bits_ptr.is_null() {
         return Err("CreateDIBSection returned null".to_string());
     }
 
-    let pixel_count = (bitmap.width as usize)
-        .checked_mul(bitmap.height as usize)
-        .ok_or_else(|| "Pixel count overflow".to_string())?;
-    let byte_len = pixel_count
-        .checked_mul(4)
-        .ok_or_else(|| "Byte length overflow".to_string())?;
-
-    // Safety: CreateDIBSection guarantees `bits_ptr` points to `width * height * 4` bytes.
+    // Safety: CreateDIBSection guarantees `bits_ptr` points to `byte_len` (`width * height * 4`) bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
 
     match bitmap.layout {
@@ -281,10 +313,13 @@ pub fn to_hbitmap(bitmap: &ThumbBitmap) -> Result<(HBITMAP, WTS_ALPHATYPE), Stri
     }
 
     let alpha_type = if bitmap.has_alpha { WTSAT_ARGB } else { WTSAT_RGB };
+    let hbmp = guard
+        .into_raw()
+        .ok_or_else(|| "ScopedBitmapHandle unexpectedly empty".to_string())?;
     Ok((hbmp, alpha_type))
 }
 
-fn validate_dimensions(width: u32, height: u32, len: usize) -> Result<(), String> {
+pub fn validate_dimensions(width: u32, height: u32, len: usize) -> Result<usize, String> {
     if width == 0 || height == 0 {
         return Err("Zero image dimensions".to_string());
     }
@@ -295,5 +330,48 @@ fn validate_dimensions(width: u32, height: u32, len: usize) -> Result<(), String
     if len != expected {
         return Err(format!("Pixel buffer length mismatch: expected {expected}, got {len}"));
     }
-    Ok(())
+    Ok(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
+
+    fn is_live_gdi_bitmap(hbmp: HBITMAP) -> bool {
+        if hbmp.is_invalid() {
+            return false;
+        }
+        let mut bm = BITMAP::default();
+        unsafe {
+            GetObjectW(
+                HGDIOBJ(hbmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            ) > 0
+        }
+    }
+
+    #[test]
+    fn scoped_bitmap_handle_cleans_up_on_drop_and_unwind() {
+        let bmp = ThumbBitmap::from_rgba_straight(4, 4, vec![255u8; 4 * 4 * 4], false)
+            .expect("valid bitmap");
+        let (raw, _) = to_hbitmap(&bmp).expect("to_hbitmap");
+        assert!(is_live_gdi_bitmap(raw));
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ScopedBitmapHandle::new(raw);
+            panic!("unwind test");
+        }));
+        assert!(caught.is_err());
+        assert!(!is_live_gdi_bitmap(raw));
+    }
+
+    #[test]
+    fn validate_dimensions_and_clamp_cx_reject_overflow_and_bounds() {
+        assert_eq!(clamp_cx(0), 1);
+        assert_eq!(clamp_cx(u32::MAX), MAX_THUMB_DIM);
+        assert!(validate_dimensions(u32::MAX, u32::MAX, 0).is_err());
+        assert_eq!(validate_dimensions(2, 3, 24).expect("valid 2x3"), 24);
+    }
 }

@@ -16,7 +16,7 @@ static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
 fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     FONT_DB
         .get_or_init(|| {
-            crate::pin_module_for_global_state();
+            crate::runtime::pin_module_for_global_state();
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
             Arc::new(db)
