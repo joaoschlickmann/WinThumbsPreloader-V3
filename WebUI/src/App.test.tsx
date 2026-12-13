@@ -396,13 +396,13 @@ describe('Shell, Core Views & Theme Accessibility', () => {
       act(() => {
         dispatchSyntheticBridgeEvent('update:available', {
           state: 'UpdateAvailable',
-          currentVersion: '3.6.1',
-          latestVersion: '3.7.0',
-          releaseTag: 'v3.7.0',
+          currentVersion: '3.7.0',
+          latestVersion: '3.8.0',
+          releaseTag: 'v3.8.0',
           releasePageUrl:
-            'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/tag/v3.7.0',
+            'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/tag/v3.8.0',
           hasInstallerAsset: true,
-          installerFileName: 'WinThumbsPreloader-Setup-3.7.0.exe',
+          installerFileName: 'WinThumbsPreloader-Setup-3.8.0.exe',
           installerSize: 15_728_640,
           isUpdateAvailable: true,
         });
@@ -416,7 +416,7 @@ describe('Shell, Core Views & Theme Accessibility', () => {
       expect(
         await screen.findByRole('heading', { name: /Application Update/i })
       ).toBeInTheDocument();
-      expect(screen.getByText('v3.7.0')).toBeInTheDocument();
+      expect(screen.getByText('v3.8.0')).toBeInTheDocument();
       expect(await axe(container)).toHaveNoViolations();
 
       await user.click(screen.getByRole('button', { name: /^Dismiss$/i }));
@@ -667,12 +667,12 @@ describe('Shell, Core Views & Theme Accessibility', () => {
     act(() => {
       dispatchSyntheticBridgeEvent('update:available', {
         state: 'UpdateAvailable',
-        currentVersion: '3.6.1',
-        latestVersion: '3.7.0',
-        releaseTag: 'v3.7.0',
-        releasePageUrl: 'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/tag/v3.7.0',
+        currentVersion: '3.7.0',
+        latestVersion: '3.8.0',
+        releaseTag: 'v3.8.0',
+        releasePageUrl: 'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases/tag/v3.8.0',
         hasInstallerAsset: true,
-        installerFileName: 'WinThumbsPreloader-Setup-3.7.0.exe',
+        installerFileName: 'WinThumbsPreloader-Setup-3.8.0.exe',
         installerSize: 15_728_640,
         isUpdateAvailable: true,
       });

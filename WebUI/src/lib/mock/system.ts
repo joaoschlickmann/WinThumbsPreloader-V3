@@ -12,7 +12,7 @@ export const systemHandlers: Record<string, MockCommandHandler> = {
         window.matchMedia?.('(prefers-color-scheme: dark)').matches);
     return {
       appName: 'WinThumbsPreloader',
-      version: '3.6.1',
+      version: '3.7.0',
       isRunningAsAdmin: false,
       theme: state.theme,
       effectiveDarkMode: Boolean(dark),
@@ -40,9 +40,9 @@ export const systemHandlers: Record<string, MockCommandHandler> = {
 
   'app.checkForUpdates': () => ({
     state: 'Updated',
-    currentVersion: '3.6.1',
-    latestVersion: '3.6.1',
-    releaseTag: 'v3.6.1',
+    currentVersion: '3.7.0',
+    latestVersion: '3.7.0',
+    releaseTag: 'v3.7.0',
     releasePageUrl:
       'https://github.com/joaoschlickmann/WinThumbsPreloader-V3/releases',
     hasInstallerAsset: false,

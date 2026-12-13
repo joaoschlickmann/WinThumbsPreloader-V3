@@ -20,9 +20,9 @@
   </PropertyGroup>
   <PropertyGroup>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
-    <AssemblyVersion>3.6.1</AssemblyVersion>
-    <Version>3.6.1</Version>
-    <FileVersion>3.6.1</FileVersion>
+    <AssemblyVersion>3.7.0</AssemblyVersion>
+    <Version>3.7.0</Version>
+    <FileVersion>3.7.0</FileVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AllowUnsafeBlocks>False</AllowUnsafeBlocks>
     <Nullable>warnings</Nullable>
