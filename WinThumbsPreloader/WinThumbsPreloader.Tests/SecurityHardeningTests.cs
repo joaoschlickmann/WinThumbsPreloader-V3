@@ -602,6 +602,9 @@ namespace WinThumbsPreloader.Tests
             Assert.DoesNotContain("innosetup --version=6.3.3", workflowContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("6.7.3", workflowContent, StringComparison.Ordinal);
             Assert.Contains("Pyrsys", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe", workflowContent, StringComparison.Ordinal);
+            Assert.Contains("9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732", workflowContent, StringComparison.Ordinal);
+            Assert.DoesNotContain("choco upgrade innosetup --version=6.7.3", workflowContent, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Verify downloaded installer SHA-256", workflowContent, StringComparison.Ordinal);
 
             // Codec build script pins and unconditionally checks pdfium.dll SHA-256 and supports -StageOnly

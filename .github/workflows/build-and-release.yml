@@ -274,15 +274,50 @@ jobs:
             return $null
           }
 
+          $innoPublisherPattern = 'Pyrsys B\.V\.|Martijn Laan|Jordan Russell|jrsoftware\.org'
           $detectedVersion = Get-InnoVersionFromPath $iscc
           if (-not (Test-Path $iscc) -or -not $detectedVersion -or $detectedVersion -lt $minInnoVersion) {
-            Write-Host "Installing/upgrading Inno Setup (>= $minInnoVersion) via Chocolatey..."
-            choco upgrade innosetup --version=6.7.3 -y --no-progress
-            if ($LASTEXITCODE -ne 0) {
-              Write-Error "Chocolatey innosetup upgrade failed with exit code $LASTEXITCODE"
-              exit $LASTEXITCODE
+            $innoInstallerUrl = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+            $innoExpectedSha256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
+            $innoInstallerPath = Join-Path $env:TEMP "innosetup-6.7.3.exe"
+            $innoInstallDir = "C:\InnoSetup6"
+
+            Write-Host "Installing Inno Setup 6.7.3 from official jrsoftware/issrc GitHub Release into $innoInstallDir..."
+            try {
+              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+              Invoke-WebRequest -Uri $innoInstallerUrl -OutFile $innoInstallerPath -UseBasicParsing
+
+              $actualInstallerSha256 = (Get-FileHash -LiteralPath $innoInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualInstallerSha256 -ne $innoExpectedSha256) {
+                Write-Error "Inno Setup installer SHA-256 mismatch! Expected '$innoExpectedSha256', got '$actualInstallerSha256'."
+                exit 1
+              }
+
+              $installerSig = Get-AuthenticodeSignature -FilePath $innoInstallerPath
+              $installerSubject = if ($installerSig.SignerCertificate) { $installerSig.SignerCertificate.Subject } else { "" }
+              if ($installerSig.Status -ne 'Valid' -or ($installerSubject -notmatch $innoPublisherPattern)) {
+                Write-Error "Authenticode signature verification failed for downloaded innosetup-6.7.3.exe (Status: $($installerSig.Status), Subject: '$installerSubject')."
+                exit 1
+              }
+
+              $proc = Start-Process -FilePath $innoInstallerPath -ArgumentList @(
+                '/VERYSILENT',
+                '/SUPPRESSMSGBOXES',
+                '/NORESTART',
+                '/SP-',
+                '/ALLUSERS',
+                "/DIR=$innoInstallDir"
+              ) -Wait -PassThru
+              if ($proc.ExitCode -ne 0) {
+                Write-Error "Silent Inno Setup 6.7.3 installation failed with exit code $($proc.ExitCode)."
+                exit $proc.ExitCode
+              }
             }
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            finally {
+              Remove-Item -LiteralPath $innoInstallerPath -Force -ErrorAction SilentlyContinue
+            }
+
+            $iscc = Join-Path $innoInstallDir "ISCC.exe"
             $detectedVersion = Get-InnoVersionFromPath $iscc
           }
 
@@ -293,7 +328,7 @@ jobs:
 
           $isccSig = Get-AuthenticodeSignature -FilePath $iscc
           $signerSubject = if ($isccSig.SignerCertificate) { $isccSig.SignerCertificate.Subject } else { "" }
-          if ($isccSig.Status -ne 'Valid' -or ($signerSubject -notmatch 'Pyrsys B\.V\.|Martijn Laan|Jordan Russell|jrsoftware\.org')) {
+          if ($isccSig.Status -ne 'Valid' -or ($signerSubject -notmatch $innoPublisherPattern)) {
             Write-Error "Authenticode signature or publisher verification failed for ISCC.exe at '$iscc' (Status: $($isccSig.Status), Subject: '$signerSubject')."
             exit 1
           }
