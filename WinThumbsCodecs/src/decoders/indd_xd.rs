@@ -76,7 +76,10 @@ pub fn decode_idml_bytes(bytes: &[u8]) -> Result<ThumbBitmap, String> {
         let entry = archive
             .by_index(idx)
             .map_err(|e| format!("Failed reading IDML entry: {e}"))?;
-        let name = entry.name().to_ascii_lowercase();
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.to_ascii_lowercase();
         if entry.is_dir() || (!name.ends_with(".xml") && !name.ends_with(".xmp")) {
             continue;
         }

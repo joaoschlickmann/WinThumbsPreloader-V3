@@ -610,21 +610,30 @@ namespace WinThumbsPreloader.Tests
             Assert.Contains("[switch]$StageOnly", buildCodecsScript, StringComparison.Ordinal);
             Assert.DoesNotContain("($CopyToOutput -or -not $NoCopyToOutput) -and -not $NoCopyToOutput", buildCodecsScript, StringComparison.Ordinal);
 
-            // Rust audit config documents only unreachable zip 2.6.1 advisories
+            // Rust audit config has empty ignore list once zip >= 9.9 resolved all zip 2.6.1 advisories
             string auditTomlPath = Path.Combine(repoRoot, "WinThumbsCodecs", ".cargo", "audit.toml");
             Assert.True(File.Exists(auditTomlPath), "Expected WinThumbsCodecs/.cargo/audit.toml to exist.");
             string auditToml = File.ReadAllText(auditTomlPath);
-            foreach (string id in new[]
+            Assert.Contains("ignore = []", auditToml, StringComparison.Ordinal);
+            Assert.DoesNotContain("RUSTSEC-2026-", auditToml, StringComparison.Ordinal);
+
+            Match zipSpec = Regex.Match(cargoToml, @"^zip\s*=\s*\{[^}]+\}", RegexOptions.Multiline);
+            Assert.True(zipSpec.Success, "Expected zip dependency declaration in WinThumbsCodecs/Cargo.toml.");
+            Assert.Contains("version = \"9.", zipSpec.Value, StringComparison.Ordinal);
+            Assert.Contains("default-features = false", zipSpec.Value, StringComparison.Ordinal);
+            Assert.DoesNotContain("version = \"2\"", zipSpec.Value, StringComparison.Ordinal);
+
+            string cargoLock = File.ReadAllText(Path.Combine(repoRoot, "WinThumbsCodecs", "Cargo.lock"));
+            MatchCollection zipLockMatches = Regex.Matches(
+                cargoLock,
+                @"\[\[package\]\]\s*name\s*=\s*""zip""\s*version\s*=\s*""([^""]+)""",
+                RegexOptions.CultureInvariant);
+            Assert.NotEmpty(zipLockMatches);
+            foreach (Match zipLockMatch in zipLockMatches)
             {
-                "RUSTSEC-2026-0367",
-                "RUSTSEC-2026-0368",
-                "RUSTSEC-2026-0369",
-                "RUSTSEC-2026-0545",
-                "RUSTSEC-2026-0547",
-                "RUSTSEC-2026-0548"
-            })
-            {
-                Assert.Contains(id, auditToml, StringComparison.Ordinal);
+                string zipVersion = zipLockMatch.Groups[1].Value;
+                Assert.StartsWith("9.", zipVersion, StringComparison.Ordinal);
+                Assert.NotEqual("2.6.1", zipVersion);
             }
         }
 

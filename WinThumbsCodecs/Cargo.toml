@@ -31,7 +31,7 @@ windows-core = "0.62.2"
 resvg = "0.50.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 base64 = "0.22"
 
 [dev-dependencies]

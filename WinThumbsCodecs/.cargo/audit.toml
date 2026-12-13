@@ -1,17 +1,6 @@
 # WinThumbsCodecs cargo-audit policy
 # Keep ignore list empty or strictly documented to unreachable advisories.
+# Upgrading zip to >= 9.9 resolved all prior zip 2.6.1 advisories.
 
 [advisories]
-ignore = [
-    # zip 2.6.1 advisories — unreachable in WinThumbsCodecs:
-    # - WinThumbsCodecs compiles only for Windows (no Unix SUID/SGID permission bits)
-    # - Cargo.toml enables only features = ["deflate"] (default-features = false: no AES, Shrink, Reduce, or Implode)
-    # - indd_xd.rs reads entries purely in memory via ZipArchive::by_name/by_index with strict 32 MiB cumulative budget and never calls ZipArchive::extract or ZipStreamReader::extract to disk.
-    # Dependabot monitors /WinThumbsCodecs for an upstream major bump to zip >= 9.0.
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0545",
-    "RUSTSEC-2026-0547",
-    "RUSTSEC-2026-0548",
-]
+ignore = []
