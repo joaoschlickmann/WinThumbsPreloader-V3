@@ -333,9 +333,35 @@ namespace WinThumbsPreloader.Tests
                 proc1 = Process.Start(psi1);
                 Assert.NotNull(proc1);
 
-                // Give proc1 time to acquire mutex and create tray form
-                Thread.Sleep(1500);
+                // Give proc1 time to acquire mutex and create tray form and signal handles
+                var startSw = Stopwatch.StartNew();
+                bool handlesReady = false;
+                while (startSw.ElapsedMilliseconds < 10000 && !proc1!.HasExited)
+                {
+                    Mutex? m = null;
+                    EventWaitHandle? activateEv = null;
+                    EventWaitHandle? shutdownEv = null;
+                    try
+                    {
+                        if (Mutex.TryOpenExisting($"Local\\{testScope}_Mutex", out m) &&
+                            EventWaitHandle.TryOpenExisting($"Local\\{testScope}_Activate", out activateEv) &&
+                            EventWaitHandle.TryOpenExisting($"Local\\{testScope}_Shutdown", out shutdownEv))
+                        {
+                            handlesReady = true;
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        m?.Dispose();
+                        activateEv?.Dispose();
+                        shutdownEv?.Dispose();
+                    }
+                    Thread.Sleep(25);
+                }
+
                 Assert.False(proc1!.HasExited, "Primary -startminimized process exited unexpectedly.");
+                Assert.True(handlesReady, "Primary -startminimized process did not initialize single-instance IPC handles in time.");
 
                 // 2. Launch second instance with NO arguments (simulating Start Menu launch)
                 var psi2 = new ProcessStartInfo

@@ -23,6 +23,7 @@ namespace WinThumbsPreloader.Tests
         private readonly string? _originalUdfEnv;
         private readonly string _originalTheme;
         private readonly bool _originalThumbsResetAlert;
+        private readonly bool _originalFormOpen;
 
         public WebUiHostAndBridgeTests()
         {
@@ -36,7 +37,9 @@ namespace WinThumbsPreloader.Tests
             _originalUdfEnv = Environment.GetEnvironmentVariable("WTP_WEBVIEW2_UDF");
             _originalTheme = ThemeHelper.GetSavedTheme();
             _originalThumbsResetAlert = Settings.Default.ThumbsResetAlert;
+            _originalFormOpen = Program.formOpen;
             Settings.Default.ThumbsResetAlert = false;
+            Program.formOpen = true;
         }
 
         public void Dispose()
@@ -45,6 +48,7 @@ namespace WinThumbsPreloader.Tests
             ThemeHelper.SaveTheme(_originalTheme);
             Settings.Default.ThumbsResetAlert = _originalThumbsResetAlert;
             Settings.Default.Save();
+            Program.formOpen = _originalFormOpen;
 
             for (int attempt = 0; attempt < 10; attempt++)
             {
@@ -104,14 +108,40 @@ namespace WinThumbsPreloader.Tests
             return tcs.Task;
         }
 
-        private static void PumpEventsFor(int milliseconds)
+        private static void PumpUntilCondition(Func<bool> predicate, int timeoutMs, string failureMessage)
         {
             var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < milliseconds)
+            while (sw.ElapsedMilliseconds < timeoutMs)
             {
                 Application.DoEvents();
+                if (predicate())
+                    return;
+
                 Thread.Sleep(20);
             }
+
+            Application.DoEvents();
+            Assert.True(predicate(), failureMessage);
+        }
+
+        private static void WaitForHeading(MainShellForm shellForm, string headingText, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                Task<bool> scrollTask = shellForm.ScrollHeadingIntoViewAsync(headingText);
+                int remaining = Math.Max(250, timeoutMs - (int)sw.ElapsedMilliseconds);
+                if (AwaitWithMessagePump(scrollTask, remaining))
+                {
+                    Application.DoEvents();
+                    return;
+                }
+
+                Application.DoEvents();
+                Thread.Sleep(25);
+            }
+
+            throw new TimeoutException($"Timed out waiting for WebView2 heading '{headingText}' within {timeoutMs} ms.");
         }
 
         private static T AwaitWithMessagePump<T>(Task<T> task, int timeoutMs)
@@ -172,13 +202,23 @@ namespace WinThumbsPreloader.Tests
                     Application.DoEvents();
 
                     AwaitWithMessagePump(shellForm.WaitUntilReadyAsync(TimeSpan.FromSeconds(40)), 45000);
-                    PumpEventsFor(700);
+                    WaitForHeading(shellForm, "System Overview", 10000);
 
-                    string[] views = ["overview", "preload", "cache", "schedule", "codecs", "optimizer", "settings"];
-                    foreach (string view in views)
+                    (string View, string Heading)[] views =
+                    [
+                        ("overview", "System Overview"),
+                        ("preload", "Preload & Batch Queue"),
+                        ("cache", "Cache Manager"),
+                        ("schedule", "Scheduled Preloading"),
+                        ("codecs", "Thumbnail Codecs"),
+                        ("optimizer", "Windows Optimizer"),
+                        ("settings", "Settings")
+                    ];
+
+                    foreach (var (view, heading) in views)
                     {
                         shellForm.NavigateToView(view);
-                        PumpEventsFor(view == "schedule" ? 1800 : 750);
+                        WaitForHeading(shellForm, heading, 10000);
 
                         string pngPath = Path.Combine(_screenshotsDir, $"webui_{view}.png");
                         bool captured = AwaitWithMessagePump(shellForm.CaptureWebViewPreviewAsync(pngPath), 10000);
@@ -190,16 +230,13 @@ namespace WinThumbsPreloader.Tests
 
                         if (view == "cache")
                         {
-                            foreach (var (heading, fileName) in new[]
+                            foreach (var (subHeading, fileName) in new[]
                             {
                                 ("Orphan Cleanup & Disconnected Drive Protection", "webui_cache_orphan.png"),
                                 ("Scheduled Orphan Cleanup", "webui_cache_orphan_schedule.png"),
                             })
                             {
-                                bool scrolled = AwaitWithMessagePump(
-                                    shellForm.ScrollHeadingIntoViewAsync(heading), 10000);
-                                Assert.True(scrolled, $"Failed to scroll '{heading}' into view.");
-                                PumpEventsFor(350);
+                                WaitForHeading(shellForm, subHeading, 10000);
 
                                 string subPngPath = Path.Combine(_screenshotsDir, fileName);
                                 bool subCaptured = AwaitWithMessagePump(
@@ -215,14 +252,17 @@ namespace WinThumbsPreloader.Tests
 
                     // Verify Minimize-to-Tray / Show-from-Tray lifecycle without leaving stray handles
                     shellForm.HideToTray();
-                    PumpEventsFor(150);
-                    Assert.False(shellForm.Visible);
-                    Assert.True(trayHost.IsTrayIconVisible);
+                    PumpUntilCondition(
+                        () => !shellForm.Visible && trayHost.IsTrayIconVisible,
+                        5000,
+                        "Expected MainShellForm to hide and tray icon to become visible.");
 
                     shellForm.ShowFromTray("cache");
-                    PumpEventsFor(200);
-                    Assert.True(shellForm.Visible);
-                    Assert.False(trayHost.IsTrayIconVisible);
+                    PumpUntilCondition(
+                        () => shellForm.Visible && !trayHost.IsTrayIconVisible,
+                        5000,
+                        "Expected MainShellForm to restore and tray icon to hide.");
+                    WaitForHeading(shellForm, "Cache Manager", 10000);
                 }
                 finally
                 {

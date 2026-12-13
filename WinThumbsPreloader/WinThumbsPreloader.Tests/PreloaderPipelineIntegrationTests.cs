@@ -15,16 +15,24 @@ namespace WinThumbsPreloader.Tests
     public sealed class PreloaderPipelineIntegrationTests : IDisposable
     {
         private readonly string _tempDir;
+        private readonly bool _originalFormOpen;
+        private readonly bool _originalEnablePassiveCatalogCapture;
 
         public PreloaderPipelineIntegrationTests()
         {
             _tempDir = Path.Combine(Path.GetTempPath(), "WTP_PipelineTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_tempDir);
+            _originalFormOpen = Program.formOpen;
+            _originalEnablePassiveCatalogCapture = ThumbnailPreloader.EnablePassiveCatalogCapture;
             Program.formOpen = true; // Prevent EndInstance from calling Application.Exit() during tests
         }
 
         public void Dispose()
         {
+            ThumbnailPreloader.CatalogWriterQueueOverride = null;
+            ThumbnailPreloader.EnablePassiveCatalogCapture = _originalEnablePassiveCatalogCapture;
+            Program.formOpen = _originalFormOpen;
+
             try
             {
                 if (Directory.Exists(_tempDir))
@@ -61,6 +69,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailPreloader_OnStaThread_ExtractsRealImageAndRecreatesCacheAfterCleanup_Regression()
         {
             // Arrange: Regression test verifying that calling CleanupCurrentThreadComObjects()
@@ -109,6 +118,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Theory]
+        [Trait("Category", "LiveHostCacheSpike")]
         [InlineData(false)]
         [InlineData(true)]
         public async Task ThumbnailsPreloader_StartPreloaderAsync_SilentDirectoryMode_CompletesStreamingPipeline(bool multiThreaded)
@@ -136,6 +146,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailsPreloader_StartPreloaderAsync_SingleFileMode_Regression_RunsOnStaAndCompletes()
         {
             // Arrange: Regression test for single-file preload path (!isDirectory)
@@ -158,6 +169,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public void ThumbnailPreloader_ConcurrentStaWorkers_SimultaneousShellParse_DoesNotRaceOrFault()
         {
             // Arrange: Regression test for 0xC0000005 access violation when 20 STA threads
@@ -229,6 +241,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailPreloader_InterleavedManyDirectories_ReusesParentShellItemsWithoutThrashing()
         {
             // Regression test guarding against parent IShellItem cache thrashing when > 32 folders
@@ -301,18 +314,63 @@ namespace WinThumbsPreloader.Tests
         [Fact]
         public void CacheForm_EnsureThumbnailCacheProtection_SetsHkcuAutorunZero()
         {
-            CacheForm.EnsureThumbnailCacheProtection();
-            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache",
-                writable: false);
-            Assert.NotNull(key);
-            Assert.Equal(0, key!.GetValue("Autorun"));
+            const string subKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Thumbnail Cache";
+            bool keyExisted;
+            bool hadAutorun = false;
+            object? originalAutorunValue = null;
+            Microsoft.Win32.RegistryValueKind originalAutorunKind = Microsoft.Win32.RegistryValueKind.DWord;
 
-            var prop = typeof(Properties.Settings).GetProperty(nameof(Properties.Settings.StartWithWindows));
-            var defaultAttr = (System.Configuration.DefaultSettingValueAttribute?)Attribute.GetCustomAttribute(
-                prop!, typeof(System.Configuration.DefaultSettingValueAttribute));
-            Assert.NotNull(defaultAttr);
-            Assert.Equal("True", defaultAttr!.Value);
+            using (var existingKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKeyPath, writable: false))
+            {
+                keyExisted = existingKey != null;
+                if (existingKey != null &&
+                    Array.Exists(existingKey.GetValueNames(), name => string.Equals(name, "Autorun", StringComparison.OrdinalIgnoreCase)))
+                {
+                    hadAutorun = true;
+                    originalAutorunKind = existingKey.GetValueKind("Autorun");
+                    originalAutorunValue = existingKey.GetValue("Autorun", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
+                }
+            }
+
+            try
+            {
+                CacheForm.EnsureThumbnailCacheProtection();
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKeyPath, writable: false);
+                Assert.NotNull(key);
+                Assert.Equal(0, key!.GetValue("Autorun"));
+
+                var prop = typeof(Properties.Settings).GetProperty(nameof(Properties.Settings.StartWithWindows));
+                var defaultAttr = (System.Configuration.DefaultSettingValueAttribute?)Attribute.GetCustomAttribute(
+                    prop!, typeof(System.Configuration.DefaultSettingValueAttribute));
+                Assert.NotNull(defaultAttr);
+                Assert.Equal("True", defaultAttr!.Value);
+            }
+            finally
+            {
+                try
+                {
+                    if (!keyExisted)
+                    {
+                        Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(subKeyPath, throwOnMissingSubKey: false);
+                    }
+                    else
+                    {
+                        using var restoreKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKeyPath, writable: true);
+                        if (restoreKey != null)
+                        {
+                            if (hadAutorun && originalAutorunValue != null)
+                            {
+                                restoreKey.SetValue("Autorun", originalAutorunValue, originalAutorunKind);
+                            }
+                            else
+                            {
+                                restoreKey.DeleteValue("Autorun", throwOnMissingValue: false);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
         }
 
         [Fact]
@@ -354,6 +412,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailPreloader_SpilloverTo768_SatisfiesSubsequent256And96CacheChecksOnRealWindowsCache()
         {
             // Arrange: Create a brand-new 512x512 BMP image that has never been cached
@@ -425,7 +484,7 @@ namespace WinThumbsPreloader.Tests
                     threadCount: 1);
 
                 Task waitTask = preloader.WaitAfterPreloadingDelayAsync(simulateDialogOpenForTesting: true);
-                await Task.Delay(50);
+                await Task.Yield();
                 Assert.False(waitTask.IsCompleted);
 
                 preloader.RequestCancel();
@@ -505,6 +564,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailPreloader_PreloadThumbnailWithScannedItem_ForwardsLastWriteUtcTicksToWriterQueue()
         {
             string filePath = CreateSampleBitmapFile("mtime_forward_sample.bmp");

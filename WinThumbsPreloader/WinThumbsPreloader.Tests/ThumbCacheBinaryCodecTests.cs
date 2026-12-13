@@ -267,6 +267,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task Spike_RealWindows_PkeyThumbnailCacheId_MatchesWtsThumbnailId_AndLiveIdxEntry()
         {
             string sampleFile = Path.Combine(_tempDir, "spike_verify.bmp");
@@ -610,6 +611,300 @@ namespace WinThumbsPreloader.Tests
             var survivingSlot = Assert.Single(after.ActiveEntries, e => e.Hash == hActualBlock);
             Assert.Equal(24u, survivingSlot.StreamOffsets[4]);
             Assert.DoesNotContain(after.ActiveEntries, e => e.Hash == hRemoveIdx);
+        }
+
+        private static byte[] BuildStreamFile(
+            uint streamTypeIndex,
+            IEnumerable<(ulong Hash, uint CbEntry, byte Fill, bool IsFree)> blocks,
+            out Dictionary<ulong, uint> hashToOffset)
+        {
+            hashToOffset = new Dictionary<ulong, uint>();
+            using var ms = new MemoryStream();
+            byte[] fileHdr = new byte[ThumbCacheBinaryCodec.CmmmFileHeaderBytes];
+            ms.Write(fileHdr);
+
+            uint firstFree = ThumbCacheBinaryCodec.CmmmFileHeaderBytes;
+            bool sawFree = false;
+
+            foreach (var (hash, cbEntry, fill, isFree) in blocks)
+            {
+                uint offset = (uint)ms.Position;
+                uint alignedLen = (uint)(((cbEntry + 7) / 8) * 8);
+                byte[] blk = new byte[alignedLen];
+                WriteCmmmBlock(blk.AsSpan(0, (int)cbEntry), cbEntry, isFree ? 0UL : hash, isFree ? 0u : 16u, isFree ? (byte)0 : fill);
+                ms.Write(blk);
+
+                if (isFree)
+                {
+                    firstFree = offset;
+                    sawFree = true;
+                }
+                else if (hash != 0)
+                {
+                    hashToOffset[hash] = offset;
+                }
+            }
+
+            if (!sawFree)
+            {
+                firstFree = (uint)ms.Position;
+            }
+
+            byte[] bytes = ms.ToArray();
+            WriteCmmmStreamHeader(bytes, streamTypeIndex, ThumbCacheBinaryCodec.CmmmFileHeaderBytes, firstFree);
+            return bytes;
+        }
+
+        [Fact]
+        public void MultiStreamCmmmFiles_InspectCompactAndLogicalEvict_MaintainPerStreamOffsetsAndCounts()
+        {
+            string srcDir = Path.Combine(_tempDir, "multi_src");
+            string dstCompact = Path.Combine(_tempDir, "multi_compact");
+            string dstLogical = Path.Combine(_tempDir, "multi_logical");
+            Directory.CreateDirectory(srcDir);
+
+            const ulong hKeepMulti = 0x1001000000000001UL;
+            const ulong hRemoveMulti = 0x2002000000000002UL;
+            const ulong hKeepSrOnly = 0x3003000000000003UL;
+            const ulong hUnref256 = 0xDEADBEEF00000001UL;
+
+            // Stream 1 (32), Stream 3 (96), Stream 4 (256), Stream 9 (sr)
+            byte[] s32 = BuildStreamFile(1u,
+                new[]
+                {
+                    (hKeepMulti, 80u, (byte)0x11, false),
+                    (hRemoveMulti, 80u, (byte)0x22, false),
+                    (0UL, 56u, (byte)0, true)
+                },
+                out var off32);
+
+            byte[] s96 = BuildStreamFile(3u,
+                new[]
+                {
+                    (0UL, 64u, (byte)0, true), // middle free block
+                    (hKeepMulti, 112u, (byte)0x33, false),
+                    (0UL, 56u, (byte)0, true)
+                },
+                out var off96);
+
+            byte[] s256 = BuildStreamFile(4u,
+                new[]
+                {
+                    (hRemoveMulti, 128u, (byte)0x44, false),
+                    (hUnref256, 96u, (byte)0x55, false), // unreferenced block
+                    (hKeepMulti, 144u, (byte)0x66, false),
+                    (0UL, 128u, (byte)0, true)
+                },
+                out var off256);
+
+            byte[] sSr = BuildStreamFile(9u,
+                new[]
+                {
+                    (hRemoveMulti, 96u, (byte)0x77, false),
+                    (hKeepSrOnly, 120u, (byte)0x88, false),
+                    (0UL, 56u, (byte)0, true)
+                },
+                out var offSr);
+
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_32.db"), s32);
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_96.db"), s96);
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_256.db"), s256);
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_sr.db"), sSr);
+
+            byte[] idx = new byte[144 + 8 * 72];
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(0, 4), 0x2030000Cu);
+            "IMMM"u8.CopyTo(idx.AsSpan(4, 4));
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(8, 4), 32u);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(20, 4), 3u);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(24, 4), 8u);
+            for (int i = 0; i < 8; i++)
+            {
+                int slotBase = 144 + i * 72;
+                for (int s = 0; s < 14; s++)
+                    BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(slotBase + 16 + s * 4, 4), uint.MaxValue);
+            }
+
+            // Slot 0: hKeepMulti (streams 1, 3, 4)
+            int s0 = 144 + 0 * 72;
+            BinaryPrimitives.WriteUInt64LittleEndian(idx.AsSpan(s0, 8), hKeepMulti);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s0 + 16 + 1 * 4, 4), off32[hKeepMulti]);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s0 + 16 + 3 * 4, 4), off96[hKeepMulti]);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s0 + 16 + 4 * 4, 4), off256[hKeepMulti]);
+
+            // Slot 3: hRemoveMulti (streams 1, 4, 9)
+            int s3 = 144 + 3 * 72;
+            BinaryPrimitives.WriteUInt64LittleEndian(idx.AsSpan(s3, 8), hRemoveMulti);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s3 + 16 + 1 * 4, 4), off32[hRemoveMulti]);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s3 + 16 + 4 * 4, 4), off256[hRemoveMulti]);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s3 + 16 + 9 * 4, 4), offSr[hRemoveMulti]);
+
+            // Slot 6: hKeepSrOnly (stream 9)
+            int s6 = 144 + 6 * 72;
+            BinaryPrimitives.WriteUInt64LittleEndian(idx.AsSpan(s6, 8), hKeepSrOnly);
+            BinaryPrimitives.WriteUInt32LittleEndian(idx.AsSpan(s6 + 16 + 9 * 4, 4), offSr[hKeepSrOnly]);
+
+            File.WriteAllBytes(Path.Combine(srcDir, "thumbcache_idx.db"), idx);
+
+            // 1. InspectDirectory across multi-stream cache
+            ThumbCacheInventory inv = ThumbCacheBinaryCodec.InspectDirectory(srcDir, strictBlockWalk: true);
+            Assert.True(inv.Valid, inv.FailureReason);
+            Assert.Equal(3, inv.ActiveEntriesCount);
+            Assert.Equal(2, inv.Streams[1].ActiveBlockCount);
+            Assert.Equal(1, inv.Streams[3].ActiveBlockCount);
+            Assert.Equal(64L, inv.Streams[3].MiddleFreeBytes);
+            Assert.Equal(2, inv.Streams[4].ActiveBlockCount);
+            Assert.Equal(96L, inv.Streams[4].UnreferencedActiveBytes);
+            Assert.Equal(2, inv.Streams[9].ActiveBlockCount);
+
+            // 2. CompactDirectory shrinks all streams and preserves multi-stream slot indices
+            ThumbCacheCompactResult compactRes = ThumbCacheBinaryCodec.CompactDirectory(
+                srcDir,
+                dstCompact,
+                new HashSet<ulong> { hRemoveMulti });
+            Assert.True(compactRes.Ok, compactRes.FailureReason);
+            Assert.Equal(1, compactRes.RemovedSlotsCount);
+            Assert.Equal(2, compactRes.SurvivingSlotsCount);
+            Assert.True(compactRes.OutputTotalBytes < compactRes.SourceTotalBytes);
+            Assert.False(ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(dstCompact));
+
+            ThumbCacheInventory afterCompact = ThumbCacheBinaryCodec.InspectDirectory(dstCompact, strictBlockWalk: true);
+            Assert.True(afterCompact.Valid, afterCompact.FailureReason);
+            Assert.Equal(2, afterCompact.ActiveEntriesCount);
+            Assert.Equal(1, afterCompact.TombstoneSlotCount);
+            var keptMulti = Assert.Single(afterCompact.ActiveEntries, e => e.Hash == hKeepMulti);
+            Assert.Equal(0, keptMulti.SlotIndex);
+            Assert.NotEqual(uint.MaxValue, keptMulti.StreamOffsets[1]);
+            Assert.NotEqual(uint.MaxValue, keptMulti.StreamOffsets[3]);
+            Assert.NotEqual(uint.MaxValue, keptMulti.StreamOffsets[4]);
+            var keptSr = Assert.Single(afterCompact.ActiveEntries, e => e.Hash == hKeepSrOnly);
+            Assert.Equal(6, keptSr.SlotIndex);
+            Assert.NotEqual(uint.MaxValue, keptSr.StreamOffsets[9]);
+
+            // 3. LogicalEvictInStaging zeroes removed blocks across all streams without altering file lengths
+            ThumbCacheCompactResult logicalRes = ThumbCacheBinaryCodec.LogicalEvictInStaging(
+                srcDir,
+                dstLogical,
+                new HashSet<ulong> { hRemoveMulti });
+            Assert.True(logicalRes.Ok, logicalRes.FailureReason);
+            Assert.Equal(logicalRes.SourceTotalBytes, logicalRes.OutputTotalBytes);
+            Assert.False(ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(dstLogical));
+            ThumbCacheInventory afterLogical = ThumbCacheBinaryCodec.InspectDirectory(dstLogical, strictBlockWalk: true);
+            Assert.True(afterLogical.Valid, afterLogical.FailureReason);
+            Assert.Equal(2, afterLogical.ActiveEntriesCount);
+            Assert.Contains(afterLogical.ActiveEntries, e => e.Hash == hKeepMulti);
+            Assert.Contains(afterLogical.ActiveEntries, e => e.Hash == hKeepSrOnly);
+        }
+
+        [Theory]
+        [InlineData("bad_magic")]
+        [InlineData("bad_crc")]
+        [InlineData("tiny_cb_entry")]
+        [InlineData("overflow_cb_entry")]
+        public void InspectAndSanitize_RejectsCorruptedMidChainBlocks(string corruptionKind)
+        {
+            string dir = Path.Combine(_tempDir, "mid_corrupt_" + corruptionKind);
+            Directory.CreateDirectory(dir);
+
+            const ulong hBlock1 = 0x1111111111111111UL;
+            const ulong hBlock2 = 0x2222222222222222UL;
+            const ulong hHealthy96 = 0x3333333333333333UL;
+
+            // Stream 4 (256) with valid block 1 at 24 and corrupted mid-chain block 2 at 24 + 96
+            byte[] s256 = new byte[24 + 96 + 96 + 56];
+            WriteCmmmStreamHeader(s256, 4u, 24u, 24u); // intentionally stale FirstFreeEntryOffset
+            WriteCmmmBlock(s256.AsSpan(24, 96), 96u, hBlock1, 16u, 0x11);
+            WriteCmmmBlock(s256.AsSpan(24 + 96, 96), 96u, hBlock2, 16u, 0x22);
+            WriteCmmmBlock(s256.AsSpan(24 + 192, 56), 56u, 0UL, 0u, 0x00);
+
+            int blk2Off = 24 + 96;
+            switch (corruptionKind)
+            {
+                case "bad_magic":
+                    s256[blk2Off] = (byte)'X';
+                    break;
+                case "bad_crc":
+                    BinaryPrimitives.WriteUInt64LittleEndian(s256.AsSpan(blk2Off + 0x30, 8), 0xBAD0000000000001UL);
+                    break;
+                case "tiny_cb_entry":
+                    BinaryPrimitives.WriteUInt32LittleEndian(s256.AsSpan(blk2Off + 4, 4), 16u);
+                    BinaryPrimitives.WriteUInt64LittleEndian(
+                        s256.AsSpan(blk2Off + 0x30, 8),
+                        ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(s256.AsSpan(blk2Off, 0x30)));
+                    break;
+                case "overflow_cb_entry":
+                    BinaryPrimitives.WriteUInt32LittleEndian(s256.AsSpan(blk2Off + 4, 4), 999_999u);
+                    BinaryPrimitives.WriteUInt64LittleEndian(
+                        s256.AsSpan(blk2Off + 0x30, 8),
+                        ThumbCacheBinaryCodec.ComputeThumbCacheCrc64(s256.AsSpan(blk2Off, 0x30)));
+                    break;
+            }
+
+            File.WriteAllBytes(Path.Combine(dir, "thumbcache_256.db"), s256);
+
+            // Also add a healthy stream 3 (96) with stale FirstFreeEntryOffset to verify sanitizer preserves corrupt stream 4 while repairing stream 3
+            byte[] s96 = new byte[24 + 96 + 56];
+            WriteCmmmStreamHeader(s96, 3u, 24u, 24u); // stale; actual trailing free is at 24 + 96
+            WriteCmmmBlock(s96.AsSpan(24, 96), 96u, hHealthy96, 16u, 0x33);
+            WriteCmmmBlock(s96.AsSpan(24 + 96, 56), 56u, 0UL, 0u, 0x00);
+            File.WriteAllBytes(Path.Combine(dir, "thumbcache_96.db"), s96);
+
+            byte[] idx = BuildIdx(4u, (0, hBlock1, 4, 24u), (1, hHealthy96, 3, 24u));
+            File.WriteAllBytes(Path.Combine(dir, "thumbcache_idx.db"), idx);
+
+            // InspectDirectory(strictBlockWalk: true) must reject the corrupt mid-chain block
+            ThumbCacheInventory strict = ThumbCacheBinaryCodec.InspectDirectory(dir, strictBlockWalk: true);
+            Assert.False(strict.Valid);
+            Assert.Contains("thumbcache_256.db", strict.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            // SanitizeThumbCacheDirectory must NOT rewrite the corrupt thumbcache_256.db and must preserve slot 0 pointer
+            _ = ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(dir, out HashSet<string> modifiedFiles);
+            Assert.DoesNotContain("thumbcache_256.db", modifiedFiles, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("thumbcache_96.db", modifiedFiles, StringComparer.OrdinalIgnoreCase);
+
+            byte[] after256 = File.ReadAllBytes(Path.Combine(dir, "thumbcache_256.db"));
+            Assert.Equal(24u, BinaryPrimitives.ReadUInt32LittleEndian(after256.AsSpan(20, 4)));
+
+            byte[] afterIdx = File.ReadAllBytes(Path.Combine(dir, "thumbcache_idx.db"));
+            Assert.Equal(24u, BinaryPrimitives.ReadUInt32LittleEndian(afterIdx.AsSpan(144 + 16 + 4 * 4, 4)));
+        }
+
+        [Fact]
+        public void AllCodecEntryPoints_RejectIdxLargerThan256MiBCapWithBoundedMemory()
+        {
+            string srcDir = Path.Combine(_tempDir, "oversized_idx_src");
+            string dstDir = Path.Combine(_tempDir, "oversized_idx_dst");
+            Directory.CreateDirectory(srcDir);
+
+            string idxPath = Path.Combine(srcDir, "thumbcache_idx.db");
+            using (var fs = new FileStream(idxPath, FileMode.Create, FileAccess.Write))
+            {
+                byte[] header = new byte[ThumbCacheBinaryCodec.ImmmFileHeaderBytes];
+                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), 0x2030000Cu);
+                "IMMM"u8.CopyTo(header.AsSpan(4, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), ThumbCacheBinaryCodec.ExpectedCacheFormatVersion);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(24, 4), 1u);
+                fs.Write(header);
+                fs.SetLength(ThumbCacheBinaryCodec.MaxThumbCacheIdxBytes + 4096);
+            }
+
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+
+            ThumbCacheInventory inv = ThumbCacheBinaryCodec.InspectDirectory(srcDir);
+            Assert.False(inv.Valid);
+            Assert.Contains("cap", inv.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            ThumbCacheCompactResult compact = ThumbCacheBinaryCodec.CompactDirectory(srcDir, dstDir, new HashSet<ulong>());
+            Assert.False(compact.Ok);
+            Assert.Contains("cap", compact.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            ThumbCacheCompactResult logical = ThumbCacheBinaryCodec.LogicalEvictInStaging(srcDir, dstDir, new HashSet<ulong>());
+            Assert.False(logical.Ok);
+            Assert.Contains("cap", logical.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            Assert.False(ThumbCacheBinaryCodec.SanitizeThumbCacheDirectory(srcDir));
+
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            Assert.True(allocDelta < 16L * 1024 * 1024, $"Expected bounded allocations (<16 MB), got {allocDelta / (1024 * 1024)} MB.");
         }
     }
 }

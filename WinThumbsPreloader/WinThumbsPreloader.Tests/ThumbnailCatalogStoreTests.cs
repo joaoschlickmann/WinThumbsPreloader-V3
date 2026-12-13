@@ -331,5 +331,58 @@ namespace WinThumbsPreloader.Tests
             Assert.Equal(tNew, map[@"Photos\edited_first_old.png"]);
             Assert.False(map.ContainsKey(@"Photos"));
         }
+
+        [Theory]
+        [InlineData("-wal")]
+        [InlineData("-shm")]
+        [InlineData("-journal")]
+        public void OpenDatabase_RefusesSidecarJunctionOrReparsePoint(string sidecarSuffix)
+        {
+            string dbDir = Path.Combine(_tempDir, "SidecarDbDir_" + sidecarSuffix.TrimStart('-'));
+            string targetDir = Path.Combine(_tempDir, "SidecarTarget_" + sidecarSuffix.TrimStart('-'));
+            Directory.CreateDirectory(dbDir);
+            Directory.CreateDirectory(targetDir);
+
+            string dbPath = Path.Combine(dbDir, "thumb-catalog.db");
+            string sidecarJunction = dbPath + sidecarSuffix;
+
+            using (var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{sidecarJunction}\" \"{targetDir}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            }))
+            {
+                Assert.NotNull(proc);
+                try
+                {
+                    Assert.True(proc!.WaitForExit(10000));
+                    Assert.Equal(0, proc.ExitCode);
+                }
+                finally
+                {
+                    if (!proc!.HasExited)
+                    {
+                        try { proc.Kill(entireProcessTree: true); proc.WaitForExit(2000); } catch { }
+                    }
+                }
+            }
+
+            try
+            {
+                Assert.ThrowsAny<IOException>(() => NativeSqliteConnection.Open(dbPath));
+                var store = new ThumbnailCatalogStore(dbPath);
+                Assert.ThrowsAny<IOException>(() => store.Initialize());
+                Assert.False(File.Exists(dbPath));
+                Assert.Empty(Directory.GetFileSystemEntries(targetDir));
+            }
+            finally
+            {
+                try { if (Directory.Exists(sidecarJunction)) Directory.Delete(sidecarJunction, false); } catch { }
+            }
+        }
     }
 }

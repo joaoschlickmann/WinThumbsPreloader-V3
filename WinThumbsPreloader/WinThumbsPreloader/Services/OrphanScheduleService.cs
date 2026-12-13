@@ -61,6 +61,18 @@ namespace WinThumbsPreloader.Services
     {
         public const string TaskName = "WinThumbsPreloaderOrphanCleanup";
         private const string TaskDescription = "WinThumbsPreloader fail-closed scheduled orphan thumbnail cleanup (preserves disconnected drives)";
+        private readonly string _taskName;
+
+        public OrphanScheduleService() : this(null)
+        {
+        }
+
+        internal OrphanScheduleService(string? taskNameOverride)
+        {
+            _taskName = string.IsNullOrWhiteSpace(taskNameOverride)
+                ? TaskName
+                : taskNameOverride.Trim();
+        }
 
         public static string BuildFailClosedArguments(OrphanScheduleSaveRequest request)
         {
@@ -75,7 +87,7 @@ namespace WinThumbsPreloader.Services
             try
             {
                 using var ts = new TaskService();
-                TaskSchedulerTask? task = ts.GetTask(TaskName);
+                TaskSchedulerTask? task = ts.GetTask(_taskName);
                 if (task == null)
                 {
                     return new OrphanScheduleState
@@ -215,7 +227,7 @@ namespace WinThumbsPreloader.Services
                 td.Triggers.Add(trigger);
                 td.Actions.Add(new ExecAction(exePath, args, null));
 
-                ts.RootFolder.RegisterTaskDefinition(TaskName, td);
+                ts.RootFolder.RegisterTaskDefinition(_taskName, td);
 
                 return new OrphanScheduleActionResult
                 {
@@ -241,10 +253,10 @@ namespace WinThumbsPreloader.Services
             try
             {
                 using var ts = new TaskService();
-                TaskSchedulerTask? existing = ts.GetTask(TaskName);
+                TaskSchedulerTask? existing = ts.GetTask(_taskName);
                 if (existing != null)
                 {
-                    ts.RootFolder.DeleteTask(TaskName);
+                    ts.RootFolder.DeleteTask(_taskName);
                 }
 
                 return new OrphanScheduleActionResult

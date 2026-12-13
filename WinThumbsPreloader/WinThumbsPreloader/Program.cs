@@ -84,6 +84,12 @@ namespace WinThumbsPreloader
                 return;
             }
 
+            if (options.catalogDrives || options.cleanOrphans)
+            {
+                Environment.ExitCode = RunCatalogAndOrphanCli(options);
+                return;
+            }
+
             if (options.unknownFlagProvided)
             {
                 WriteLine("Exiting quietly due to unrecognized CLI flag.", LoggingFrequency.AllLogging);
@@ -118,68 +124,6 @@ namespace WinThumbsPreloader
             {
                 WriteLine("Uninstalling thumbnail codecs via CLI helper.", LoggingFrequency.AllLogging);
                 CodecManager.UninstallAllCodecs(broadcastShellChange: true);
-                return;
-            }
-
-            if (options.catalogDrives)
-            {
-                try
-                {
-                    WriteLine("Running connected drive cataloger via CLI.", LoggingFrequency.AllLogging);
-                    var indexer = new ThumbnailCatalogIndexer();
-                    IReadOnlyList<string> explicitRoots = options.paths != null && options.paths.Count > 0
-                        ? options.paths
-                        : null;
-                    CatalogIndexResult idxRes = indexer.CatalogRootsAsync(explicitRoots).GetAwaiter().GetResult();
-                    WriteLine($"CLI catalog result: Ok={idxRes.Ok}, Scanned={idxRes.ItemsScanned}, Cataloged={idxRes.ItemsCataloged}, Elapsed={idxRes.ElapsedMs}ms, Error={idxRes.FailureReason}", LoggingFrequency.AllLogging);
-                    if (!idxRes.Ok)
-                    {
-                        Environment.ExitCode = 1;
-                        return;
-                    }
-                    if (!options.cleanOrphans)
-                    {
-                        Environment.ExitCode = 0;
-                        return;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    WriteLine("CLI catalog error: " + ex, LoggingFrequency.AllLogging);
-                    Environment.ExitCode = 1;
-                    return;
-                }
-            }
-
-            if (options.cleanOrphans)
-            {
-                try
-                {
-                    WriteLine("Running fail-closed orphan thumbnail cleanup via CLI.", LoggingFrequency.AllLogging);
-                    var orphanSvc = new OrphanThumbnailService();
-                    if (options.dryRunOrphans)
-                    {
-                        OrphanAnalysisReport report = orphanSvc.AnalyzeAsync().GetAwaiter().GetResult();
-                        WriteLine($"CLI orphan dry-run: Valid={report.Valid}, ConfirmedOrphans={report.ConfirmedOrphanCount} ({report.ConfirmedOrphanBytes} bytes), Slack={report.InternalSlackBytes} bytes, ProtectedOffline={report.ProtectedOfflineCount} ({report.ProtectedOfflineBytes} bytes), UnattributedLegacy={report.UnattributedLegacyCount} ({report.UnattributedLegacyBytes} bytes)", LoggingFrequency.AllLogging);
-                        Environment.ExitCode = report.Valid ? 0 : 1;
-                    }
-                    else
-                    {
-                        OrphanCleanResult cleanRes = orphanSvc.ExecuteCleanAsync(new OrphanCleanOptions
-                        {
-                            Mode = options.logicalOnlyOrphans ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
-                            IncludeUnattributedLegacy = false,
-                            SyncBackupAfterClean = !options.noSyncBackupOrphans
-                        }).GetAwaiter().GetResult();
-                        WriteLine($"CLI orphan clean: Ok={cleanRes.Ok}, Removed={cleanRes.RemovedEntriesCount}, PreservedProtected={cleanRes.ProtectedEntriesPreservedCount}, Reclaimed={cleanRes.ReclaimedBytes}, RestartedExplorer={cleanRes.ExplorerWasRestarted}, BackupSynced={cleanRes.BackupSynced}, Error={cleanRes.FailureReason}", LoggingFrequency.AllLogging);
-                        Environment.ExitCode = cleanRes.Ok ? 0 : 1;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    WriteLine("CLI orphan cleanup error: " + ex, LoggingFrequency.AllLogging);
-                    Environment.ExitCode = 1;
-                }
                 return;
             }
 
@@ -1157,5 +1101,113 @@ namespace WinThumbsPreloader
 
         internal static bool ShouldShowUnhandledPreloaderDialog(Options options) =>
             options != null && !options.silentMode && !options.isScheduled;
+
+        internal static int RunCatalogAndOrphanCli(
+            Options options,
+            Func<IReadOnlyList<string>, Task<CatalogIndexResult>> catalogAsync = null,
+            Func<Task<OrphanAnalysisReport>> analyzeOrphansAsync = null,
+            Func<OrphanCleanOptions, Task<OrphanCleanResult>> cleanOrphansAsync = null)
+        {
+            if (options == null)
+                return 1;
+
+            if (options.unknownFlagProvided || options.invalidPathProvided || options.badOrNoArguments)
+            {
+                WriteLine(
+                    $"Refusing catalog/orphan CLI due to invalid arguments (UnknownFlag={options.unknownFlagProvided}, InvalidPath={options.invalidPathProvided}, BadOrNoArgs={options.badOrNoArguments}).",
+                    LoggingFrequency.AllLogging);
+                return 1;
+            }
+
+            if (!options.catalogDrives && !options.cleanOrphans)
+                return 1;
+
+            if (!options.catalogDrives && options.paths != null && options.paths.Count > 0)
+            {
+                WriteLine("Refusing -clean-orphans CLI with unexpected path arguments when -catalog is not specified.", LoggingFrequency.AllLogging);
+                return 1;
+            }
+
+            if (options.catalogDrives)
+            {
+                try
+                {
+                    WriteLine("Running connected drive cataloger via CLI.", LoggingFrequency.AllLogging);
+                    IReadOnlyList<string> explicitRoots = options.paths != null && options.paths.Count > 0
+                        ? options.paths
+                        : null;
+                    CatalogIndexResult idxRes = (catalogAsync != null
+                        ? catalogAsync(explicitRoots)
+                        : new ThumbnailCatalogIndexer().CatalogRootsAsync(explicitRoots)).GetAwaiter().GetResult();
+
+                    if (idxRes == null)
+                    {
+                        WriteLine("CLI catalog returned null result.", LoggingFrequency.AllLogging);
+                        return 1;
+                    }
+
+                    WriteLine($"CLI catalog result: Ok={idxRes.Ok}, Scanned={idxRes.ItemsScanned}, Cataloged={idxRes.ItemsCataloged}, Elapsed={idxRes.ElapsedMs}ms, Error={idxRes.FailureReason}", LoggingFrequency.AllLogging);
+                    if (!idxRes.Ok)
+                        return 1;
+
+                    if (!options.cleanOrphans)
+                        return 0;
+                }
+                catch (Exception ex)
+                {
+                    WriteLine("CLI catalog error: " + ex, LoggingFrequency.AllLogging);
+                    return 1;
+                }
+            }
+
+            if (options.cleanOrphans)
+            {
+                try
+                {
+                    WriteLine("Running fail-closed orphan thumbnail cleanup via CLI.", LoggingFrequency.AllLogging);
+                    if (options.dryRunOrphans)
+                    {
+                        OrphanAnalysisReport report = (analyzeOrphansAsync != null
+                            ? analyzeOrphansAsync()
+                            : new OrphanThumbnailService().AnalyzeAsync()).GetAwaiter().GetResult();
+                        if (report == null)
+                        {
+                            WriteLine("CLI orphan dry-run returned null report.", LoggingFrequency.AllLogging);
+                            return 1;
+                        }
+
+                        WriteLine($"CLI orphan dry-run: Valid={report.Valid}, ConfirmedOrphans={report.ConfirmedOrphanCount} ({report.ConfirmedOrphanBytes} bytes), Slack={report.InternalSlackBytes} bytes, ProtectedOffline={report.ProtectedOfflineCount} ({report.ProtectedOfflineBytes} bytes), UnattributedLegacy={report.UnattributedLegacyCount} ({report.UnattributedLegacyBytes} bytes)", LoggingFrequency.AllLogging);
+                        return report.Valid ? 0 : 1;
+                    }
+                    else
+                    {
+                        var cleanOptions = new OrphanCleanOptions
+                        {
+                            Mode = options.logicalOnlyOrphans ? OrphanCleanupMode.LogicalOnly : OrphanCleanupMode.Compact,
+                            IncludeUnattributedLegacy = false,
+                            SyncBackupAfterClean = !options.noSyncBackupOrphans
+                        };
+                        OrphanCleanResult cleanRes = (cleanOrphansAsync != null
+                            ? cleanOrphansAsync(cleanOptions)
+                            : new OrphanThumbnailService().ExecuteCleanAsync(cleanOptions)).GetAwaiter().GetResult();
+                        if (cleanRes == null)
+                        {
+                            WriteLine("CLI orphan clean returned null result.", LoggingFrequency.AllLogging);
+                            return 1;
+                        }
+
+                        WriteLine($"CLI orphan clean: Ok={cleanRes.Ok}, Removed={cleanRes.RemovedEntriesCount}, PreservedProtected={cleanRes.ProtectedEntriesPreservedCount}, Reclaimed={cleanRes.ReclaimedBytes}, RestartedExplorer={cleanRes.ExplorerWasRestarted}, BackupSynced={cleanRes.BackupSynced}, Error={cleanRes.FailureReason}", LoggingFrequency.AllLogging);
+                        return cleanRes.Ok ? 0 : 1;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteLine("CLI orphan cleanup error: " + ex, LoggingFrequency.AllLogging);
+                    return 1;
+                }
+            }
+
+            return 0;
+        }
     }
 }

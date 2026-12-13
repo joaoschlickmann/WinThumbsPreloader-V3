@@ -22,6 +22,10 @@ namespace WinThumbsPreloader.Tests
         private readonly string _tempDir;
         private readonly string _screenshotsDir;
         private readonly bool _originalThumbsResetAlert;
+        private readonly bool _originalAdmin;
+        private readonly WindowsOptimizer.OptimizationProfile _originalOptimizationProfile;
+        private readonly bool _originalFormOpen;
+        private readonly Options? _originalAppOptions;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
@@ -38,6 +42,11 @@ namespace WinThumbsPreloader.Tests
             Directory.CreateDirectory(_screenshotsDir);
 
             _originalThumbsResetAlert = Settings.Default.ThumbsResetAlert;
+            _originalAdmin = Settings.Default.Admin;
+            _originalOptimizationProfile = WindowsOptimizer.OptimizationProfile.LoadFromSettings();
+            _originalFormOpen = Program.formOpen;
+            _originalAppOptions = Program.AppOptions;
+
             Settings.Default.ThumbsResetAlert = false;
 
             Program.formOpen = true;
@@ -49,7 +58,12 @@ namespace WinThumbsPreloader.Tests
 
         public void Dispose()
         {
+            _originalOptimizationProfile.SaveToSettings();
             Settings.Default.ThumbsResetAlert = _originalThumbsResetAlert;
+            Settings.Default.Admin = _originalAdmin;
+            Settings.Default.Save();
+            Program.formOpen = _originalFormOpen;
+            Program.AppOptions = _originalAppOptions;
             try
             {
                 if (Directory.Exists(_tempDir))
@@ -103,7 +117,6 @@ namespace WinThumbsPreloader.Tests
             form.Invalidate(invalidateChildren: true);
             form.Update();
             Application.DoEvents();
-            Thread.Sleep(50);
             form.Refresh();
             Application.DoEvents();
 
@@ -537,6 +550,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public void EndToEndExecutableCli_SilentRecursiveMultithreadedPreload_ExitsZeroAndPreloadsRealMedia()
         {
             // Arrange: Create real sample media files (.bmp, .png, .jpg) in nested directories
@@ -573,6 +587,7 @@ namespace WinThumbsPreloader.Tests
             Settings.Default.Admin = false;
             Settings.Default.Save();
 
+            Process? proc = null;
             try
             {
                 var psi = new ProcessStartInfo
@@ -586,19 +601,29 @@ namespace WinThumbsPreloader.Tests
                 psi.ArgumentList.Add("-m:2");
                 psi.ArgumentList.Add(_tempDir);
 
-                using Process? proc = Process.Start(psi);
+                proc = Process.Start(psi);
                 Assert.NotNull(proc);
                 bool exited = proc!.WaitForExit(20000);
-                if (!exited)
-                {
-                    try { proc.Kill(); } catch { }
-                }
 
                 Assert.True(exited, "WinThumbsPreloader.exe E2E CLI process did not exit within 20 seconds.");
                 Assert.Equal(0, proc.ExitCode);
             }
             finally
             {
+                if (proc != null)
+                {
+                    try
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(3000);
+                        }
+                    }
+                    catch { }
+                    try { proc.Dispose(); } catch { }
+                }
+
                 Settings.Default.Admin = prevAdmin;
                 Settings.Default.Save();
             }

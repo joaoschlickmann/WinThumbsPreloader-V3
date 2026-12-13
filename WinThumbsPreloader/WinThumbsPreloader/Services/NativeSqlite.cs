@@ -181,8 +181,9 @@ namespace WinThumbsPreloader.Services
             }
 
             PathSecurity.EnsureSafeFileForWrite(databasePath);
-            PathSecurity.EnsureSafeFileForWrite(databasePath + "-wal");
-            PathSecurity.EnsureSafeFileForWrite(databasePath + "-shm");
+            EnsureSafeSidecarForWrite(databasePath + "-wal");
+            EnsureSafeSidecarForWrite(databasePath + "-shm");
+            EnsureSafeSidecarForWrite(databasePath + "-journal");
 
             byte[] pathBytes = ToNullTerminatedUtf8(databasePath);
             int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
@@ -207,6 +208,29 @@ namespace WinThumbsPreloader.Services
             {
                 conn.Dispose();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Verifies a SQLite sidecar path is safe to write, retrying briefly on transient
+        /// IO failures while SQLite unlinks -shm/-wal during concurrent WAL connection closes.
+        /// </summary>
+        private static void EnsureSafeSidecarForWrite(string sidecarPath)
+        {
+            const int maxAttempts = 5;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    PathSecurity.EnsureSafeFileForWrite(sidecarPath);
+                    return;
+                }
+                catch (IOException) when (attempt < maxAttempts)
+                {
+                    // Windows reports STATUS_DELETE_PENDING as ERROR_ACCESS_DENIED (5) until
+                    // SQLite finishes unlinking the sidecar; persistent junctions/ACLs still fail closed.
+                    System.Threading.Thread.Sleep(10);
+                }
             }
         }
 

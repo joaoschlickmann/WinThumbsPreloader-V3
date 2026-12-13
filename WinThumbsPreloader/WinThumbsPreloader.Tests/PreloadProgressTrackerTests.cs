@@ -17,16 +17,23 @@ namespace WinThumbsPreloader.Tests
     {
         private readonly string _tempDir;
         private readonly List<string> _createdJunctions = new();
+        private readonly bool _originalFormOpen;
+        private readonly int _originalActiveInstances;
 
         public PreloadProgressTrackerTests()
         {
             _tempDir = Path.Combine(Path.GetTempPath(), "WTP_ProgressTrackerTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_tempDir);
+            _originalFormOpen = Program.formOpen;
+            _originalActiveInstances = Volatile.Read(ref Program.activeInstances);
             Program.formOpen = true;
         }
 
         public void Dispose()
         {
+            Program.formOpen = _originalFormOpen;
+            Interlocked.Exchange(ref Program.activeInstances, _originalActiveInstances);
+
             for (int i = _createdJunctions.Count - 1; i >= 0; i--)
             {
                 try
@@ -58,9 +65,24 @@ namespace WinThumbsPreloader.Tests
             });
 
             Assert.NotNull(proc);
-            proc!.WaitForExit(5000);
-            Assert.Equal(0, proc.ExitCode);
-            _createdJunctions.Add(junctionPath);
+            try
+            {
+                Assert.True(proc!.WaitForExit(5000));
+                Assert.Equal(0, proc.ExitCode);
+                _createdJunctions.Add(junctionPath);
+            }
+            finally
+            {
+                if (!proc!.HasExited)
+                {
+                    try
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(2000);
+                    }
+                    catch { }
+                }
+            }
         }
 
         private static void CreateSampleBitmap(string path)
@@ -191,6 +213,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task ThumbnailsPreloader_WithRunReporter_PublishesProgressAndCompletes()
         {
             string statusDir = Path.Combine(_tempDir, "PipelineStatus");

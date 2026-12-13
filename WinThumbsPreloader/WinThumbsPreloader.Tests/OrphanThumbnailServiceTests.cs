@@ -827,5 +827,466 @@ namespace WinThumbsPreloader.Tests
             var typedSession = Assert.IsType<WindowsFileMetadataProbe.Session>(session);
             Assert.Equal(1, typedSession.SpawnedStaThreadCount);
         }
+
+        [Fact]
+        public async Task ExecuteCleanAsync_WhenMaintenanceLockAlreadyHeld_RejectsCleanWithoutModifyingCache()
+        {
+            const ulong hKeep = 0x9001UL;
+            const ulong hOrphan = 0x9002UL;
+            WriteSyntheticThumbCache(_cacheDir, (hKeep, 256, 0x11), (hOrphan, 256, 0x22));
+
+            long t0 = 639000000000000000L;
+            var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{9001}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hKeep, VolumeId = vol.VolumeId, RelativePath = @"k\keep.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hOrphan, VolumeId = vol.VolumeId, RelativePath = @"k\orphan.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"C:\k\keep.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.SetResult(@"C:\k\orphan.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(vol);
+
+            int closeCalls = 0;
+            int restartCalls = 0;
+            var svc = new OrphanThumbnailService(
+                _cacheDir,
+                store,
+                volumes,
+                probe,
+                _stagingParent,
+                backupFolderOverride: null,
+                closeExplorerAsync: () => { closeCalls++; return Task.CompletedTask; },
+                restartExplorerAsync: () => { restartCalls++; return Task.CompletedTask; });
+
+            var lockStatus = CacheMaintenanceLock.TryAcquire(
+                backupFolderPath: null,
+                out CacheMaintenanceLock.Lease? heldLease,
+                out _,
+                out string? lockErr,
+                workDirectory: _stagingParent);
+            Assert.Equal(CacheMaintenanceLock.AcquireStatus.Acquired, lockStatus);
+            Assert.NotNull(heldLease);
+
+            try
+            {
+                OrphanCleanResult cleanRes = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+                {
+                    Mode = OrphanCleanupMode.Compact,
+                    SyncBackupAfterClean = false
+                });
+
+                Assert.False(cleanRes.Ok);
+                Assert.Equal(0, cleanRes.RemovedEntriesCount);
+                Assert.Contains("already running", cleanRes.FailureReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(0, closeCalls);
+                Assert.Equal(0, restartCalls);
+
+                ThumbCacheInventory inv = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+                Assert.True(inv.Valid);
+                Assert.Equal(2, inv.ActiveEntriesCount);
+            }
+            finally
+            {
+                heldLease?.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task BackgroundJobs_WhileJobActive_RejectConcurrentStartCallsUntilTerminalState()
+        {
+            const ulong hSample = 0x9101UL;
+            WriteSyntheticThumbCache(_cacheDir, (hSample, 128, 0x11));
+
+            long t0 = 639000000000000000L;
+            var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{9101}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hSample, VolumeId = vol.VolumeId, RelativePath = @"Pics\sample.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(vol);
+
+            using var enteredProbe = new ManualResetEventSlim(false);
+            using var releaseProbe = new ManualResetEventSlim(false);
+            var probe = new FakeFileMetadataProbe();
+            probe.SetHandler(@"C:\Pics\sample.jpg", _ =>
+            {
+                enteredProbe.Set();
+                releaseProbe.Wait(TimeSpan.FromSeconds(10));
+                return new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 };
+            });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            var firstTerminal = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.StatusChanged += s =>
+            {
+                if (s.State is "completed" or "failed" or "canceled")
+                    firstTerminal.TrySetResult(s);
+            };
+
+            Assert.True(svc.StartAnalyzeJob());
+            Assert.True(enteredProbe.Wait(TimeSpan.FromSeconds(5)), "Active analyze job did not reach probe barrier.");
+
+            // All concurrent job starts must be rejected cleanly while the first job owns the slot
+            Assert.False(svc.StartAnalyzeJob());
+            Assert.False(svc.StartCleanJob(new OrphanCleanOptions { Mode = OrphanCleanupMode.Compact }));
+            Assert.False(svc.StartCatalogJob(new[] { _tempDir }));
+
+            releaseProbe.Set();
+            OrphanJobStatus done = await firstTerminal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("completed", done.State);
+
+            // Once completed, starting another job succeeds
+            var secondTerminal = new TaskCompletionSource<OrphanJobStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.StatusChanged += s =>
+            {
+                if (s.State is "completed" or "failed" or "canceled")
+                    secondTerminal.TrySetResult(s);
+            };
+            Assert.True(svc.StartAnalyzeJob());
+            OrphanJobStatus secondDone = await secondTerminal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("completed", secondDone.State);
+        }
+
+        [Fact]
+        public async Task AnalyzeAndClean_RejectsJunctionCacheDirectoryStagingParentAndJunctionProbePath()
+        {
+            string realCacheTarget = Path.Combine(_tempDir, "RealCacheTarget");
+            Directory.CreateDirectory(realCacheTarget);
+            WriteSyntheticThumbCache(realCacheTarget, (0x9201UL, 128, 0x33));
+
+            string junctionCache = Path.Combine(_tempDir, "JunctionCache");
+            string realStagingTarget = Path.Combine(_tempDir, "RealStagingTarget");
+            Directory.CreateDirectory(realStagingTarget);
+            string junctionStaging = Path.Combine(_tempDir, "JunctionStaging");
+
+            static void CreateJunction(string linkPath, string targetPath)
+            {
+                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+                Assert.NotNull(proc);
+                try
+                {
+                    Assert.True(proc!.WaitForExit(5000));
+                    Assert.Equal(0, proc.ExitCode);
+                }
+                finally
+                {
+                    if (!proc!.HasExited)
+                    {
+                        try { proc.Kill(entireProcessTree: true); proc.WaitForExit(2000); } catch { }
+                    }
+                }
+            }
+
+            CreateJunction(junctionCache, realCacheTarget);
+            CreateJunction(junctionStaging, realStagingTarget);
+
+            try
+            {
+                var store = new ThumbnailCatalogStore(_dbPath);
+                var volumes = new FakeVolumeProvider();
+                var probe = new FakeFileMetadataProbe();
+
+                // 1. Junction Explorer cache directory rejected by AnalyzeAsync and ExecuteCleanAsync
+                var junctionCacheSvc = new OrphanThumbnailService(
+                    junctionCache,
+                    store,
+                    volumes,
+                    probe,
+                    _stagingParent,
+                    backupFolderOverride: null,
+                    closeExplorerAsync: () => Task.CompletedTask,
+                    restartExplorerAsync: () => Task.CompletedTask);
+
+                OrphanAnalysisReport badCacheAnalysis = await junctionCacheSvc.AnalyzeAsync();
+                Assert.False(badCacheAnalysis.Valid);
+                Assert.Contains("reparse", badCacheAnalysis.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+                OrphanCleanResult badCacheClean = await junctionCacheSvc.ExecuteCleanAsync(new OrphanCleanOptions
+                {
+                    Mode = OrphanCleanupMode.Compact,
+                    SyncBackupAfterClean = false
+                });
+                Assert.False(badCacheClean.Ok);
+                Assert.Contains("reparse", badCacheClean.FailureReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+                // 2. Junction staging parent rejected before creating staging subdirectories
+                WriteSyntheticThumbCache(_cacheDir, (0x9202UL, 4096, 0x44));
+                var vol = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{9202}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+                long t0 = 639000000000000000L;
+                store.UpsertVolumesAndEntriesBatch(new[] { vol }, new[]
+                {
+                    new CatalogEntryUpsert { CacheHash = 0x9202UL, VolumeId = vol.VolumeId, RelativePath = @"d\dead.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+                });
+                volumes.Volumes.Add(vol);
+                probe.SetResult(@"C:\d\dead.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+                var junctionStagingSvc = new OrphanThumbnailService(
+                    _cacheDir,
+                    store,
+                    volumes,
+                    probe,
+                    junctionStaging,
+                    backupFolderOverride: null,
+                    closeExplorerAsync: () => Task.CompletedTask,
+                    restartExplorerAsync: () => Task.CompletedTask);
+
+                OrphanCleanResult badStagingClean = await junctionStagingSvc.ExecuteCleanAsync(new OrphanCleanOptions
+                {
+                    Mode = OrphanCleanupMode.Compact,
+                    SyncBackupAfterClean = false
+                });
+                Assert.False(badStagingClean.Ok);
+                Assert.Contains("reparse", badStagingClean.FailureReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                Assert.Empty(Directory.GetFileSystemEntries(realStagingTarget));
+
+                // 3. WindowsFileMetadataProbe treats ERROR_PATH_NOT_FOUND behind a junction ancestor (missing subdir or dangling junction) as TransientError (fail-closed)
+                string nestedMissingBehindJunction = Path.Combine(junctionCache, "MissingSubdir", "missing.jpg");
+                FileProbeResult nestedJunctionProbe = new WindowsFileMetadataProbe().Probe(nestedMissingBehindJunction, expectDirectory: false, computeLiveCacheId: true);
+                Assert.Equal(FileProbeOutcome.TransientError, nestedJunctionProbe.Outcome);
+
+                string danglingTarget = Path.Combine(_tempDir, "DanglingMissingTarget");
+                Directory.CreateDirectory(danglingTarget);
+                string danglingJunction = Path.Combine(_tempDir, "DanglingJunction");
+                CreateJunction(danglingJunction, danglingTarget);
+                try
+                {
+                    Directory.Delete(danglingTarget, recursive: false);
+                    string pathThroughDangling = Path.Combine(danglingJunction, "file.jpg");
+                    FileProbeResult danglingProbe = new WindowsFileMetadataProbe().Probe(pathThroughDangling, expectDirectory: false, computeLiveCacheId: true);
+                    Assert.Equal(FileProbeOutcome.TransientError, danglingProbe.Outcome);
+                }
+                finally
+                {
+                    try { if (Directory.Exists(danglingJunction)) Directory.Delete(danglingJunction, recursive: false); } catch { }
+                }
+
+                // 4. Probing a directory junction directly skips Shell ID computation (LiveCacheId remains null)
+                FileProbeResult directJunctionProbe = new WindowsFileMetadataProbe().Probe(junctionCache, expectDirectory: true, computeLiveCacheId: true);
+                Assert.Equal(FileProbeOutcome.Exists, directJunctionProbe.Outcome);
+                Assert.Null(directJunctionProbe.LiveCacheId);
+            }
+            finally
+            {
+                try { if (Directory.Exists(junctionCache)) Directory.Delete(junctionCache, recursive: false); } catch { }
+                try { if (Directory.Exists(junctionStaging)) Directory.Delete(junctionStaging, recursive: false); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task CloudPlaceholder_OfflineAttribute_DoesNotHydrateAndFailsClosedInProbeAndAnalysis()
+        {
+            string mediaDir = Path.Combine(_tempDir, "CloudMedia");
+            Directory.CreateDirectory(mediaDir);
+            string cloudFile = Path.Combine(mediaDir, "cloud_only_placeholder.bmp");
+            using (var bmp = new System.Drawing.Bitmap(16, 16))
+            {
+                bmp.Save(cloudFile, System.Drawing.Imaging.ImageFormat.Bmp);
+            }
+
+            File.SetAttributes(cloudFile, File.GetAttributes(cloudFile) | FileAttributes.Offline);
+
+            // 1. WindowsFileMetadataProbe skips Shell ID hydration for Offline placeholders (LiveCacheId remains null)
+            FileProbeResult probeResult = new WindowsFileMetadataProbe().Probe(cloudFile, expectDirectory: false, computeLiveCacheId: true);
+            Assert.Equal(FileProbeOutcome.Exists, probeResult.Outcome);
+            Assert.True(probeResult.LastWriteUtcTicks > 0);
+            Assert.Null(probeResult.LiveCacheId);
+
+            // 2. AnalyzeAsync fails closed (treats as Alive, NEVER ConfirmedOrphan) even when catalog mtime differs
+            const ulong hCloud = 0x9301UL;
+            WriteSyntheticThumbCache(_cacheDir, (hCloud, 256, 0x55));
+            var localVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{9301}\",
+                Kind = VolumeKind.FixedLocal,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = mediaDir + Path.DirectorySeparatorChar
+            };
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { localVol }, new[]
+            {
+                new CatalogEntryUpsert
+                {
+                    CacheHash = hCloud,
+                    VolumeId = localVol.VolumeId,
+                    RelativePath = "cloud_only_placeholder.bmp",
+                    LastWriteUtcTicks = probeResult.LastWriteUtcTicks - TimeSpan.FromMinutes(10).Ticks,
+                    LastSeenUtcTicks = DateTime.UtcNow.Ticks
+                }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(localVol);
+
+            var svc = CreateService(store, volumes, new WindowsFileMetadataProbe());
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+            Assert.True(report.Valid);
+            Assert.Equal(1, report.AliveCount);
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+
+            // 3. ThumbnailCatalogIndexer skips FileAttributes.Offline files without cataloging them
+            var indexer = new ThumbnailCatalogIndexer(new ThumbnailCatalogStore(Path.Combine(_tempDir, "idx_cloud.db")), new VolumeIdentityService(200));
+            try
+            {
+                CatalogIndexResult idxRes = await indexer.CatalogRootsAsync(new[] { mediaDir });
+                Assert.True(idxRes.Ok, idxRes.FailureReason);
+                Assert.Equal(0, idxRes.ItemsCataloged);
+            }
+            finally
+            {
+                try { new ThumbnailCatalogStore(Path.Combine(_tempDir, "idx_cloud.db")).CheckpointTruncate(); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SharedCacheHash_BetweenLiveAndDeletedOrProtectedEntries_MustNotBeDeleted()
+        {
+            const ulong hSharedLiveAndDeleted = 0x9401UL;
+            const ulong hSharedProtectedAndDeleted = 0x9402UL;
+            const ulong hTrueOrphan = 0x9403UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hSharedLiveAndDeleted, 256, 0x11),
+                (hSharedProtectedAndDeleted, 256, 0x22),
+                (hTrueOrphan, 256, 0x33));
+
+            var onlineVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{9401}\",
+                Kind = VolumeKind.FixedLocal,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"C:\"
+            };
+            var offlineVol = new VolumeDescriptor
+            {
+                VolumeId = @"vol:\\?\VOLUME{9402}\",
+                Kind = VolumeKind.ExternalRemovable,
+                Status = VolumeProbeStatus.Online,
+                CurrentMountRoot = @"E:\"
+            };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { onlineVol, offlineVol }, new[]
+            {
+                // hSharedLiveAndDeleted points to BOTH a deleted copy and a still-live copy
+                new CatalogEntryUpsert { CacheHash = hSharedLiveAndDeleted, VolumeId = onlineVol.VolumeId, RelativePath = @"Pics\deleted_dup.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hSharedLiveAndDeleted, VolumeId = onlineVol.VolumeId, RelativePath = @"Pics\live_dup.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                // hSharedProtectedAndDeleted points to a deleted local copy AND an offline USB copy
+                new CatalogEntryUpsert { CacheHash = hSharedProtectedAndDeleted, VolumeId = onlineVol.VolumeId, RelativePath = @"Pics\deleted_copy.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hSharedProtectedAndDeleted, VolumeId = offlineVol.VolumeId, RelativePath = @"Backup\usb_copy.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                // hTrueOrphan has only a deleted copy
+                new CatalogEntryUpsert { CacheHash = hTrueOrphan, VolumeId = onlineVol.VolumeId, RelativePath = @"Pics\pure_orphan.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            // Only onlineVol is currently mounted; offlineVol is unplugged
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(onlineVol);
+
+            var probe = new FakeFileMetadataProbe();
+            probe.SetResult(@"C:\Pics\deleted_dup.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+            probe.SetResult(@"C:\Pics\live_dup.jpg", new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 });
+            probe.SetResult(@"C:\Pics\deleted_copy.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+            probe.SetResult(@"C:\Pics\pure_orphan.jpg", new FileProbeResult { Outcome = FileProbeOutcome.NotFound, Win32Error = 2 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(1, report.AliveCount);
+            Assert.Equal(1, report.ProtectedOfflineCount);
+            Assert.Equal(1, report.ConfirmedOrphanCount);
+
+            OrphanCleanResult clean = await svc.ExecuteCleanAsync(new OrphanCleanOptions
+            {
+                Mode = OrphanCleanupMode.Compact,
+                SyncBackupAfterClean = false
+            });
+
+            Assert.True(clean.Ok, clean.FailureReason);
+            Assert.Equal(1, clean.RemovedEntriesCount);
+
+            ThumbCacheInventory after = ThumbCacheBinaryCodec.InspectDirectory(_cacheDir);
+            ulong[] remainingHashes = after.ActiveEntries.Select(e => e.Hash).ToArray();
+            Assert.Contains(hSharedLiveAndDeleted, remainingHashes);
+            Assert.Contains(hSharedProtectedAndDeleted, remainingHashes);
+            Assert.DoesNotContain(hTrueOrphan, remainingHashes);
+        }
+
+        [Fact]
+        public async Task AnalyzeAsync_LiveIdNullOrProbeFailure_FailsClosedAndNeverMarksOrphan()
+        {
+            const ulong hModifiedNullLiveId = 0x9501UL;
+            const ulong hModifiedZeroLiveId = 0x9502UL;
+            const ulong hBasicTransientErr = 0x9503UL;
+            const ulong hModifiedTransientErr = 0x9504UL;
+
+            WriteSyntheticThumbCache(_cacheDir,
+                (hModifiedNullLiveId, 128, 1),
+                (hModifiedZeroLiveId, 128, 2),
+                (hBasicTransientErr, 128, 3),
+                (hModifiedTransientErr, 128, 4));
+
+            var volA = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{9501}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"C:\" };
+            var volB = new VolumeDescriptor { VolumeId = @"vol:\\?\VOLUME{9502}\", Kind = VolumeKind.FixedLocal, Status = VolumeProbeStatus.Online, CurrentMountRoot = @"D:\" };
+
+            long t0 = 639000000000000000L;
+            var store = new ThumbnailCatalogStore(_dbPath);
+            store.UpsertVolumesAndEntriesBatch(new[] { volA, volB }, new[]
+            {
+                new CatalogEntryUpsert { CacheHash = hModifiedNullLiveId, VolumeId = volA.VolumeId, RelativePath = @"a\null_id.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hModifiedZeroLiveId, VolumeId = volA.VolumeId, RelativePath = @"a\zero_id.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hBasicTransientErr, VolumeId = volB.VolumeId, RelativePath = @"b\basic_err.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 },
+                new CatalogEntryUpsert { CacheHash = hModifiedTransientErr, VolumeId = volB.VolumeId, RelativePath = @"b\liveid_err.jpg", LastWriteUtcTicks = t0, LastSeenUtcTicks = t0 }
+            });
+
+            var volumes = new FakeVolumeProvider();
+            volumes.Volumes.Add(volA);
+            volumes.Volumes.Add(volB);
+
+            var probe = new FakeFileMetadataProbe();
+            // VolA: mtime changed, liveId returns null or 0 -> must fail closed as Alive!
+            probe.SetHandler(@"C:\a\null_id.jpg", wantLiveId => new FileProbeResult
+            {
+                Outcome = FileProbeOutcome.Exists,
+                LastWriteUtcTicks = t0 + 1000,
+                LiveCacheId = null
+            });
+            probe.SetHandler(@"C:\a\zero_id.jpg", wantLiveId => new FileProbeResult
+            {
+                Outcome = FileProbeOutcome.Exists,
+                LastWriteUtcTicks = t0 + 1000,
+                LiveCacheId = wantLiveId ? 0UL : null
+            });
+            // VolB: transient error on basic probe and on liveId probe -> entire VolB promoted fail-closed!
+            probe.SetResult(@"D:\b\basic_err.jpg", new FileProbeResult { Outcome = FileProbeOutcome.TransientError, Win32Error = 5 });
+            probe.SetHandler(@"D:\b\liveid_err.jpg", wantLiveId => wantLiveId
+                ? new FileProbeResult { Outcome = FileProbeOutcome.TransientError, Win32Error = 5 }
+                : new FileProbeResult { Outcome = FileProbeOutcome.Exists, LastWriteUtcTicks = t0 + 2000 });
+
+            OrphanThumbnailService svc = CreateService(store, volumes, probe);
+            OrphanAnalysisReport report = await svc.AnalyzeAsync();
+
+            Assert.True(report.Valid);
+            Assert.Equal(0, report.ConfirmedOrphanCount);
+            Assert.Equal(2, report.AliveCount);
+            Assert.Equal(2, report.ProtectedOfflineCount);
+            Assert.Contains(report.Volumes, v => v.VolumeId == volB.VolumeId && v.PromotedFailClosed);
+        }
     }
 }

@@ -18,10 +18,12 @@ namespace WinThumbsPreloader.Tests
         private readonly string _dbPath;
         private readonly string _presetsOverride;
         private readonly ITestOutputHelper _output;
+        private readonly bool _originalEnablePassiveCatalogCapture;
 
         public ThumbnailCatalogIndexerTests(ITestOutputHelper output)
         {
             _output = output;
+            _originalEnablePassiveCatalogCapture = ThumbnailPreloader.EnablePassiveCatalogCapture;
             _tempDir = Path.Combine(Path.GetTempPath(), "WTP_IndexerTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_tempDir);
             _dbPath = Path.Combine(_tempDir, "catalog.db");
@@ -31,6 +33,7 @@ namespace WinThumbsPreloader.Tests
 
         public void Dispose()
         {
+            ThumbnailPreloader.EnablePassiveCatalogCapture = _originalEnablePassiveCatalogCapture;
             ThumbnailPreloader.CatalogWriterQueueOverride = null;
             try
             {
@@ -106,6 +109,7 @@ namespace WinThumbsPreloader.Tests
         }
 
         [Fact]
+        [Trait("Category", "LiveHostCacheSpike")]
         public async Task PassivePreloaderCapture_WritesEntriesViaWriterQueueAndFlush()
         {
             string mediaRoot = Path.Combine(_tempDir, "PassiveRoot");
@@ -168,8 +172,24 @@ namespace WinThumbsPreloader.Tests
                 RedirectStandardError = true
             }))
             {
-                proc!.WaitForExit(10000);
-                Assert.Equal(0, proc.ExitCode);
+                Assert.NotNull(proc);
+                try
+                {
+                    Assert.True(proc!.WaitForExit(10000));
+                    Assert.Equal(0, proc.ExitCode);
+                }
+                finally
+                {
+                    if (!proc!.HasExited)
+                    {
+                        try
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(2000);
+                        }
+                        catch { }
+                    }
+                }
             }
 
             try
@@ -340,7 +360,7 @@ namespace WinThumbsPreloader.Tests
         {
             string mediaRoot = Path.Combine(_tempDir, "CancelRoot");
             Directory.CreateDirectory(mediaRoot);
-            for (int i = 0; i < 120; i++)
+            for (int i = 0; i < 16; i++)
             {
                 CreateSamplePng(Path.Combine(mediaRoot, $"sample_{i:D3}.png"));
             }
@@ -349,8 +369,11 @@ namespace WinThumbsPreloader.Tests
             Directory.CreateDirectory(cacheDir);
 
             var store = new ThumbnailCatalogStore(_dbPath);
-            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
-            var svc = new OrphanThumbnailService(cacheDir, store, volProvider);
+            var innerVolProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            using var enteredIndexingGate = new ManualResetEventSlim(false);
+            using var releaseBarrier = new ManualResetEventSlim(false);
+            var barrierVolProvider = new BarrierResolveVolumeProvider(innerVolProvider, enteredIndexingGate, releaseBarrier);
+            var svc = new OrphanThumbnailService(cacheDir, store, barrierVolProvider);
 
             var statuses = new List<OrphanJobStatus>();
             var sync = new object();
@@ -369,6 +392,8 @@ namespace WinThumbsPreloader.Tests
             };
 
             Assert.True(svc.StartCatalogJob(new[] { mediaRoot }));
+            Assert.True(enteredIndexingGate.Wait(TimeSpan.FromSeconds(5)), "Catalog job never reached ResolvePathToVolume barrier.");
+
             svc.CancelActiveJob();
 
             lock (sync)
@@ -376,8 +401,10 @@ namespace WinThumbsPreloader.Tests
                 Assert.Contains(statuses, s => s.Canceling);
             }
 
+            releaseBarrier.Set();
+
             OrphanJobStatus finalStatus = await terminalTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.True(finalStatus.State == "canceled" || finalStatus.State == "completed");
+            Assert.Equal("canceled", finalStatus.State);
             Assert.False(finalStatus.Canceling);
         }
 
@@ -579,6 +606,180 @@ namespace WinThumbsPreloader.Tests
             }
         }
 
+        [Fact]
+        public async Task WriterQueue_OverflowDropsExcessAboveCapacityAndStaysAliveForSubsequentWrites()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var realProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            using var firstBatchEntered = new ManualResetEventSlim(false);
+            using var allowCommitGate = new ManualResetEventSlim(false);
+            var blockingProvider = new SnapshotGateVolumeProvider(realProvider, firstBatchEntered, allowCommitGate);
+
+            string sample = Path.Combine(_tempDir, "overflow.png");
+            CreateSamplePng(sample);
+            long t0 = File.GetLastWriteTimeUtc(sample).Ticks;
+
+            using var queue = new ThumbnailCatalogWriterQueue(store, blockingProvider, capacity: 64, coalesceWindowMs: 10);
+
+            // Trigger batch 1 so consumer blocks inside FlushBatch -> GetVolumesSnapshot
+            const ulong triggerHash = 0xEE00000000000001UL;
+            queue.Enqueue(sample, triggerHash, isDirectory: false, t0);
+            Assert.True(firstBatchEntered.Wait(TimeSpan.FromSeconds(5)), "WriterQueue did not start first batch flush in time.");
+
+            // Flood beyond capacity=64 while consumer is blocked: Enqueue must never block or throw, and drops above 64
+            const int floodCount = 150;
+            for (int i = 0; i < floodCount; i++)
+            {
+                queue.Enqueue(sample, 0xEE00000000010000UL + (ulong)i, isDirectory: false, t0);
+            }
+
+            allowCommitGate.Set();
+            await queue.FlushAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            long committedAfterFlood = store.GetCatalogStats().TotalEntries;
+            Assert.True(committedAfterFlood >= 1 && committedAfterFlood <= 65,
+                $"Expected bounded entries in [1, 65] after capacity=64 overflow, got {committedAfterFlood}.");
+
+            // Queue must remain healthy and accept new writes after overflow recovery
+            const ulong postOverflowHash = 0xEE00000000099999UL;
+            queue.Enqueue(sample, postOverflowHash, isDirectory: false, t0);
+            await queue.FlushAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(store.GetEntriesForHashes(new[] { postOverflowHash }).ContainsKey(postOverflowHash));
+        }
+
+        [Fact]
+        public async Task WriterQueue_FlushAsync_SupportsConcurrentBarriersCancellationAndPostDisposeNoOp()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var realProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            using var snapshotEntered = new ManualResetEventSlim(false);
+            using var releaseSnapshot = new ManualResetEventSlim(false);
+            var gatingProvider = new SnapshotGateVolumeProvider(realProvider, snapshotEntered, releaseSnapshot);
+
+            string sample = Path.Combine(_tempDir, "barrier.png");
+            CreateSamplePng(sample);
+            long t0 = File.GetLastWriteTimeUtc(sample).Ticks;
+
+            var queue = new ThumbnailCatalogWriterQueue(store, gatingProvider, capacity: 128, coalesceWindowMs: 20);
+            try
+            {
+                queue.Enqueue(sample, 0xEF00000000000001UL, isDirectory: false, t0);
+                Assert.True(snapshotEntered.Wait(TimeSpan.FromSeconds(5)));
+
+                // Canceled FlushAsync fails cleanly with OperationCanceledException without breaking the queue
+                using var flushCts = new CancellationTokenSource();
+                Task canceledFlush = queue.FlushAsync(flushCts.Token);
+                flushCts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledFlush.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                // Multiple concurrent FlushAsync barriers release once commit unblocks
+                queue.Enqueue(sample, 0xEF00000000000002UL, isDirectory: false, t0);
+                Task b1 = queue.FlushAsync();
+                Task b2 = queue.FlushAsync();
+                releaseSnapshot.Set();
+                await Task.WhenAll(b1, b2).WaitAsync(TimeSpan.FromSeconds(5));
+
+                var stored = store.GetEntriesForHashes(new[] { 0xEF00000000000001UL, 0xEF00000000000002UL });
+                Assert.Equal(2, stored.Count);
+            }
+            finally
+            {
+                releaseSnapshot.Set();
+                queue.Dispose();
+                queue.Dispose(); // idempotent
+            }
+
+            // Post-Dispose FlushAsync and Enqueue must be safe no-ops
+            queue.Enqueue(sample, 0xEF00000000000003UL, isDirectory: false, t0);
+            await queue.FlushAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(store.GetEntriesForHashes(new[] { 0xEF00000000000003UL }).ContainsKey(0xEF00000000000003UL));
+        }
+
+        [Fact]
+        public async Task WriterQueue_ConcurrentEnqueueFlushAndDispose_CompletesWithoutExceptions()
+        {
+            var store = new ThumbnailCatalogStore(_dbPath);
+            var volProvider = new VolumeIdentityService(networkProbeTimeoutMs: 200, presetsFilePathOverride: _presetsOverride);
+            string sample = Path.Combine(_tempDir, "enqueue_dispose_race.png");
+            CreateSamplePng(sample);
+            long t0 = File.GetLastWriteTimeUtc(sample).Ticks;
+
+            for (int round = 0; round < 10; round++)
+            {
+                var queue = new ThumbnailCatalogWriterQueue(store, volProvider, capacity: 64, coalesceWindowMs: 15);
+                using var startGate = new ManualResetEventSlim(false);
+                int r = round;
+
+                Task writer1 = Task.Run(() =>
+                {
+                    startGate.Wait();
+                    for (int i = 0; i < 40; i++)
+                        queue.Enqueue(sample, 0xFA00000000000000UL + (ulong)(r * 100 + i), isDirectory: false, t0);
+                });
+                Task writer2 = Task.Run(() =>
+                {
+                    startGate.Wait();
+                    for (int i = 40; i < 80; i++)
+                        queue.Enqueue(sample, 0xFA00000000000000UL + (ulong)(r * 100 + i), isDirectory: false, t0);
+                });
+                Task flusher = Task.Run(async () =>
+                {
+                    startGate.Wait();
+                    await queue.FlushAsync();
+                });
+                Task disposer = Task.Run(() =>
+                {
+                    startGate.Wait();
+                    queue.Dispose();
+                    queue.Dispose();
+                });
+
+                startGate.Set();
+                await Task.WhenAll(writer1, writer2, flusher, disposer).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        private sealed class SnapshotGateVolumeProvider : IVolumeIdentityProvider
+        {
+            private readonly IVolumeIdentityProvider _inner;
+            private readonly ManualResetEventSlim _enteredGate;
+            private readonly ManualResetEventSlim _releaseGate;
+            private int _tripped;
+
+            public SnapshotGateVolumeProvider(
+                IVolumeIdentityProvider inner,
+                ManualResetEventSlim enteredGate,
+                ManualResetEventSlim releaseGate)
+            {
+                _inner = inner;
+                _enteredGate = enteredGate;
+                _releaseGate = releaseGate;
+            }
+
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default)
+            {
+                if (Interlocked.Exchange(ref _tripped, 1) == 0)
+                {
+                    _enteredGate.Set();
+                    _releaseGate.Wait(TimeSpan.FromSeconds(10));
+                }
+
+                return _inner.GetVolumesSnapshot(cancellationToken);
+            }
+
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null)
+                => _inner.ResolvePathToVolume(fullPath, snapshot);
+
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath)
+                => _inner.ResolveRelativePathOnMountedVolume(volume, relativePath);
+
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default)
+                => _inner.GetProtectedOfflineHints(cancellationToken);
+
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
+                => _inner.IsPathReachableWithinTimeout(path, timeoutMs, out win32Error);
+        }
+
         private sealed class CountingResolveVolumeProvider : IVolumeIdentityProvider
         {
             private readonly IVolumeIdentityProvider _inner;
@@ -626,6 +827,47 @@ namespace WinThumbsPreloader.Tests
             {
                 if (Interlocked.Increment(ref _calls) >= _faultAfterCalls)
                     throw new InvalidOperationException("Simulated worker resolve fault");
+
+                return _inner.ResolvePathToVolume(fullPath, snapshot);
+            }
+
+            public string? ResolveRelativePathOnMountedVolume(VolumeDescriptor volume, string relativePath)
+                => _inner.ResolveRelativePathOnMountedVolume(volume, relativePath);
+
+            public IReadOnlyList<ProtectedVolumeHint> GetProtectedOfflineHints(CancellationToken cancellationToken = default)
+                => _inner.GetProtectedOfflineHints(cancellationToken);
+
+            public bool IsPathReachableWithinTimeout(string path, int timeoutMs, out int win32Error)
+                => _inner.IsPathReachableWithinTimeout(path, timeoutMs, out win32Error);
+        }
+
+        private sealed class BarrierResolveVolumeProvider : IVolumeIdentityProvider
+        {
+            private readonly IVolumeIdentityProvider _inner;
+            private readonly ManualResetEventSlim _enteredGate;
+            private readonly ManualResetEventSlim _releaseBarrier;
+            private int _tripped;
+
+            public BarrierResolveVolumeProvider(
+                IVolumeIdentityProvider inner,
+                ManualResetEventSlim enteredGate,
+                ManualResetEventSlim releaseBarrier)
+            {
+                _inner = inner;
+                _enteredGate = enteredGate;
+                _releaseBarrier = releaseBarrier;
+            }
+
+            public IReadOnlyList<VolumeDescriptor> GetVolumesSnapshot(CancellationToken cancellationToken = default)
+                => _inner.GetVolumesSnapshot(cancellationToken);
+
+            public ResolvedVolumePath? ResolvePathToVolume(string fullPath, IReadOnlyList<VolumeDescriptor>? snapshot = null)
+            {
+                if (Interlocked.Exchange(ref _tripped, 1) == 0)
+                {
+                    _enteredGate.Set();
+                    _releaseBarrier.Wait(TimeSpan.FromSeconds(10));
+                }
 
                 return _inner.ResolvePathToVolume(fullPath, snapshot);
             }
